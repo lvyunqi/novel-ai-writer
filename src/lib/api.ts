@@ -11,6 +11,7 @@ export interface LoadProjectResult {
     name: string;
     path: string;
     error?: string;
+    book_title?: string;
 }
 
 /**

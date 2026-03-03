@@ -11,7 +11,7 @@ import { ProjectWizard } from './ProjectWizard';
  * 负责选择本地小说路径、加载/创建新项目
  */
 export function ProjectManagement() {
-    const { projectPath, setProjectPath, setActivePanel } = useAppStore();
+    const { projectPath, setProjectPath, bookTitle, setBookTitle, setActivePanel } = useAppStore();
     const [pathInput, setPathInput] = useState('');
     const [loading, setLoading] = useState(false);
     const [errorMsg, setErrorMsg] = useState('');
@@ -31,6 +31,9 @@ export function ProjectManagement() {
             const res = await loadProject(pathInput);
             if (res.success) {
                 setProjectPath(pathInput);
+                if (res.book_title) {
+                    setBookTitle(res.book_title);
+                }
                 // 跳转到仪表盘或大纲页面
                 setActivePanel('dashboard');
             } else {
@@ -47,9 +50,12 @@ export function ProjectManagement() {
         if (!projectPath) return;
         setLoading(true);
         try {
+            // 优先使用 store 中的书名，否则使用文件夹名
+            const projectName = bookTitle || projectPath.split(/[/\\]/).pop() || '小说导出';
+
             const targetFilePath = await save({
                 filters: [{ name: 'Text', extensions: ['txt'] }],
-                defaultPath: '小说导出.txt',
+                defaultPath: `《${projectName}》.txt`,
             });
             if (targetFilePath) {
                 const res = await exportProjectToTxt(projectPath, targetFilePath);

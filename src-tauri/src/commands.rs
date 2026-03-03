@@ -21,13 +21,14 @@ pub struct LoadProjectResult {
     pub name: String,
     pub path: String,
     pub error: Option<String>,
+    pub book_title: Option<String>,
 }
 
 #[tauri::command]
 pub async fn export_project_to_txt(project_path: String, target_file_path: String) -> Result<GenericResult, String> {
     let outline_path = Path::new(&project_path).join("outline.yaml");
 
-    // 读取大纲文件获取章节结构
+    // 读取大纲文件获取章节结构和书名
     let outline_data: Option<OutlineData> = if outline_path.exists() {
         if let Ok(content) = fs::read_to_string(&outline_path) {
             serde_yaml::from_str(&content).ok()
@@ -44,17 +45,14 @@ pub async fn export_project_to_txt(project_path: String, target_file_path: Strin
     };
 
     let mut full_text = String::new();
-    let config_path = Path::new(&project_path).join("config").join("config.yaml");
-    let mut book_title = String::new();
+    let book_title = outline.title.clone();
     let mut author_name = String::new();
 
-    // 尝试读取书名和作者
+    // 尝试读取作者名（从 config.yaml）
+    let config_path = Path::new(&project_path).join("config").join("config.yaml");
     if config_path.exists() {
         if let Ok(config_content) = fs::read_to_string(&config_path) {
             if let Ok(val) = serde_yaml::from_str::<serde_json::Value>(&config_content) {
-                if let Some(name) = val.get("project_name").and_then(|n| n.as_str()) {
-                    book_title = name.to_string();
-                }
                 if let Some(author) = val.get("author").and_then(|a| a.as_str()) {
                     author_name = author.to_string();
                 }
@@ -62,58 +60,61 @@ pub async fn export_project_to_txt(project_path: String, target_file_path: Strin
         }
     }
 
-    if !book_title.is_empty() {
-        full_text.push_str(&format!("《{}》\n", book_title));
-        if !author_name.is_empty() {
-            full_text.push_str(&format!("作者：{}\n", author_name));
-        }
-        full_text.push_str("\n\n");
+    // 写入书名和作者
+    full_text.push_str(&format!("《{}》\n", book_title));
+    if !author_name.is_empty() {
+        full_text.push_str(&format!("作者：{}\n", author_name));
     }
+    full_text.push_str("\n\n");
+
+    let mut global_chapter_index = 1;
 
     for vol in outline.volumes {
-        full_text.push_str(&format!("【{}】\n\n", vol.title));
+        let mut volume_text = String::new();
+        let mut has_written_chapters = false;
 
-        if let Some(children) = Some(vol.children) {
-            for cap in children {
-                // 读取实际文件
-                let chapter_filename = format!("{}.md", cap.title.replace("/", "_").replace("\\", "_"));
-                let path = Path::new(&project_path)
-                    .join("chapters")
-                    .join(&vol.title)
-                    .join(&chapter_filename);
+        for cap in vol.children {
+            // 读取实际文件
+            let chapter_filename = format!("{}.md", cap.title.replace("/", "_").replace("\\", "_"));
+            let path = Path::new(&project_path)
+                .join("chapters")
+                .join(&vol.title)
+                .join(&chapter_filename);
 
-                full_text.push_str(&format!("第{}章 {}\n\n", cap.id, cap.title));
+            if path.exists() {
+                if let Ok(content) = fs::read_to_string(path) {
+                    has_written_chapters = true;
+                    volume_text.push_str(&format!("第{}章 {}\n\n", global_chapter_index, cap.title));
+                    global_chapter_index += 1;
 
-                if path.exists() {
-                    if let Ok(content) = fs::read_to_string(path) {
-                        // 移除文件开头可能存在的 # 标题行
-                        let lines: Vec<&str> = content.lines().collect();
-                        let mut content_body = String::new();
-                        let mut skipped_title = false;
+                    // 移除文件开头可能存在的 # 标题行
+                    let lines: Vec<&str> = content.lines().collect();
+                    let mut content_body = String::new();
+                    let mut skipped_title = false;
 
-                        for line in lines {
-                            let trimmed = line.trim();
-                            if !skipped_title && trimmed.starts_with('#') {
-                                skipped_title = true;
-                                continue;
-                            }
-                            // 如果标题已经被跳过，或者本行不是标题，并且不是紧跟标题后的空行
-                            if skipped_title && content_body.is_empty() && trimmed.is_empty() {
-                                continue;
-                            }
-                            content_body.push_str(line);
-                            content_body.push('\n');
+                    for line in lines {
+                        let trimmed = line.trim();
+                        if !skipped_title && trimmed.starts_with('#') {
+                            skipped_title = true;
+                            continue;
                         }
-
-                        full_text.push_str(content_body.trim());
-                        full_text.push_str("\n\n");
-                    } else {
-                        full_text.push_str("（本章内容无法读取）\n\n");
+                        if skipped_title && content_body.is_empty() && trimmed.is_empty() {
+                            continue;
+                        }
+                        content_body.push_str(line);
+                        content_body.push('\n');
                     }
-                } else {
-                    full_text.push_str("（本章暂未撰写）\n\n");
+
+                    volume_text.push_str(content_body.trim());
+                    volume_text.push_str("\n\n");
                 }
             }
+        }
+
+        // 只有当卷下有已写章节时，才添加卷标题和章节内容
+        if has_written_chapters {
+            full_text.push_str(&format!("【{}】\n\n", vol.title));
+            full_text.push_str(&volume_text);
         }
     }
 
@@ -201,6 +202,7 @@ pub async fn load_project(path: String) -> Result<LoadProjectResult, String> {
                 name: String::new(),
                 path: String::new(),
                 error: Some(format!("创建项目目录失败: {}", e)),
+                book_title: None,
             });
         }
     } else if !project_path.is_dir() {
@@ -209,12 +211,13 @@ pub async fn load_project(path: String) -> Result<LoadProjectResult, String> {
             name: String::new(),
             path: String::new(),
             error: Some("指定路径已存在但不是一个有效的目录".to_string()),
+            book_title: None,
         });
     }
 
     // 验证或初始化核心目录结构
     let required_dirs = ["chapters", "knowledge", "config", "summaries", "reviews"];
-    
+
     for dir in required_dirs {
         let dir_path = project_path.join(dir);
         if !dir_path.exists() {
@@ -224,6 +227,7 @@ pub async fn load_project(path: String) -> Result<LoadProjectResult, String> {
                     name: String::new(),
                     path: String::new(),
                     error: Some(format!("初始化子目录 {} 失败: {}", dir, e)),
+                    book_title: None,
                 });
             }
         } else if !dir_path.is_dir() {
@@ -232,6 +236,7 @@ pub async fn load_project(path: String) -> Result<LoadProjectResult, String> {
                 name: String::new(),
                 path: String::new(),
                 error: Some(format!("路径 {} 已存在但并不是目录", dir)),
+                book_title: None,
             });
         }
     }
@@ -263,11 +268,25 @@ LLM:
         .to_string_lossy()
         .to_string();
 
+    // 尝试从 outline.yaml 获取书名
+    let mut book_title = None;
+    let outline_path = project_path.join("outline.yaml");
+    if outline_path.exists() {
+        if let Ok(content) = std::fs::read_to_string(&outline_path) {
+            if let Ok(val) = serde_yaml::from_str::<serde_json::Value>(&content) {
+                if let Some(title) = val.get("title").and_then(|t| t.as_str()) {
+                    book_title = Some(title.to_string());
+                }
+            }
+        }
+    }
+
     Ok(LoadProjectResult {
         success: true,
         name,
         path: path.clone(),
         error: None,
+        book_title,
     })
 }
 

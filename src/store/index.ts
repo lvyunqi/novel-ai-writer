@@ -40,6 +40,8 @@ export type ActivePanel =
 interface AppState {
     /** 当前加载的小说项目路径 */
     projectPath: string | null
+    /** 当前项目的书名 */
+    bookTitle: string | null
     /** 当前激活的侧边栏面板 */
     activePanel: ActivePanel
     /** 侧边栏是否收起 */
@@ -59,6 +61,7 @@ interface AppState {
 
     // Actions
     setProjectPath: (path: string | null) => void
+    setBookTitle: (title: string | null) => void
     setActivePanel: (panel: ActivePanel) => void
     toggleSidebar: () => void
     setDarkMode: (isDark: boolean) => void
@@ -75,6 +78,7 @@ export const useAppStore = create<AppState>()(
     persist(
         (set) => ({
             projectPath: null,
+            bookTitle: null,
             activePanel: 'dashboard',
             isSidebarCollapsed: false,
             isDarkMode: true,
@@ -86,6 +90,7 @@ export const useAppStore = create<AppState>()(
             llmModel: '',
 
             setProjectPath: (path) => set({ projectPath: path }),
+            setBookTitle: (title) => set({ bookTitle: title }),
             setActivePanel: (panel) => set({ activePanel: panel }),
             toggleSidebar: () => set((state) => ({ isSidebarCollapsed: !state.isSidebarCollapsed })),
             setDarkMode: (isDark) => set({ isDarkMode: isDark }),
