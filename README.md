@@ -52,7 +52,7 @@ Before you begin, ensure you have the following installed:
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/yourusername/novel-ai-writer.git
+   git clone https://github.com/lvyunqi/novel-ai-writer.git
    cd novel-ai-writer
    ```
 

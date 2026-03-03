@@ -52,7 +52,7 @@ Novel AI Writer 是一款使用 Tauri、React 和 TypeScript 构建的跨平台�
 
 1. 克隆代码仓库:
    ```bash
-   git clone https://github.com/yourusername/novel-ai-writer.git
+   git clone https://github.com/lvyunqi/novel-ai-writer.git
    cd novel-ai-writer
    ```
 

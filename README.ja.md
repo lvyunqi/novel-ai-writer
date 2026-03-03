@@ -52,7 +52,7 @@ Novel AI Writerは、Tauri、React、TypeScriptで構築されたクロスプラ
 
 1. リポジトリをクローンします:
    ```bash
-   git clone https://github.com/yourusername/novel-ai-writer.git
+   git clone https://github.com/lvyunqi/novel-ai-writer.git
    cd novel-ai-writer
    ```
 
