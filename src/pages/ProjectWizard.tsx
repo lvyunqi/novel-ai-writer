@@ -1,0 +1,412 @@
+import { useState, useRef } from 'react';
+import { motion } from 'framer-motion';
+import { Sparkles, Bot, FolderOpen, Check, X, Search, RefreshCw, PenTool } from 'lucide-react';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { open } from '@tauri-apps/plugin-dialog';
+import { useAppStore } from '../store';
+
+const THEME_GENERATION_PROMPT = `你是一位专业的小说策划师。请根据用户的想法，首先用富有感染力的自然语言（可使用Markdown排版）详细推演并描绘一个完整的小说题材方案。
+
+用户想法：
+"{user_idea}"
+
+你的推演内容需包含：
+1. 小说标题与项目英文简写名
+2. 类型分类与核心冲突
+3. 剧情大纲概述（生动描绘整个故事的发展走向）
+4. 构思的主要出场人物、势力组织、力量体系、关键地点等设定
+5. 卷结构规划与预计总章节数
+
+推演描绘完成后，**请务必在最后附带一段严格的 JSON 格式数据**，用 \`\`\`json 和 \`\`\` 包裹，以便系统底层自动化拆解录入。不要在 JSON 中加入任何注释。
+JSON 格式范例如下：
+{
+  "title": "小说标题",
+  "folder_name": "novel-short-name",
+  "genre": "小说类型",
+  "core_conflict": "核心冲突描述...",
+  "plot_outline": "剧情大纲概述...",
+  "target_chapters": 100,
+  "volumes": [
+    { 
+      "title": "第一卷标题", 
+      "summary": "本卷概述", 
+      "chapter_count": 20,
+      "chapters": [
+        { 
+          "title": "第一章标题", 
+          "summary": "本章事件概要",
+          "key_events": ["主角觉醒能力", "遭遇反派试探"],
+          "characters_involved": ["林风", "白老"]
+        }
+      ]
+    }
+  ],
+  "main_characters": [ { "name": "主角名", "role": "主角", "description": "简要描述", "motivation": "动机" } ],
+  "main_relationships": [ { "name": "主角与反派", "description": "宿命之敌" } ],
+  "main_factions": [ { "name": "某宗门", "description": "天下第一大宗" } ],
+  "system_rules": [ { "name": "灵气设定", "description": "吸纳天地灵气" } ],
+  "key_locations": [ { "name": "落日森林", "description": "妖兽出没地" } ],
+  "important_items": [ { "name": "镇妖剑", "description": "上古神器" } ],
+  "historical_events": [ { "name": "百年前的正邪大战", "description": "某核心人物陨落" } ],
+  "worldview_elements": [ { "name": "种族设定", "description": "人族与妖族对立的格局" } ]
+}`;
+
+export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
+    const { llmEndpoint, llmApiKey, llmModel, setProjectPath, setActivePanel } = useAppStore();
+
+    // Step 1: 基础配置与灵感
+    const [step, setStep] = useState<1 | 2 | 3>(1);
+    const [pathInput, setPathInput] = useState('');
+    const [userIdea, setUserIdea] = useState('');
+
+    // Step 2: 生成中
+    const [rawStreamText, setRawStreamText] = useState('');
+    const [isGenerating, setIsGenerating] = useState(false);
+
+    // Step 3: 审查与编辑
+    const [parsedData, setParsedData] = useState<any>(null);
+    const [isSaving, setIsSaving] = useState(false);
+    const unlistenRef = useRef<(() => void) | null>(null);
+    const unlistenDoneRef = useRef<(() => void) | null>(null);
+    const fullStreamTextRef = useRef('');
+
+    // 弹窗选目录
+    const handleSelectDir = async () => {
+        try {
+            const selected = await open({ directory: true, multiple: false });
+            if (selected) {
+                // 如果用户选了一个已存在的文件夹，我们可以在它的子目录建一个新的，或者直接用它。
+                setPathInput(selected as string);
+            }
+        } catch (err) {
+            console.error("Failed to open dialog", err);
+        }
+    };
+
+    // 执行生成
+    const handleGenerate = async () => {
+        if (!pathInput.trim()) { alert('请指定项目保存路径'); return; }
+        if (!userIdea.trim()) { alert('请输入您的创作灵感'); return; }
+        if (!llmApiKey) { alert('您还未配置大模型 API Key！请去设置页配置'); return; }
+
+        setStep(2);
+        setIsGenerating(true);
+        setRawStreamText('');
+        fullStreamTextRef.current = '';
+
+        const prompt = THEME_GENERATION_PROMPT.replace('{user_idea}', userIdea);
+
+        try {
+            unlistenRef.current = await listen<string>('chat-token', (event) => {
+                setRawStreamText(prev => prev + event.payload);
+                fullStreamTextRef.current += event.payload;
+            });
+
+            unlistenDoneRef.current = await listen<string>('chat-done', () => {
+                setIsGenerating(false);
+                if (unlistenRef.current) unlistenRef.current();
+                if (unlistenDoneRef.current) unlistenDoneRef.current();
+                // 用 ref 里积存的完整文本来解析 JSON
+                handleParseJSON(fullStreamTextRef.current);
+            });
+
+            // 不 await，让流式事件驱动 UI 更新
+            invoke<any>('chat_stream', {
+                endpoint: llmEndpoint || 'https://api.openai.com/v1/chat/completions',
+                apiKey: llmApiKey,
+                model: llmModel || 'gpt-3.5-turbo',
+                messages: [{ role: 'user', content: prompt }],
+                temperature: 0.7,
+                maxTokens: 4096,
+            }).catch(err => {
+                console.error(err);
+                setIsGenerating(false);
+                alert('生成请求失败: ' + err);
+            });
+        } catch (err) {
+            console.error(err);
+            setIsGenerating(false);
+            alert('生成请求失败: ' + err);
+        }
+    };
+
+    // 解析 LLM 的纯文本 JSON（健壮版）
+    const handleParseJSON = (fullText: string) => {
+        try {
+            // 策略 1: 用正则提取最外层的 {...} 对象
+            const match = fullText.match(/\{[\s\S]*\}/);
+            if (match) {
+                const jsonObj = JSON.parse(match[0]);
+                setParsedData(jsonObj);
+                setStep(3);
+                return;
+            }
+
+            // 策略 2: 洗净 markdown 代码块，再解析
+            let clean = fullText.trim();
+            clean = clean.replace(/```json\s*/g, '').replace(/```\s*/g, '').trim();
+            const jsonObj = JSON.parse(clean);
+            setParsedData(jsonObj);
+            setStep(3);
+        } catch (err) {
+            console.error('解析 JSON 失败', err, '\n原文前200字:', fullText.substring(0, 200));
+            alert('AI 吐出的格式无法解析，您可以重试或者检查 Raw 文本。');
+            setStep(1);
+        }
+    };
+
+    // 保存实体项目
+    const handleConfirmCreation = async () => {
+        setIsSaving(true);
+        try {
+            // 合成本地存储的绝对路径
+            const folderName = parsedData.folder_name || 'MyNewNovel';
+            const separator = pathInput.includes('\\') ? '\\' : '/';
+            // 安全处理末尾是否已有斜杠
+            const cleanBasePath = pathInput.endsWith(separator) ? pathInput.slice(0, -1) : pathInput;
+            const fullProjectPath = `${cleanBasePath}${separator}${folderName}`;
+
+            const res = await invoke<any>('create_ai_project', {
+                projectPath: fullProjectPath,
+                themeJson: JSON.stringify(parsedData)
+            });
+            if (res.success) {
+                setProjectPath(fullProjectPath);
+                setActivePanel('dashboard');
+                onCancel(); // 清除向导内部状态，返回到正常面板
+            } else {
+                alert('创建失败: ' + res.error);
+            }
+        } catch (err) {
+            console.error(err);
+            alert('遇到系统异常: ' + err);
+        } finally {
+            setIsSaving(false);
+        }
+    };
+
+    // 截取掉 ```json 之后的部分，不让枯燥的代码块显示在沉浸式的推演大屏上
+    const displayStreamText = rawStreamText.split('```json')[0].trim();
+
+    return (
+        <div className="h-full w-full flex items-center justify-center p-6 relative">
+            <div className="absolute inset-0 bg-background/80 backdrop-blur-md" />
+
+            <motion.div
+                initial={{ opacity: 0, scale: 0.95, y: 20 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                className="glass-panel w-full max-w-4xl rounded-3xl p-8 shadow-2xl relative z-10 flex flex-col max-h-[90vh]"
+            >
+                <div className="flex items-center justify-between mb-8 shrink-0 border-b border-border/50 pb-4">
+                    <div className="flex items-center space-x-3">
+                        <div className="p-2 bg-primary/10 rounded-xl">
+                            <Bot className="w-6 h-6 text-primary" />
+                        </div>
+                        <h2 className="text-xl font-bold tracking-tight">AI 全自动世界构筑向导</h2>
+                    </div>
+                    {step === 1 && (
+                        <button onClick={onCancel} className="p-2 hover:bg-muted rounded-full transition-colors"><X className="w-5 h-5 text-muted-foreground" /></button>
+                    )}
+                </div>
+
+                <div className="flex-1 overflow-y-auto custom-scrollbar pr-2 pb-4">
+                    {/* 第一步：输入灵感 */}
+                    {step === 1 && (
+                        <div className="space-y-6 animate-in fade-in zoom-in duration-300">
+                            <div className="space-y-2">
+                                <label className="text-sm font-semibold text-foreground/90 ml-1">存放小说库的父级目录在哪？(AI 会在这个目录下自动生成文件夹)</label>
+                                <div className="flex items-center gap-2">
+                                    <div className="relative flex-1">
+                                        <FolderOpen className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+                                        <input
+                                            type="text"
+                                            value={pathInput}
+                                            onChange={e => setPathInput(e.target.value)}
+                                            placeholder="例如 C:\Projects\novels"
+                                            className="w-full bg-background border border-border rounded-xl pl-10 pr-3 py-3 text-sm focus:ring-2 focus:ring-primary/20"
+                                        />
+                                    </div>
+                                    <button onClick={handleSelectDir} className="p-3 bg-secondary text-secondary-foreground rounded-xl hover:bg-secondary/80">
+                                        <Search className="w-4 h-4" />
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div className="space-y-2">
+                                <label className="text-sm font-semibold text-foreground/90 ml-1">请简单描述这本小说的核心创意、主角设定或你想要的爽点组合：</label>
+                                <textarea
+                                    value={userIdea}
+                                    onChange={e => setUserIdea(e.target.value)}
+                                    placeholder="例如：写一个关于落魄贵族少年偶然获得上古魔法巨龙传承，在充满财阀控制的赛博朋克都市里，一步步建立地下帝国，最终推翻统治的逆袭爽文。要求有较多智斗元素..."
+                                    className="w-full h-40 resize-none bg-background border border-border rounded-xl p-4 text-sm focus:ring-2 focus:ring-primary/20 leading-relaxed"
+                                />
+                            </div>
+
+                            <button
+                                onClick={handleGenerate}
+                                className="w-full py-3.5 bg-primary text-primary-foreground rounded-xl font-medium hover:bg-primary/90 flex items-center justify-center shadow-lg shadow-primary/20 mt-4"
+                            >
+                                <Sparkles className="w-5 h-5 mr-2" />
+                                脑力风暴，开始生成！
+                            </button>
+                        </div>
+                    )}
+
+                    {/* 第二步：生成流 */}
+                    {step === 2 && (
+                        <div className="flex flex-col h-full py-4 animate-in fade-in duration-300">
+                            <div className="flex items-center space-x-3 mb-6 bg-primary/5 p-4 rounded-xl border border-primary/20">
+                                {isGenerating ? (
+                                    <RefreshCw className="w-6 h-6 text-primary animate-spin shrink-0" />
+                                ) : (
+                                    <Check className="w-6 h-6 text-green-500 shrink-0" />
+                                )}
+                                <div>
+                                    <h3 className="font-bold">{isGenerating ? 'AI 正在疯狂燃烧算力，为您构筑全新世界...' : '逻辑推演完毕，正在封装最终档案...'}</h3>
+                                    <p className="text-xs text-muted-foreground mt-0.5">小说结构庞大，通常需要 20~60 秒，请倒杯茶耐心等待</p>
+                                </div>
+                            </div>
+
+                            {/* 中央：实时解析的可视化大屏 */}
+                            <div className="bg-muted/30 border border-border/60 rounded-xl p-6 flex flex-col space-y-6 relative overflow-hidden flex-1">
+                                <div className="absolute -right-10 -top-10 w-40 h-40 bg-primary/10 blur-3xl rounded-full" />
+                                <h3 className="text-sm font-bold text-muted-foreground uppercase tracking-wider mb-4 flex items-center col-span-2">
+                                    <Sparkles className="w-4 h-4 mr-2 text-primary" />
+                                    造物主思维推演台
+                                </h3>
+
+                                <div className="flex-1 overflow-y-auto custom-scrollbar text-sm leading-loose text-foreground/80 whitespace-pre-wrap px-2">
+                                    {displayStreamText}
+                                    {isGenerating && !rawStreamText.includes('```json') && (
+                                        <span className="animate-pulse font-bold text-primary ml-1">|</span>
+                                    )}
+                                    {isGenerating && rawStreamText.includes('```json') && (
+                                        <div className="mt-4 text-xs text-green-500 font-mono flex items-center">
+                                            <Check className="w-3 h-3 mr-1" />
+                                            正在生成底层数据结构...
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* 第三步：二次校对 */}
+                    {step === 3 && parsedData && (
+                        <div className="space-y-6 animate-in slide-in-from-right duration-500">
+                            <div className="grid grid-cols-2 gap-4">
+                                <div className="space-y-1">
+                                    <label className="text-xs font-bold text-muted-foreground uppercase">书名 Title</label>
+                                    <input
+                                        type="text"
+                                        value={parsedData.title}
+                                        onChange={e => setParsedData({ ...parsedData, title: e.target.value })}
+                                        className="w-full bg-background border border-border rounded-lg px-3 py-2 font-bold text-lg focus:ring-1 focus:ring-primary"
+                                    />
+                                </div>
+                                <div className="space-y-1">
+                                    <label className="text-xs font-bold text-muted-foreground uppercase">类型 Genre</label>
+                                    <input
+                                        type="text"
+                                        value={parsedData.genre}
+                                        onChange={e => setParsedData({ ...parsedData, genre: e.target.value })}
+                                        className="w-full bg-background border border-border rounded-lg px-3 py-2 focus:ring-1 focus:ring-primary text-primary font-medium"
+                                    />
+                                </div>
+                            </div>
+
+                            <div className="space-y-1">
+                                <label className="text-xs font-bold text-muted-foreground uppercase">生成的英文文件夹名 (Folder Name)</label>
+                                <div className="flex items-center">
+                                    <span className="text-sm text-muted-foreground bg-muted border border-border/60 border-r-0 rounded-l-lg px-3 py-2 select-none truncate max-w-[200px]" title={pathInput}>
+                                        {pathInput}{pathInput.endsWith('\\') || pathInput.endsWith('/') ? '' : '\\'}
+                                    </span>
+                                    <input
+                                        type="text"
+                                        value={parsedData.folder_name}
+                                        onChange={e => setParsedData({ ...parsedData, folder_name: e.target.value })}
+                                        className="flex-1 bg-background border border-border rounded-r-lg px-3 py-2 focus:ring-1 focus:ring-primary text-foreground font-mono text-sm"
+                                    />
+                                </div>
+                            </div>
+
+                            <div className="space-y-1">
+                                <label className="text-xs font-bold text-muted-foreground uppercase">核心冲突 Core Conflict</label>
+                                <textarea
+                                    value={parsedData.core_conflict}
+                                    onChange={e => setParsedData({ ...parsedData, core_conflict: e.target.value })}
+                                    className="w-full h-24 bg-background border border-border rounded-lg p-3 text-sm leading-relaxed"
+                                />
+                            </div>
+
+                            <div className="space-y-1">
+                                <label className="text-xs font-bold text-muted-foreground uppercase">核心剧情 Core Plot Outline</label>
+                                <textarea
+                                    value={parsedData.plot_outline}
+                                    onChange={e => setParsedData({ ...parsedData, plot_outline: e.target.value })}
+                                    className="w-full h-32 bg-background border border-border rounded-lg p-3 text-sm leading-relaxed"
+                                />
+                            </div>
+
+                            <div className="space-y-2">
+                                <label className="text-xs font-bold text-muted-foreground uppercase flex items-center"><Bot className="w-3 h-3 mr-1" /> 已生成的人设与体系矩阵：</label>
+                                <div className="flex gap-2 overflow-x-auto pb-2 custom-scrollbar">
+                                    {[
+                                        { key: 'main_characters', label: '核心角色', color: 'text-blue-500', bg: 'bg-blue-500/10' },
+                                        { key: 'main_factions', label: '势力组织', color: 'text-red-500', bg: 'bg-red-500/10' },
+                                        { key: 'system_rules', label: '力量体系', color: 'text-yellow-500', bg: 'bg-yellow-500/10' },
+                                        { key: 'key_locations', label: '主要地点', color: 'text-emerald-500', bg: 'bg-emerald-500/10' }
+                                    ].map(kb => (
+                                        <div key={kb.key} className="flex-none w-64 bg-muted/20 border border-border/50 rounded-lg p-3">
+                                            <div className={`text-xs font-bold ${kb.color} ${kb.bg} px-2 py-1 rounded-md inline-block mb-3`}>{kb.label} ({parsedData[kb.key]?.length || 0})</div>
+                                            <div className="space-y-2">
+                                                {parsedData[kb.key]?.slice(0, 3).map((item: any, i: number) => (
+                                                    <div key={i} className="text-xs border-l-2 border-border pl-2">
+                                                        <span className="font-bold text-foreground block">{item.name}</span>
+                                                        <span className="text-muted-foreground line-clamp-1">{item.description}</span>
+                                                    </div>
+                                                ))}
+                                                {parsedData[kb.key]?.length > 3 && <div className="text-[10px] text-muted-foreground italic">...更多见初始化知识库</div>}
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+
+                            <div className="space-y-2">
+                                <label className="text-xs font-bold text-muted-foreground uppercase">大纲分卷概览：</label>
+                                <div className="space-y-2">
+                                    {parsedData.volumes?.map((vol: any, i: number) => (
+                                        <div key={i} className="flex flex-col bg-background border border-border/50 rounded-lg p-3 space-y-1">
+                                            <div className="font-bold flex items-center justify-between text-sm w-full">
+                                                <div className="flex items-center">
+                                                    <span className="w-5 h-5 bg-secondary text-secondary-foreground rounded-full flex items-center justify-center text-[10px] mr-2 shrink-0">{i + 1}</span>
+                                                    {vol.title}
+                                                </div>
+                                                <span className="text-[10px] text-muted-foreground ml-2 font-mono bg-muted/50 px-2 py-0.5 rounded">
+                                                    预计 {vol.chapter_count || 10} 章
+                                                </span>
+                                            </div>
+                                            <p className="text-xs text-muted-foreground pl-7">{vol.summary}</p>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+
+                            <div className="pt-4 border-t border-border/50 flex space-x-4">
+                                <button onClick={() => setStep(1)} disabled={isSaving} className="px-6 py-3 bg-secondary text-secondary-foreground rounded-xl flex-1 hover:bg-secondary/80 font-medium">
+                                    返回重做
+                                </button>
+                                <button onClick={handleConfirmCreation} disabled={isSaving} className="px-6 py-3 bg-primary text-primary-foreground rounded-xl flex-[2] hover:bg-primary/90 font-bold shadow-lg shadow-primary/20 flex items-center justify-center">
+                                    {isSaving ? <RefreshCw className="w-5 h-5 animate-spin mr-2" /> : <PenTool className="w-5 h-5 mr-2" />}
+                                    敲定方案，正式初始化世界
+                                </button>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            </motion.div>
+        </div>
+    );
+}

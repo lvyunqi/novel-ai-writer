@@ -1,0 +1,43 @@
+﻿cargo :     Updating `u
+stc` index
+所在位置 行:1 字符: 1
++ cargo check 2>&1 | Ou
+t-File -Encoding utf8 e
+rror.txt
++ ~~~~~~~~~~~~~~~~
+    + CategoryInfo     
+         : NotSpecifi  
+  ed: (    Updating    
+ `ustc` index:Strin    
+g) [], RemoteExcep    t
+ion
+    + FullyQualifiedEr 
+   rorId : NativeComm  
+  andError
+ 
+error: failed to select
+ a version for the requ
+irement `tauri-plugin-w
+indow = "^2"`
+candidate versions foun
+d which didn't match: 2
+.0.0-alpha.2, 2.0.0-alp
+ha.1, 2.0.0-alpha.0
+location searched: `ust
+c` index (which is repl
+acing registry `crates-
+io`)
+required by package `ta
+uri-app v0.1.0 (C:\Proj
+ects\xiaoshuo\tauri-app
+\src-tauri)`
+if you are looking for 
+the prerelease package 
+it needs to be specifie
+d explicitly
+    tauri-plugin-window
+ = { version = "2.0.0-a
+lpha.2" }
+perhaps a crate was upd
+ated and forgotten to b
+e re-vendored?

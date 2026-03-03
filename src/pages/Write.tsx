@@ -1,0 +1,719 @@
+import { useState, useEffect } from 'react';
+import { motion, AnimatePresence } from 'framer-motion';
+import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, FileText } from 'lucide-react';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { useAppStore } from '../store';
+
+// 借用大纲页面的类型定义，也可将其抽取为公共类型
+interface OutlineNode {
+    id: string;
+    level: number;
+    title: string;
+    summary: string;
+    status: 'not_started' | 'in_progress' | 'completed' | 'revised';
+    key_events: string[];
+    characters_involved: string[];
+    children?: OutlineNode[];
+    isExpanded?: boolean;
+}
+
+interface OutlineData {
+    title: string;
+    total_target_chapters: number;
+    volumes: OutlineNode[];
+}
+
+export function Write() {
+    const { projectPath, llmEndpoint, llmApiKey, llmModel } = useAppStore();
+
+    // 状态管理
+    const [content, setContent] = useState('');
+    const [outline, setOutline] = useState<OutlineNode[]>([]);
+    const [selectedChapter, setSelectedChapter] = useState<{ volId: string, chapId: string, node: OutlineNode, volTitle: string } | null>(null);
+    const [isSidebarOpen, setIsSidebarOpen] = useState(true);     // 右侧边栏 AI
+    const [isLeftSidebarOpen, setIsLeftSidebarOpen] = useState(true); // 左侧边栏 目录
+    const [isGenerating, setIsGenerating] = useState(false);
+    const [isSaving, setIsSaving] = useState(false);
+    const [useContextEnd, setUseContextEnd] = useState(true);
+    const [useCharacterDb, setUseCharacterDb] = useState(true);
+    const [agentActions, setAgentActions] = useState<string[]>([]);
+    const [localKeyEvents, setLocalKeyEvents] = useState('');
+    const [isExtracting, setIsExtracting] = useState(false);
+    const [kbExtractProgress, setKbExtractProgress] = useState('');
+    const [kbExtractActions, setKbExtractActions] = useState<string[]>([]);
+
+    // 初始化加载大纲和章节列表
+    useEffect(() => {
+        const loadData = async () => {
+            if (!projectPath) return;
+            try {
+                // 读取大纲
+                const res = await invoke<any>('load_outline', { projectPath });
+                if (res.success && res.data) {
+                    const parsed: OutlineData = JSON.parse(res.data);
+                    // 默认展开所有卷
+                    const initVolumes = parsed.volumes.map(v => ({ ...v, isExpanded: true }));
+                    setOutline(initVolumes);
+                }
+            } catch (err) {
+                console.error("加载出错了:", err);
+            }
+        };
+        loadData();
+    }, [projectPath]);
+
+    // 选择章节并尝试从本地读取已有内容
+    const handleSelectChapter = async (vol: OutlineNode, chap: OutlineNode) => {
+        setSelectedChapter({ volId: vol.id, chapId: chap.id, node: chap, volTitle: vol.title });
+        setLocalKeyEvents(chap.key_events?.join('\n') || '');
+        if (!projectPath) return;
+
+        try {
+            // 这里我们以 node.id 作为物理文件名（后端需要去掉连字符或者统一约定，暂时使用 uuid 的前缀或是特定的命名，为了演示方便，假设物理存储名为 chap.id + .md）
+            // 更好的做法是章节按其标题或序号命名，目前假设调用 read_chapter
+            // volume 我们传 vol.title 作为卷目录，filename 传 chap.title + ".md"
+            const filename = `${chap.title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
+            const volname = vol.title.replace(/[\\/:*?"<>|]/g, '_');
+
+            const res = await invoke<any>('read_chapter', {
+                projectPath,
+                volume: volname,
+                filename: filename
+            });
+
+            if (res.success && res.data) {
+                setContent(res.data);
+            } else {
+                setContent(''); // 没有本地内容
+            }
+        } catch (err) {
+            console.error('读取章节内容失败', err);
+            setContent(''); // 如果文件不存在则设为空
+        }
+    };
+
+    const handleSave = async () => {
+        if (!projectPath || !selectedChapter) return;
+        setIsSaving(true);
+        try {
+            const chap = selectedChapter.node;
+            const volTitle = selectedChapter.volTitle;
+            const filename = `${chap.title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
+            const volname = volTitle.replace(/[\\/:*?"<>|]/g, '_');
+
+            await invoke('save_chapter', {
+                projectPath,
+                volume: volname,
+                filename: filename,
+                content
+            });
+
+            // 保存成功后触发自动化知识提取
+            setIsExtracting(true);
+            setKbExtractProgress('正在准备章节分析环境...');
+            setKbExtractActions([]);
+
+            const unlistenKb = await listen<string>('kb-extract-progress', (event) => {
+                // If the payload starts with an emoji or indicates a tool action, add to actions list
+                if (event.payload.startsWith('🧠') || event.payload.startsWith('🔍')) {
+                    setKbExtractActions(prev => [...prev, event.payload]);
+                } else {
+                    setKbExtractProgress(event.payload);
+                }
+            });
+
+            try {
+                await invoke('extract_knowledge_from_chapter', {
+                    projectPath,
+                    content,
+                    volumeTitle: volTitle,
+                    chapterTitle: chap.title,
+                    endpoint: llmEndpoint || 'https://api.openai.com/v1',
+                    apiKey: llmApiKey,
+                    model: llmModel || 'gpt-3.5-turbo'
+                });
+            } finally {
+                unlistenKb();
+                setIsExtracting(false);
+            }
+
+        } catch (err) {
+            console.error('保存或提取知识失败:', err);
+            setIsExtracting(false);
+        } finally {
+            setIsSaving(false);
+        }
+    };
+
+    // 切换左侧目录树的展开/折叠
+    const toggleNode = (nodeId: string) => {
+        const toggleRecursive = (nodes: OutlineNode[]): OutlineNode[] => {
+            return nodes.map(n => {
+                if (n.id === nodeId) {
+                    return { ...n, isExpanded: !n.isExpanded };
+                }
+                if (n.children) {
+                    return { ...n, children: toggleRecursive(n.children) };
+                }
+                return n;
+            });
+        };
+        setOutline(toggleRecursive(outline));
+    };
+
+    const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
+
+    const handleGenerateArcSummary = async () => {
+        if (!selectedChapter || !projectPath) return;
+        const currentVol = outline.find(v => v.id === selectedChapter.volId);
+        if (!currentVol) return;
+        const chaptersInVol = currentVol.children?.filter(c => c.level === 2) || [];
+        const totalChaps = chaptersInVol.length;
+        if (totalChaps === 0) { alert('当前卷没有章节'); return; }
+
+        // 计算智能分段：以当前章往前 5 章为一个弧
+        const currentIdx = chaptersInVol.findIndex(c => c.id === selectedChapter.chapId) + 1;
+        const arcEnd = currentIdx;
+        const arcStart = Math.max(1, arcEnd - 4);
+
+        const volDir = currentVol.title;
+
+        if (!confirm(`将为「${volDir}」的第${arcStart}~${arcEnd}章生成弧摘要，继续？`)) return;
+
+        setIsGeneratingSummary(true);
+        setAgentActions([]);
+
+        try {
+            const unlistenToken = await listen<string>('chat-token', () => { });
+            const unlistenAction = await listen<string>('agent-action', (event) => {
+                setAgentActions(prev => [...prev, event.payload]);
+            });
+            const unlistenDone = await listen<string>('chat-done', () => {
+                setIsGeneratingSummary(false);
+                unlistenToken();
+                unlistenAction();
+                unlistenDone();
+            });
+
+            const result = await invoke<any>('generate_tiered_summary', {
+                projectPath,
+                volume: volDir,
+                tier: 1,
+                startChapter: arcStart,
+                endChapter: arcEnd,
+                subSummaryIds: [],
+                endpoint: llmEndpoint || 'https://api.openai.com/v1/chat/completions',
+                apiKey: llmApiKey || '',
+                model: llmModel || 'gpt-3.5-turbo',
+            });
+
+            if (result) {
+                alert(`弧摘要已生成并存入层级索引。`);
+            } else {
+                alert(`弧摘要生成失败。`);
+            }
+        } catch (err) {
+            console.error('弧摘要生成失败', err);
+            setIsGeneratingSummary(false);
+            alert('弧摘要生成失败: ' + err);
+        }
+    };
+
+    const handleGenerate = async () => {
+        if (!selectedChapter || !projectPath) return;
+        setIsGenerating(true);
+        setContent(''); // 清空准备写入
+        setAgentActions([]); // 清空思考日志
+
+        try {
+            // 计算当前章节在卷中的位置
+            const currentVol = outline.find(v => v.id === selectedChapter.volId);
+            const chaptersInVol = currentVol?.children?.filter(c => c.level === 2) || [];
+            const chapIndex = chaptersInVol.findIndex(c => c.id === selectedChapter.chapId) + 1;
+            const totalChapsInVol = chaptersInVol.length;
+
+            // 1. 获取关联角色设定 (可选)
+            let characterContext = '';
+            if (useCharacterDb && selectedChapter.node.characters_involved?.length > 0) {
+                const kvRes = await invoke<any>('list_knowledge_entries', { projectPath });
+                if (kvRes.success && kvRes.data) {
+                    const allKnowledge = kvRes.data;
+                    const matchedChars = allKnowledge.filter((k: any) =>
+                        k.category === 'characters' &&
+                        selectedChapter.node.characters_involved.includes(k.name)
+                    );
+                    if (matchedChars.length > 0) {
+                        characterContext = '## 本章涉及人物设定（来源知识库）\n' + matchedChars.map((c: any) =>
+                            `【${c.name}】\n描述: ${c.description}\n性格与特征: ${JSON.stringify(c.attributes || {})}`
+                        ).join('\n\n') + '\n\n';
+                    }
+                }
+            }
+
+            // 2. 获取上一章结尾 (可选)
+            let prevChapterContext = '';
+            if (useContextEnd) {
+                prevChapterContext = '## 写作要求与前文连贯性\n请平滑承接前文，维持语言风格一致。\n\n';
+            }
+
+            const prompt = `请撰写本章小说正文。
+
+## 当前章节定位
+你正在写的是：「${selectedChapter.volTitle}」的 **第${chapIndex}章（共${totalChapsInVol}章）**
+章节标题：${selectedChapter.node.title}
+章节核心概要：${selectedChapter.node.summary}
+关键事件：${localKeyEvents.trim() ? localKeyEvents.replace(/\n/g, '，') : '无特定限制'}
+涉及人物：${selectedChapter.node.characters_involved?.join('、') || '未指定'}
+
+## 写作前准备
+在输出正文之前，请先自行判断需要查阅哪些资料。一般建议：
+- 用 get_outline 了解全局剧情走向和本章在整卷中的位置
+- 用 search_knowledge 查阅不确定的角色名、势力名、地点等专有名词的设定
+- 用 list_chapters + read_chapter 读取前一章的结尾段落来确保衔接自然
+你可以根据自己的判断自由决定调用哪些工具、调用几次，但务必在动笔前至少做一轮基本查阅。
+
+${characterContext}${prevChapterContext}
+## 最终输出与格式要求
+1. 内容必须翔实生动、细节丰满，带有足够的感官描写。
+2. **重要：请务必将小说正文内容用 <story> 和 </story> 标签包裹。** 标签之外的内容（如分析、致谢、解释）将被系统自动过滤，不会存入章节。
+3. 直接输出正文，无需输出章节号。保证这是第${chapIndex}章（全卷共${totalChapsInVol}章）应有的节奏。${chapIndex === 1 ? '注意本卷开篇氛围。' : ''}${chapIndex === totalChapsInVol ? '作为章尾，推向高潮并收束。' : ''}
+4. 严禁在正文中混入你的思考过程，思考请务必使用 think_out_loud 工具。`;
+
+            // 注册监听器
+            // 注册监听器
+            let isInStory = false;
+            let fullText = ''; // 缓存完整原始文本用于解析标签
+
+            const unlistenToken = await listen<string>('chat-token', (event) => {
+                const token = event.payload;
+                fullText += token;
+
+                // 简单的流式标签检测
+                if (!isInStory && fullText.includes('<story>')) {
+                    isInStory = true;
+                    // 如果 token 中包含了标签起始，只取标签后的部分
+                    const parts = fullText.split('<story>');
+                    const initialContent = parts[parts.length - 1];
+                    // 只有当这是第一次转换状态时才执行，后续交给 else if
+                    if (initialContent.length > 0 && !initialContent.includes('</story>')) {
+                        setContent(initialContent);
+                    }
+                    return;
+                }
+
+                if (isInStory) {
+                    if (token.includes('</story>')) {
+                        isInStory = false;
+                        const cleanToken = token.split('</story>')[0];
+                        setContent(prev => prev + cleanToken);
+                    } else {
+                        setContent(prev => prev + token);
+                    }
+                }
+            });
+
+            const unlistenAction = await listen<string>('agent-action', (event) => {
+                setAgentActions(prev => [...prev, event.payload]);
+            });
+
+            const unlistenDone = await listen<string>('chat-done', () => {
+                setIsGenerating(false);
+                unlistenToken();
+                unlistenAction();
+                unlistenDone();
+            });
+
+            // 触发 AI Agent 带有自主思考和查阅能力的流式生成
+            await invoke('agent_write', {
+                projectPath,
+                endpoint: llmEndpoint || 'https://api.openai.com/v1/chat/completions',
+                apiKey: llmApiKey || '',
+                model: llmModel || 'gpt-3.5-turbo',
+                systemPrompt: `你是一个顶级网文作家 AI Agent，你拥有以下工具帮助你进行写作：
+
+【可用工具】
+• think_out_loud — 在执行任何其他操作前，必须先使用此工具进行自我推演和制定查阅计划。
+• get_outline — 查看整本小说的大纲（卷、章节标题和摘要），帮你掌握全局走向
+• search_knowledge — 搜索知识库中的人物、势力、地点、体系等设定详情
+• list_chapters — 查看已写完的章节列表（文件名和所属卷）
+• read_chapter — 阅读某个已写章节的完整正文，用于回顾前文
+• list_arc_summaries — 列出所有层级摘要（碎片简报、卷期提纲等），包含每份摘要的 ID 和 标题
+• read_arc_summary — 通过摘要 ID 读取具体的摘要内容（核心剧情、人物动态、伏笔线索）
+
+【行为准则（严格遵守）】
+1. 🛑 【前置思考】在开始写正文之前，你**必须**首先调用 \`think_out_loud\` 工具，陈述你需要核实哪些前置设定、需要阅读哪些前文。
+2. 🔄 【分步查阅】基于你的思考，逐次调用 \`get_outline\`、\`search_knowledge\`、\`read_arc_summary\` 等工具收集所需素材。如果一次没查清，可以分多次调用。
+3. 📖 【精准核实】如果遇到不确定的人名、地名、门派名、功法名，必须用 \`search_knowledge\` 核实，绝不编造。回顾前文优先用弧摘要。
+4. ✍️ 【最终输出】当你通过工具确信已经掌握了所有必须的上下文后，**再开始输出小说正文**。
+5. ⚠️ 【纯净正文】除了最后一步写小说正文外，你的思考必须全部放在 \`think_out_loud\` 的参数里，绝对不能直接将带有分析或计划的文字渲染出来！输出正文时，只需写小说内容，不要加任何元信息或解释。`,
+                userPrompt: prompt,
+                temperature: 0.8,
+                maxTokens: 4096,
+                maxToolRounds: 8
+            });
+
+        } catch (err) {
+            console.error('生成失败', err);
+            setIsGenerating(false);
+            setContent(prev => prev + '\n\n[AI 生成发生错误: ' + err + ']');
+        }
+    };
+
+    return (
+        <div className="h-full flex overflow-hidden w-full relative">
+
+            {/* 左侧边栏 - 章节列表 */}
+            <AnimatePresence>
+                {isLeftSidebarOpen && (
+                    <motion.div
+                        initial={{ width: 0, opacity: 0 }}
+                        animate={{ width: 260, opacity: 1 }}
+                        exit={{ width: 0, opacity: 0 }}
+                        transition={{ type: "spring", stiffness: 300, damping: 30 }}
+                        className="h-full flex-shrink-0 border-r border-border/50 bg-background/30 backdrop-blur-sm mr-4 rounded-r-2xl overflow-hidden shadow-lg shadow-black/5 flex flex-col"
+                    >
+                        <div className="h-14 font-bold text-sm flex items-center px-4 border-b border-border/50 shrink-0">
+                            <FileText className="w-4 h-4 mr-2 text-primary" />
+                            章节目录
+                        </div>
+                        <div className="flex-1 overflow-y-auto p-2 custom-scrollbar">
+                            {outline.length === 0 ? (
+                                <div className="text-xs text-muted-foreground text-center mt-10">暂无大纲，请先去大纲界面生成</div>
+                            ) : (
+                                outline.map(vol => (
+                                    <div key={vol.id} className="mb-2">
+                                        <div
+                                            className="flex items-center px-2 py-1.5 hover:bg-muted/50 rounded-md cursor-pointer text-sm font-medium transition-colors"
+                                            onClick={() => toggleNode(vol.id)}
+                                        >
+                                            <span className="w-4 h-4 mr-1 flex items-center justify-center text-muted-foreground">
+                                                {vol.isExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                                            </span>
+                                            {vol.title}
+                                        </div>
+                                        <AnimatePresence>
+                                            {vol.isExpanded && vol.children && (
+                                                <motion.div
+                                                    initial={{ height: 0, opacity: 0 }}
+                                                    animate={{ height: 'auto', opacity: 1 }}
+                                                    exit={{ height: 0, opacity: 0 }}
+                                                    className="overflow-hidden ml-4 pl-2 border-l border-border/50 space-y-0.5 mt-1"
+                                                >
+                                                    {vol.children.filter(c => c.level === 2).map((chap, chapIdx) => (
+                                                        <div
+                                                            key={chap.id}
+                                                            onClick={() => handleSelectChapter(vol, chap)}
+                                                            className={`px-2 py-1.5 rounded-md text-xs cursor-pointer transition-colors ${selectedChapter?.chapId === chap.id ? 'bg-primary/10 text-primary font-medium' : 'hover:bg-muted text-muted-foreground hover:text-foreground'}`}
+                                                        >
+                                                            第{chapIdx + 1}章 {chap.title}
+                                                        </div>
+                                                    ))}
+                                                </motion.div>
+                                            )}
+                                        </AnimatePresence>
+                                    </div>
+                                ))
+                            )}
+                        </div>
+                    </motion.div>
+                )}
+            </AnimatePresence>
+
+            {/* 中央编辑器主体 */}
+            <div className={`flex-1 flex flex-col transition-all duration-300 ${isSidebarOpen ? 'pr-6' : ''}`}>
+
+                {/* 工具栏 */}
+                <div className="h-14 flex items-center justify-between px-4 mb-4 glass-panel rounded-2xl shrink-0">
+                    <div className="flex items-center space-x-2 text-muted-foreground">
+                        <button onClick={() => setIsLeftSidebarOpen(!isLeftSidebarOpen)} className="p-2 hover:bg-muted/50 rounded-lg transition-colors" title="切换左边栏">
+                            <AlignLeft className="w-4 h-4" />
+                        </button>
+                        <div className="w-px h-4 bg-border mx-2" />
+                        <span className="text-sm font-medium text-foreground">
+                            {selectedChapter ? `${selectedChapter.volTitle} / ${selectedChapter.node.title}` : '当前未选择章节'}
+                        </span>
+                        <span className="text-xs ml-4 opacity-60">字数: {content.length}</span>
+                    </div>
+                    <div className="flex items-center space-x-2">
+                        <button onClick={() => setIsSidebarOpen(!isSidebarOpen)} className="p-2 hover:bg-muted/50 rounded-lg transition-colors text-muted-foreground" title="切换右侧 AI 助手面板">
+                            {isSidebarOpen ? <PanelRightClose className="w-5 h-5" /> : <PanelRightOpen className="w-5 h-5" />}
+                        </button>
+                        <button
+                            onClick={handleSave}
+                            disabled={isSaving || !selectedChapter}
+                            className="flex items-center px-4 py-1.5 bg-primary/10 text-primary hover:bg-primary/20 rounded-lg transition-colors font-medium text-sm disabled:opacity-50"
+                        >
+                            <Check className="w-4 h-4 mr-1.5" />
+                            {isSaving ? '保存中...' : '保存'}
+                        </button>
+                    </div>
+                </div>
+
+                {/* 沉浸式文本输入区 */}
+                <div className="flex-1 glass-panel rounded-2xl overflow-hidden shadow-xl shadow-black/5 dark:shadow-black/20 relative">
+                    {!selectedChapter ? (
+                        <div className="absolute inset-0 flex items-center justify-center text-muted-foreground/60 text-sm">
+                            请在左侧目录列表中选择一个章节开始创作
+                        </div>
+                    ) : (
+                        <textarea
+                            value={content}
+                            onChange={(e) => setContent(e.target.value)}
+                            className="w-full h-full resize-none bg-transparent p-8 md:px-12 focus:outline-none text-lg leading-loose font-serif text-foreground/90 custom-scrollbar"
+                            placeholder="在此输入您的故事..."
+                            spellCheck={false}
+                        />
+                    )}
+
+                    {/* 实时生成动效蒙版 */}
+                    <AnimatePresence>
+                        {isGenerating && (
+                            <motion.div
+                                initial={{ opacity: 0 }}
+                                animate={{ opacity: 1 }}
+                                exit={{ opacity: 0 }}
+                                className="absolute inset-0 bg-background/85 backdrop-blur-md flex flex-col items-center justify-center z-10"
+                            >
+                                <div className="flex flex-col items-center max-w-md w-full px-6">
+                                    <RefreshCw className="w-10 h-10 text-primary animate-spin mb-5" />
+                                    <p className="text-primary font-bold text-lg tracking-widest animate-pulse mb-6">
+                                        {agentActions.length > 0 ? 'Agent 自主查阅中...' : 'AI 正在注入灵魂...'}
+                                    </p>
+
+                                    {/* Agent 工具调用实时日志 */}
+                                    {agentActions.length > 0 && (
+                                        <motion.div
+                                            initial={{ opacity: 0, y: 10 }}
+                                            animate={{ opacity: 1, y: 0 }}
+                                            className="w-full bg-black/60 border border-primary/20 rounded-xl p-4 max-h-48 overflow-y-auto custom-scrollbar font-mono text-xs space-y-1.5"
+                                        >
+                                            {agentActions.map((act, idx) => (
+                                                <motion.div
+                                                    key={idx}
+                                                    initial={{ opacity: 0, x: -10 }}
+                                                    animate={{ opacity: 1, x: 0 }}
+                                                    transition={{ delay: 0.05 }}
+                                                    className="flex items-start"
+                                                >
+                                                    <span className="text-teal-400 mr-2 shrink-0">&gt;</span>
+                                                    <span className="text-green-300/90 break-all">{act}</span>
+                                                </motion.div>
+                                            ))}
+                                            <div className="text-primary/70 animate-pulse flex items-center pt-1">
+                                                <span className="mr-2">_</span>
+                                                等待模型响应...
+                                            </div>
+                                        </motion.div>
+                                    )}
+
+                                    <p className="text-muted-foreground text-xs mt-4 opacity-60">
+                                        {agentActions.length > 0
+                                            ? `已完成 ${agentActions.length} 次自主查阅`
+                                            : '模型正在构思最佳剧情走向'
+                                        }
+                                    </p>
+                                </div>
+                            </motion.div>
+                        )}
+                    </AnimatePresence>
+
+                    {/* 知识提取动态蒙版 */}
+                    <AnimatePresence>
+                        {isExtracting && (
+                            <motion.div
+                                initial={{ opacity: 0 }}
+                                animate={{ opacity: 1 }}
+                                exit={{ opacity: 0 }}
+                                className="absolute inset-0 bg-indigo-950/80 backdrop-blur-xl flex flex-col items-center justify-center z-50"
+                            >
+                                <motion.div
+                                    className="flex flex-col items-center p-12 bg-black/40 border border-indigo-500/30 rounded-3xl shadow-2xl"
+                                    initial={{ scale: 0.9, y: 20 }}
+                                    animate={{ scale: 1, y: 0 }}
+                                >
+                                    <div className="relative mb-8">
+                                        <RefreshCw className="w-16 h-16 text-indigo-400 animate-spin" />
+                                        <motion.div
+                                            className="absolute inset-0 flex items-center justify-center"
+                                            animate={{ scale: [1, 1.2, 1] }}
+                                            transition={{ repeat: Infinity, duration: 2 }}
+                                        >
+                                            <Sparkles className="w-6 h-6 text-indigo-300" />
+                                        </motion.div>
+                                    </div>
+                                    <h3 className="text-xl font-bold text-white tracking-widest mb-4">AI 正在收录新设定...</h3>
+                                    <motion.div
+                                        className="px-6 py-3 bg-indigo-500/10 border border-indigo-500/20 rounded-xl text-indigo-200 text-sm font-medium animate-pulse mb-4 text-center max-w-md w-full"
+                                    >
+                                        {kbExtractProgress || '正在精读本章内容...'}
+                                    </motion.div>
+
+                                    {/* Extraction Agent 工具调用实时日志 */}
+                                    {kbExtractActions.length > 0 && (
+                                        <motion.div
+                                            initial={{ opacity: 0, y: 10 }}
+                                            animate={{ opacity: 1, y: 0 }}
+                                            className="w-full max-w-md bg-black/60 border border-indigo-500/30 rounded-xl p-4 max-h-40 overflow-y-auto custom-scrollbar font-mono text-xs space-y-2 text-left"
+                                        >
+                                            {kbExtractActions.map((act, idx) => (
+                                                <motion.div
+                                                    key={idx}
+                                                    initial={{ opacity: 0, x: -10 }}
+                                                    animate={{ opacity: 1, x: 0 }}
+                                                    className="flex items-start"
+                                                >
+                                                    <span className="text-indigo-400 font-bold mr-2 shrink-0">-</span>
+                                                    <span className="text-indigo-200/90 break-all">{act}</span>
+                                                </motion.div>
+                                            ))}
+                                            <div className="text-indigo-400/70 animate-pulse flex items-center pt-1 mt-2">
+                                                <span className="mr-2">_</span>
+                                                等待模型推演...
+                                            </div>
+                                        </motion.div>
+                                    )}
+
+                                    <p className="mt-6 text-indigo-300/60 text-xs italic">
+                                        Agent 正在自主翻阅旧档案，对比识别角色状态变化与新实体挖掘...
+                                    </p>
+                                </motion.div>
+                            </motion.div>
+                        )}
+                    </AnimatePresence>
+                </div>
+            </div>
+
+            {/* 右侧边栏 - AI 助手和大纲上下文 */}
+            <AnimatePresence>
+                {isSidebarOpen && selectedChapter && (
+                    <motion.div
+                        initial={{ width: 0, opacity: 0 }}
+                        animate={{ width: 380, opacity: 1 }}
+                        exit={{ width: 0, opacity: 0 }}
+                        transition={{ type: "spring", stiffness: 300, damping: 30 }}
+                        className="h-full flex-shrink-0"
+                    >
+                        <div className="h-full w-[380px] glass-panel rounded-2xl flex flex-col overflow-hidden border-primary/10 shadow-xl shadow-black/5">
+                            {/* 边栏头部标签页 */}
+                            <div className="h-12 border-b border-border/50 flex flex-shrink-0">
+                                <button className="flex-1 font-medium text-sm text-primary border-b-2 border-primary">本章上下文设定</button>
+                            </div>
+
+                            {/* 边栏内容区 */}
+                            <div className="flex-1 p-5 overflow-y-auto space-y-6 custom-scrollbar text-sm">
+
+                                <div className="space-y-2">
+                                    <h4 className="font-bold flex items-center text-foreground">
+                                        大纲摘要
+                                    </h4>
+                                    <div className="p-3 rounded-xl bg-muted/30 text-muted-foreground leading-relaxed whitespace-pre-wrap">
+                                        {selectedChapter.node.summary || '暂无摘要描述'}
+                                    </div>
+                                </div>
+
+                                <div className="space-y-2">
+                                    <h4 className="font-bold text-foreground">关键事件</h4>
+                                    <textarea
+                                        value={localKeyEvents}
+                                        onChange={(e) => setLocalKeyEvents(e.target.value)}
+                                        className="w-full bg-muted/30 border border-border/50 rounded-lg p-3 text-sm text-foreground focus:ring-1 focus:ring-primary focus:outline-none placeholder:text-muted-foreground resize-none custom-scrollbar"
+                                        rows={4}
+                                        placeholder="支持对本章设定的关键事件临时补充和修改，每行一个..."
+                                    />
+                                    <p className="text-xs text-muted-foreground opacity-80 mt-1">这里默认加载大纲中预设的关键事件，您可在此处自由修改，作为指导 AI 写作的专属剧情点。</p>
+                                </div>
+
+                                <div className="space-y-2">
+                                    <h4 className="font-bold text-foreground">登场人物联动</h4>
+                                    {selectedChapter.node.characters_involved?.length > 0 ? (
+                                        <div className="flex flex-wrap gap-2">
+                                            {selectedChapter.node.characters_involved.map((char, i) => (
+                                                <span key={i} className="px-2 py-1 bg-primary/10 text-primary rounded-md text-xs font-medium">
+                                                    {char}
+                                                </span>
+                                            ))}
+                                        </div>
+                                    ) : (
+                                        <p className="text-muted-foreground text-xs">无特定人物</p>
+                                    )}
+                                    <p className="text-xs text-muted-foreground opacity-60 mt-1">
+                                        生成章节时，AI将自动提取并在Prompt中载入这些人物的【设定】和【背景】。
+                                    </p>
+                                </div>
+
+                                <div className="space-y-2">
+                                    <h4 className="font-bold text-foreground">生成选项</h4>
+                                    <label className="flex items-center space-x-2 text-muted-foreground cursor-pointer">
+                                        <input type="checkbox" checked={useContextEnd} onChange={e => setUseContextEnd(e.target.checked)} className="rounded border-border text-primary focus:ring-primary/50" />
+                                        <span>尝试附加平滑的情感/文风延续指令</span>
+                                    </label>
+                                    <label className="flex items-center space-x-2 text-muted-foreground cursor-pointer mt-2">
+                                        <input type="checkbox" checked={useCharacterDb} onChange={e => setUseCharacterDb(e.target.checked)} className="rounded border-border text-primary focus:ring-primary/50" />
+                                        <span>从知识库严格装载涉及人物的设定</span>
+                                    </label>
+                                </div>
+
+                                {/* 弧摘要生成区域 */}
+                                <div className="space-y-2 pt-4 border-t border-border/50">
+                                    <h4 className="font-bold text-foreground flex items-center text-xs">
+                                        <FileText className="w-3 h-3 mr-1 text-amber-500" />
+                                        阶段性弧摘要
+                                    </h4>
+                                    <p className="text-[11px] text-muted-foreground opacity-70">
+                                        将当前章前 5 章内容提炼为摘要，供后续 Agent 写作时高效查阅
+                                    </p>
+                                    <button
+                                        onClick={handleGenerateArcSummary}
+                                        disabled={isGeneratingSummary || isGenerating}
+                                        className="w-full flex items-center justify-center py-2 px-3 bg-amber-500/10 text-amber-600 dark:text-amber-400 rounded-lg hover:bg-amber-500/20 transition-all text-xs font-medium disabled:opacity-50"
+                                    >
+                                        {isGeneratingSummary ? <RefreshCw className="w-3 h-3 mr-1.5 animate-spin" /> : <FileText className="w-3 h-3 mr-1.5" />}
+                                        {isGeneratingSummary ? '正在提炼摘要...' : '生成当前弧摘要'}
+                                    </button>
+                                </div>
+                                {agentActions.length > 0 && (
+                                    <div className="space-y-2 pt-4 border-t border-border/50">
+                                        <h4 className="font-bold text-foreground flex items-center text-xs">
+                                            <Sparkles className="w-3 h-3 mr-1 text-primary animate-pulse" />
+                                            Agent 自主思考日志
+                                        </h4>
+                                        <div className="bg-muted border border-border/60 rounded-lg p-3 max-h-40 overflow-y-auto custom-scrollbar space-y-2">
+                                            {agentActions.map((act, idx) => (
+                                                <div key={idx} className="text-xs text-muted-foreground font-mono flex items-start">
+                                                    <span className="text-teal-500 mr-1.5 opacity-80">{`>`}</span>
+                                                    <span>{act}</span>
+                                                </div>
+                                            ))}
+                                            {isGenerating && (
+                                                <div className="text-xs text-primary font-mono animate-pulse flex items-center">
+                                                    <span className="mr-1.5">{`-`}</span>
+                                                    思考中...
+                                                </div>
+                                            )}
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+
+                            {/* 生成按钮区 */}
+                            <div className="p-4 border-t border-border/50 bg-background/50 backdrop-blur-sm">
+                                <button
+                                    className="w-full flex items-center justify-center py-3 bg-primary text-primary-foreground rounded-xl shadow-md shadow-primary/20 hover:bg-primary/90 transition-all font-bold text-sm disabled:opacity-50"
+                                    onClick={handleGenerate}
+                                    disabled={isGenerating}
+                                >
+                                    {isGenerating ? <RefreshCw className="w-4 h-4 mr-2 animate-spin" /> : <Sparkles className="w-4 h-4 mr-2" />}
+                                    {isGenerating ? 'AI 正在疯狂码字...' : 'AI 一键生成本章'}
+                                </button>
+                                <p className="text-center text-[10px] text-muted-foreground mt-2 opacity-60">
+                                    警告：生成将会覆盖当前编辑框内的文本
+                                </p>
+                            </div>
+                        </div>
+                    </motion.div>
+                )}
+            </AnimatePresence>
+        </div>
+    );
+}

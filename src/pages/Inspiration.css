@@ -1,0 +1,81 @@
+.markdown-content {
+    @apply leading-relaxed;
+}
+
+.markdown-content h1 {
+    @apply text-xl font-bold mt-6 mb-4 text-primary border-b border-primary/10 pb-2;
+}
+
+.markdown-content h2 {
+    @apply text-lg font-bold mt-5 mb-3 text-primary/90;
+}
+
+.markdown-content h3 {
+    @apply text-base font-bold mt-4 mb-2 text-foreground/90;
+}
+
+.markdown-content p {
+    @apply mb-4 text-foreground/80 leading-loose;
+}
+
+.markdown-content ul,
+.markdown-content ol {
+    @apply mb-4 pl-6 space-y-1.5;
+}
+
+.markdown-content ul {
+    @apply list-disc;
+}
+
+.markdown-content ol {
+    @apply list-decimal;
+}
+
+.markdown-content li {
+    @apply text-foreground/80;
+}
+
+.markdown-content strong {
+    @apply font-bold text-primary/80;
+}
+
+.markdown-content em {
+    @apply italic text-foreground/70;
+}
+
+.markdown-content blockquote {
+    @apply border-l-4 border-primary/20 bg-primary/5 px-4 py-2 my-4 rounded-r-lg italic text-muted-foreground;
+}
+
+.markdown-content code {
+    @apply bg-muted px-1.5 py-0.5 rounded text-xs font-mono text-primary;
+}
+
+.markdown-content pre {
+    @apply bg-muted/50 p-4 rounded-xl my-4 overflow-x-auto border border-border/50;
+}
+
+.markdown-content pre code {
+    @apply bg-transparent p-0 text-foreground/90 leading-normal;
+}
+
+.markdown-content table {
+    @apply w-full border-collapse my-4 text-xs;
+}
+
+.markdown-content th,
+.markdown-content td {
+    @apply border border-border/50 p-2 text-left;
+}
+
+.markdown-content th {
+    @apply bg-muted/50 font-bold;
+}
+
+.markdown-content hr {
+    @apply my-6 border-border/30;
+}
+
+.markdown-content a {
+    @apply text-primary hover:underline underline-offset-4 decoration-primary/30;
+}

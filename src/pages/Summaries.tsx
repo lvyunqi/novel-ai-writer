@@ -1,0 +1,487 @@
+import { useState, useEffect, useMemo } from 'react'
+import { motion, AnimatePresence } from 'framer-motion'
+import {
+    ScrollText,
+    ChevronRight,
+    ChevronDown,
+    Zap,
+    CheckCircle2,
+    Loader2,
+    Layers,
+    History,
+    FileText,
+    ArrowRight
+} from 'lucide-react'
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { useAppStore } from '../store'
+import { cn } from '../lib/utils'
+
+interface TieredSummary {
+    id: string
+    volume: string
+    tier: number
+    start_chapter: number
+    end_chapter: number
+    title: string
+    content: string
+    created_at: string
+    sub_summary_ids: string[]
+}
+
+interface OutlineNode {
+    id: string
+    title: string
+    type: 'volume' | 'chapter' | 'section'
+    children?: OutlineNode[]
+}
+
+export default function Summaries() {
+    const { projectPath, llmEndpoint, llmApiKey, llmModel } = useAppStore()
+    const [summaries, setSummaries] = useState<TieredSummary[]>([])
+    const [outline, setOutline] = useState<OutlineNode[]>([])
+    const [loading, setLoading] = useState(true)
+    const [selectedSummary, setSelectedSummary] = useState<TieredSummary | null>(null)
+    const [isGenerating, setIsGenerating] = useState(false)
+    const [genProgress, setGenProgress] = useState('')
+    const [genLogs, setGenLogs] = useState<string[]>([])
+    const [expandedVolumes, setExpandedVolumes] = useState<string[]>([])
+
+    const loadData = async () => {
+        if (!projectPath) return
+        setLoading(true)
+        try {
+            const [sumRes, outRes] = await Promise.all([
+                invoke('list_summaries', { projectPath }) as Promise<TieredSummary[]>,
+                invoke('load_outline', { projectPath }) as Promise<any>
+            ])
+            setSummaries(sumRes)
+            const outlineData = outRes.data ? JSON.parse(outRes.data) : { volumes: [] }
+            const volumes = outlineData.volumes || []
+            setOutline(volumes)
+
+            // 默认展开第一个卷
+            if (volumes.length > 0) {
+                setExpandedVolumes([volumes[0].id])
+            }
+        } catch (err) {
+            console.error('Failed to load summary data:', err)
+        } finally {
+            setLoading(false)
+        }
+    }
+
+    useEffect(() => {
+        loadData()
+    }, [projectPath])
+
+    // 计算状态：哪些章节范围还需要 T1 总结
+    const summaryStatus = useMemo(() => {
+        const statusMap: Record<string, { t1: boolean[]; t2: boolean; t3: boolean }> = {}
+
+        outline.forEach(vol => {
+            if (vol.type !== 'volume') return
+            const chapters = vol.children || []
+            const totalChapters = chapters.length
+            const t1Status = new Array(Math.ceil(totalChapters / 5)).fill(false)
+
+            // 检查 T1
+            summaries.filter(s => s.volume === vol.title && s.tier === 1).forEach(s => {
+                const index = Math.floor((s.start_chapter - 1) / 5)
+                if (index >= 0 && index < t1Status.length) t1Status[index] = true
+            })
+
+            // 检查 T3
+            const hasT3 = summaries.some(s => s.volume === vol.title && s.tier === 3)
+
+            statusMap[vol.id] = {
+                t1: t1Status,
+                t2: summaries.some(s => s.volume === vol.title && s.tier === 2),
+                t3: hasT3
+            }
+        })
+        return statusMap
+    }, [outline, summaries])
+
+    const toggleVolume = (id: string) => {
+        setExpandedVolumes(prev =>
+            prev.includes(id) ? prev.filter(v => v !== id) : [...prev, id]
+        )
+    }
+
+    const handleAutoOrchestrate = async (volTitle: string) => {
+        setIsGenerating(true)
+        setGenLogs([])
+        setGenProgress('正在扫描剧情断点...')
+
+        const unlisten = await listen<string>('kb-extract-progress', (event) => {
+            const payload = event.payload
+            if (payload.includes('🧠') || payload.includes('🔍')) {
+                setGenLogs(prev => [payload, ...prev].slice(0, 10))
+            } else {
+                setGenProgress(payload)
+            }
+        })
+
+        try {
+            // 自动化编排逻辑：
+            // 1. 检查缺失的 T1 并生成
+            // 2. 检查缺失的 T2 并生成
+            // 3. 检查缺失的 T3 并生成
+            // 这里我们调用后端一个聚合指令，或者前端循环调用
+
+            const vol = outline.find(v => v.title === volTitle)
+            if (!vol) throw new Error('Volume not found')
+
+            const chapters = vol.children || []
+            const numT1Groups = Math.ceil(chapters.length / 5)
+
+            let currentSummaries = [...summaries]
+
+            // Step 1: 扫描并生成缺失的 T1
+            for (let i = 0; i < numT1Groups; i++) {
+                const start = i * 5 + 1
+                const end = Math.min((i + 1) * 5, chapters.length)
+
+                const exists = currentSummaries.find(s =>
+                    s.volume === volTitle && s.tier === 1 && s.start_chapter === start
+                )
+
+                if (!exists) {
+                    setGenProgress(`正在提炼 T1 简报：第 ${start}~${end} 章...`)
+                    await invoke('generate_tiered_summary', {
+                        projectPath,
+                        volume: volTitle,
+                        tier: 1,
+                        startChapter: start,
+                        endChapter: end,
+                        subSummaryIds: [],
+                        endpoint: llmEndpoint,
+                        apiKey: llmApiKey,
+                        model: llmModel
+                    })
+                    // 重新加载并更新局部数据缓存
+                    const updated = await invoke<TieredSummary[]>('list_summaries', { projectPath })
+                    currentSummaries = updated
+                    setSummaries(updated)
+                }
+            }
+
+            // Step 2: 聚合 T2 (如果满足条件且缺失)
+            const t1Ids = currentSummaries
+                .filter(s => s.volume === volTitle && s.tier === 1)
+                .map(s => s.id)
+
+            if (t1Ids.length >= 2) { // 降低门槛：只要有两组 T1 (即10章) 就生成 T2
+                const t2Exists = currentSummaries.find(s => s.volume === volTitle && s.tier === 2)
+                if (!t2Exists) {
+                    setGenProgress('所有一级简报已就绪，正在递归生成 Tier 2 卷期提纲...')
+                    await invoke('generate_tiered_summary', {
+                        projectPath,
+                        volume: volTitle,
+                        tier: 2,
+                        startChapter: 1,
+                        endChapter: chapters.length,
+                        subSummaryIds: t1Ids,
+                        endpoint: llmEndpoint,
+                        apiKey: llmApiKey,
+                        model: llmModel
+                    })
+                    const updated = await invoke<TieredSummary[]>('list_summaries', { projectPath })
+                    currentSummaries = updated
+                    setSummaries(updated)
+                }
+            }
+
+            // Step 3: 聚合 T3
+            const t2Ids = currentSummaries
+                .filter(s => s.volume === volTitle && s.tier === 2)
+                .map(s => s.id)
+
+            if (t2Ids.length > 0) {
+                const t3Exists = currentSummaries.find(s => s.volume === volTitle && s.tier === 3)
+                if (!t3Exists) {
+                    setGenProgress('正在铸就终极卷宗 (Tier 3)...')
+                    await invoke('generate_tiered_summary', {
+                        projectPath,
+                        volume: volTitle,
+                        tier: 3,
+                        startChapter: 1,
+                        endChapter: chapters.length,
+                        subSummaryIds: t2Ids,
+                        endpoint: llmEndpoint,
+                        apiKey: llmApiKey,
+                        model: llmModel
+                    })
+                    const updated = await invoke<TieredSummary[]>('list_summaries', { projectPath })
+                    currentSummaries = updated
+                    setSummaries(updated)
+                }
+            }
+
+            setGenProgress('编排任务已圆满完成！')
+            setTimeout(() => setIsGenerating(false), 2000)
+
+        } catch (err: any) {
+            setGenProgress(`失败: ${err.message || err}`)
+            setTimeout(() => setIsGenerating(false), 4000)
+        } finally {
+            if (unlisten) unlisten()
+        }
+    }
+
+    return (
+        <div className="h-full flex flex-col space-y-6">
+            {/* Header */}
+            <div className="flex items-center justify-between glass-panel p-6 rounded-2xl shadow-lg border-primary/10">
+                <div className="flex items-center gap-4">
+                    <div className="p-3 bg-primary/10 rounded-xl">
+                        <Layers className="w-8 h-8 text-primary" />
+                    </div>
+                    <div>
+                        <h1 className="text-2xl font-bold tracking-tight">剧情简报与层级索引</h1>
+                        <p className="text-muted-foreground text-sm">通过三级金字塔模型，为 AI 打造跨越整卷的纵向记忆</p>
+                    </div>
+                </div>
+                <div className="flex items-center gap-3">
+                    <div className="text-right mr-4 px-4 py-1.5 bg-muted/30 rounded-full border border-border/50">
+                        <span className="text-xs text-muted-foreground">累计摘要: </span>
+                        <span className="text-sm font-bold text-primary">{summaries.length}</span>
+                    </div>
+                </div>
+            </div>
+
+            <div className="flex-1 flex gap-6 overflow-hidden">
+                {/* Left: Tier Tree View */}
+                <div className="w-80 glass-panel rounded-2xl flex flex-col overflow-hidden border-border/40 shadow-xl">
+                    <div className="p-4 border-b border-border/50 bg-muted/20 flex items-center justify-between">
+                        <span className="text-xs font-bold uppercase tracking-widest text-muted-foreground">时序层级树</span>
+                        <History className="w-4 h-4 text-muted-foreground/50" />
+                    </div>
+
+                    <div className="flex-1 overflow-y-auto p-4 custom-scrollbar">
+                        {outline.map(vol => (
+                            <div key={vol.id} className="mb-6">
+                                <button
+                                    onClick={() => toggleVolume(vol.id)}
+                                    className="w-full flex items-center group py-2 px-1 hover:bg-primary/5 rounded-lg transition-colors mb-2"
+                                >
+                                    {expandedVolumes.includes(vol.id) ? <ChevronDown className="w-4 h-4 mr-2 text-primary" /> : <ChevronRight className="w-4 h-4 mr-2" />}
+                                    <span className="font-bold text-sm truncate">{vol.title}</span>
+                                    <div className="ml-auto opacity-0 group-hover:opacity-100 transition-opacity">
+                                        <Zap
+                                            onClick={(e) => { e.stopPropagation(); handleAutoOrchestrate(vol.title); }}
+                                            className="w-4 h-4 text-amber-500 hover:scale-125 transition-transform cursor-pointer"
+                                        />
+                                    </div>
+                                </button>
+
+                                <AnimatePresence>
+                                    {expandedVolumes.includes(vol.id) && (
+                                        <motion.div
+                                            initial={{ height: 0, opacity: 0 }}
+                                            animate={{ height: 'auto', opacity: 1 }}
+                                            exit={{ height: 0, opacity: 0 }}
+                                            className="ml-4 pl-4 border-l-2 border-primary/10 overflow-hidden space-y-3"
+                                        >
+                                            {/* Tier 3 node */}
+                                            <SummaryNode
+                                                tier={3}
+                                                active={summaryStatus[vol.id]?.t3}
+                                                onClick={() => {
+                                                    const s = summaries.find(s => s.volume === vol.title && s.tier === 3)
+                                                    if (s) setSelectedSummary(s)
+                                                }}
+                                            />
+
+                                            {/* Tier 2 node */}
+                                            <SummaryNode
+                                                tier={2}
+                                                active={summaryStatus[vol.id]?.t2}
+                                                onClick={() => {
+                                                    const s = summaries.find(s => s.volume === vol.title && s.tier === 2)
+                                                    if (s) setSelectedSummary(s)
+                                                }}
+                                            />
+
+                                            {/* Tier 1 nodes (grouped by 5) */}
+                                            <div className="pt-2">
+                                                <div className="text-[10px] font-bold text-muted-foreground/60 mb-2 mt-1">TIER 1 碎片</div>
+                                                <div className="grid grid-cols-5 gap-2">
+                                                    {summaryStatus[vol.id]?.t1.map((active, idx) => (
+                                                        <button
+                                                            key={idx}
+                                                            onClick={() => {
+                                                                const s = summaries.find(s =>
+                                                                    s.volume === vol.title &&
+                                                                    s.tier === 1 &&
+                                                                    s.start_chapter === (idx * 5 + 1)
+                                                                )
+                                                                if (s) setSelectedSummary(s)
+                                                            }}
+                                                            className={cn(
+                                                                "w-full aspect-square rounded-md flex items-center justify-center transition-all border",
+                                                                active
+                                                                    ? "bg-primary/20 border-primary/30 text-primary shadow-sm shadow-primary/10"
+                                                                    : "bg-muted/30 border-border/50 text-muted-foreground/30 hover:bg-muted/50"
+                                                            )}
+                                                            title={`第 ${idx * 5 + 1} ~ ${Math.min((idx + 1) * 5, (vol.children?.length || 0))} 章`}
+                                                        >
+                                                            {active ? <CheckCircle2 className="w-3.5 h-3.5" /> : idx + 1}
+                                                        </button>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        </motion.div>
+                                    )}
+                                </AnimatePresence>
+                            </div>
+                        ))}
+                    </div>
+
+                    <div className="p-4 bg-muted/10 border-t border-border/50">
+                        <button
+                            onClick={() => loadData()}
+                            className="w-full flex items-center justify-center gap-2 py-2 text-xs font-medium text-muted-foreground hover:text-primary transition-colors hover:bg-primary/5 rounded-lg"
+                        >
+                            <Loader2 className={cn("w-3 h-3", loading && "animate-spin")} />
+                            刷新简报数据
+                        </button>
+                    </div>
+                </div>
+
+                {/* Right: Content View */}
+                <div className="flex-1 glass-panel rounded-2xl flex flex-col overflow-hidden border-border/40 shadow-xl relative">
+                    {!selectedSummary ? (
+                        <div className="flex-1 flex flex-col items-center justify-center text-muted-foreground px-12 text-center">
+                            <div className="w-20 h-20 bg-muted/20 rounded-full flex items-center justify-center mb-6">
+                                <ScrollText className="w-10 h-10 opacity-20" />
+                            </div>
+                            <h3 className="text-xl font-bold text-foreground/80 mb-2">未选择内容</h3>
+                            <p className="max-w-xs text-sm leading-relaxed">
+                                请在左侧时序层级中选择一份摘要，或点击 <Zap className="w-3 h-3 inline text-amber-500" /> 进行自动化编排提炼。
+                            </p>
+                        </div>
+                    ) : (
+                        <motion.div
+                            key={selectedSummary.id}
+                            initial={{ opacity: 0, y: 10 }}
+                            animate={{ opacity: 1, y: 0 }}
+                            className="flex-1 flex flex-col"
+                        >
+                            <div className="p-8 border-b border-border/50">
+                                <div className="flex items-center gap-3 mb-4">
+                                    <TierBadge tier={selectedSummary.tier} />
+                                    <span className="text-xs text-muted-foreground font-mono">{selectedSummary.created_at}</span>
+                                </div>
+                                <h2 className="text-3xl font-bold tracking-tight mb-2 underline decoration-primary/20 decoration-4 underline-offset-8">
+                                    {selectedSummary.title}
+                                </h2>
+                                <p className="text-muted-foreground text-sm">
+                                    范围: 第 {selectedSummary.start_chapter} 至 {selectedSummary.end_chapter} 章
+                                </p>
+                            </div>
+                            <div className="flex-1 p-8 overflow-y-auto custom-scrollbar prose prose-sm dark:prose-invert max-w-none">
+                                <div className="markdown-content">
+                                    {selectedSummary.content.split('\n').map((line, i) => {
+                                        if (line.startsWith('## ')) return <h3 key={i} className="text-xl font-bold mt-8 mb-4 flex items-center"><ArrowRight className="w-4 h-4 mr-2 text-primary" />{line.slice(3)}</h3>
+                                        return <p key={i} className="mb-4 text-foreground/80 leading-loose">{line}</p>
+                                    })}
+                                </div>
+                            </div>
+                        </motion.div>
+                    )}
+
+                    {/* Mask for Generation */}
+                    <AnimatePresence>
+                        {isGenerating && (
+                            <motion.div
+                                initial={{ opacity: 0 }}
+                                animate={{ opacity: 1 }}
+                                exit={{ opacity: 0 }}
+                                className="absolute inset-0 bg-background/90 backdrop-blur-xl flex flex-col items-center justify-center z-50 p-12"
+                            >
+                                <div className="max-w-md w-full flex flex-col items-center">
+                                    <div className="relative mb-8">
+                                        <motion.div
+                                            animate={{ rotate: 360 }}
+                                            transition={{ duration: 4, repeat: Infinity, ease: "linear" }}
+                                            className="w-24 h-24 border-4 border-dashed border-primary/30 rounded-full"
+                                        />
+                                        <div className="absolute inset-0 flex items-center justify-center">
+                                            <Zap className="w-10 h-10 text-amber-500 animate-pulse" />
+                                        </div>
+                                    </div>
+
+                                    <h3 className="text-2xl font-bold text-white tracking-widest mb-4">智能编排中...</h3>
+
+                                    <motion.div
+                                        className="px-6 py-3 bg-primary/10 border border-primary/20 rounded-xl text-primary text-sm font-medium animate-pulse mb-6 text-center w-full"
+                                    >
+                                        {genProgress}
+                                    </motion.div>
+
+                                    {genLogs.length > 0 && (
+                                        <div className="w-full bg-black/60 border border-primary/20 rounded-xl p-4 max-h-48 overflow-y-auto custom-scrollbar font-mono text-[10px] space-y-2 text-left">
+                                            {genLogs.map((log, i) => (
+                                                <div key={i} className="flex gap-2">
+                                                    <span className="text-primary/50 shrink-0">&gt;</span>
+                                                    <span className="text-foreground/90 break-all">{log}</span>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    )}
+
+                                    <p className="mt-8 text-muted-foreground text-[10px] uppercase tracking-widest opacity-50">
+                                        Agentic Summarizer is refining storyline arc hierarchical indexes...
+                                    </p>
+                                </div>
+                            </motion.div>
+                        )}
+                    </AnimatePresence>
+                </div>
+            </div>
+        </div>
+    )
+}
+
+function SummaryNode({ tier, active, onClick }: { tier: number, active: boolean, onClick: () => void }) {
+    const labels = [null, '碎片简报', '卷期提纲', '终极卷宗']
+    const icons = [null, ScrollText, Layers, FileText]
+    const Icon = icons[tier]!
+
+    return (
+        <button
+            onClick={onClick}
+            disabled={!active}
+            className={cn(
+                "w-full flex items-center gap-3 p-3 rounded-xl border transition-all relative overflow-hidden group",
+                active
+                    ? "bg-muted/30 border-border/50 hover:border-primary/50 hover:shadow-lg"
+                    : "opacity-40 grayscale cursor-not-allowed border-dashed border-border"
+            )}
+        >
+            <div className={cn(
+                "p-2 rounded-lg transition-colors",
+                active ? "bg-primary/10 text-primary" : "bg-muted text-muted-foreground"
+            )}>
+                <Icon className="w-4 h-4" />
+            </div>
+            <div className="text-left flex-1 min-w-0">
+                <div className="text-[10px] uppercase font-bold tracking-tighter opacity-50">Tier {tier}</div>
+                <div className="text-xs font-bold truncate">{labels[tier]}</div>
+            </div>
+            {active && <CheckCircle2 className="w-4 h-4 text-primary shrink-0 opacity-50 group-hover:opacity-100 transition-opacity" />}
+        </button>
+    )
+}
+
+function TierBadge({ tier }: { tier: number }) {
+    const colors = [null, 'bg-blue-500/10 text-blue-500 border-blue-500/20', 'bg-indigo-500/10 text-indigo-500 border-indigo-500/20', 'bg-amber-500/10 text-amber-500 border-amber-500/20']
+    const labels = [null, 'T1 · 碎片', 'T2 · 提纲', 'T3 · 卷宗']
+    return (
+        <span className={cn("px-2.5 py-1 rounded-md text-[10px] font-black tracking-tighter border", colors[tier])}>
+            {labels[tier]}
+        </span>
+    )
+}

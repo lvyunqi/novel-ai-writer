@@ -1,0 +1,112 @@
+import { create } from 'zustand'
+import { persist, createJSONStorage, StateStorage } from 'zustand/middleware'
+import { load } from '@tauri-apps/plugin-store'
+
+// 延迟初始化 Tauri 本地文件 Store
+const tauriStorePromise = load('settings.json')
+
+// 实现 Zustand 的自定义异步存储引擎
+const tauriStorage: StateStorage = {
+    getItem: async (name: string): Promise<string | null> => {
+        const store = await tauriStorePromise;
+        const value = await store.get<string>(name);
+        return value || null;
+    },
+    setItem: async (name: string, value: string): Promise<void> => {
+        const store = await tauriStorePromise;
+        await store.set(name, value);
+        await store.save();
+    },
+    removeItem: async (name: string): Promise<void> => {
+        const store = await tauriStorePromise;
+        await store.delete(name);
+        await store.save();
+    }
+};
+
+export type ActivePanel =
+    | 'dashboard'
+    | 'write'
+    | 'outline'
+    | 'knowledge'
+    | 'settings'
+    | 'terminal'
+    | 'prompts'
+    | 'progress'
+    | 'summaries'
+    | 'inspiration'
+    | 'about'
+
+interface AppState {
+    /** 当前加载的小说项目路径 */
+    projectPath: string | null
+    /** 当前激活的侧边栏面板 */
+    activePanel: ActivePanel
+    /** 侧边栏是否收起 */
+    isSidebarCollapsed: boolean
+    /** 是否为暗色模式 */
+    isDarkMode: boolean
+    /** 当前主题色 */
+    themeColor: 'blue' | 'purple' | 'green' | 'rose' | 'amber'
+
+    // LLM 配置 (持久化保存)
+    /** API Endpoint */
+    llmEndpoint: string
+    /** API Key */
+    llmApiKey: string
+    /** 默认使用的模型名称 */
+    llmModel: string
+
+    // Actions
+    setProjectPath: (path: string | null) => void
+    setActivePanel: (panel: ActivePanel) => void
+    toggleSidebar: () => void
+    setDarkMode: (isDark: boolean) => void
+    setThemeColor: (color: 'blue' | 'purple' | 'green' | 'rose' | 'amber') => void
+    setLlmEndpoint: (endpoint: string) => void
+    setLlmApiKey: (key: string) => void
+    setLlmModel: (model: string) => void
+}
+
+/**
+ * 全局应用状态 — 使用 Zustand persist 和 Tauri Plugin Store 持久化到本地文件 (settings.json)
+ */
+export const useAppStore = create<AppState>()(
+    persist(
+        (set) => ({
+            projectPath: null,
+            activePanel: 'dashboard',
+            isSidebarCollapsed: false,
+            isDarkMode: true,
+            themeColor: 'blue',
+
+            // LLM 配置默认值
+            llmEndpoint: 'https://api.openai.com/v1',
+            llmApiKey: '',
+            llmModel: '',
+
+            setProjectPath: (path) => set({ projectPath: path }),
+            setActivePanel: (panel) => set({ activePanel: panel }),
+            toggleSidebar: () => set((state) => ({ isSidebarCollapsed: !state.isSidebarCollapsed })),
+            setDarkMode: (isDark) => set({ isDarkMode: isDark }),
+            setThemeColor: (color) => set({ themeColor: color }),
+            setLlmEndpoint: (endpoint) => set({ llmEndpoint: endpoint }),
+            setLlmApiKey: (key) => set({ llmApiKey: key }),
+            setLlmModel: (model) => set({ llmModel: model }),
+        }),
+        {
+            name: 'ai-novel-writer-config', // 存储键名
+            storage: createJSONStorage(() => tauriStorage), // 替换 localStorage 为 Tauri 插件
+            // 只持久化需要保存的字段
+            partialize: (state) => ({
+                projectPath: state.projectPath,
+                isDarkMode: state.isDarkMode,
+                themeColor: state.themeColor,
+                isSidebarCollapsed: state.isSidebarCollapsed,
+                llmEndpoint: state.llmEndpoint,
+                llmApiKey: state.llmApiKey,
+                llmModel: state.llmModel,
+            }),
+        }
+    )
+)

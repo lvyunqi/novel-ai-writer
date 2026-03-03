@@ -1,0 +1,129 @@
+﻿cargo :     Checking ta
+uri-app v0.1.0 (C:\Proj
+ects\xiaoshuo\tauri-app
+\src-tauri)
+所在位置 行:1 字符: 1
++ cargo check 2>&1 | Ou
+t-File -Encoding utf8 c
+heck_output.txt
++ ~~~~~~~~~~~~~~~~
+    + CategoryInfo     
+         : NotSpecifi  
+  ed: (    Checking    
+ ta...-app\src-taur    
+i):String) [], Rem    o
+teException
+    + FullyQualifiedEr 
+   rorId : NativeComm  
+  andError
+ 
+error[E0599]: no method
+ named `map_err` found 
+for opaque type `impl f
+utures_util::Future<Out
+put = Result<GenericRes
+ult, std::string::Strin
+g>>` in the current sco
+pe
+   --> src\commands.rs:
+602:31
+    |
+602 |     let outline =
+ outline_res.map_err(|e
+| format!("鍔犺浇澶х翰澶辫触: {
+}", e))?.data;
+    |                  
+             ^^^^^^^ me
+thod not found in `impl
+ futures_util::Future<O
+utput = Result<GenericR
+esult, std::string::Str
+ing>>`
+    |
+   ::: C:\Users\Adminis
+trator\.cargo\registry\
+src\mirrors.ustc.edu.cn
+-38d0e5eb5da2abae\futur
+es-util-0.3.32\src\futu
+re\try_future\mod.rs:30
+8:8
+    |
+308 |     fn map_err<E,
+ F>(self, f: F) -> MapE
+rr<Self, F>
+    |        ------- th
+e method is available f
+or `impl futures_util::
+Future<Output = Result<
+GenericResult, std::str
+ing::String>>` here
+    |
+    = help: items from 
+traits can only be used
+ if the trait is in sco
+pe
+help: consider `await`i
+ng on the `Future` and 
+calling the method on i
+ts `Output`
+    |
+602 |     let outline =
+ outline_res.await.map_
+err(|e| format!("鍔犺浇澶х翰
+澶辫触: {}", e))?.data;
+    |                  
+             ++++++
+help: trait `TryFutureE
+xt` which provides `map
+_err` is implemented bu
+t not in scope; perhaps
+ you want to import it
+    |
+1   + use futures_util:
+:TryFutureExt;
+    |
+
+error[E0425]: cannot fi
+nd function `save_knowl
+edge_entry` in this sco
+pe
+   --> src\commands.rs:
+701:41
+    |
+701 |                  
+                 let _ 
+= save_knowledge_entry(
+project_path.clone(), e
+ntry.clone());
+    |                  
+                       
+  ^^^^^^^^^^^^^^^^^^^^ 
+help: a function with a
+ similar name exists: `
+add_knowledge_entry`
+...
+758 | / pub async fn ad
+d_knowledge_entry(
+759 | |     project_pat
+h: String,
+760 | |     category: S
+tring,
+761 | |     name: Strin
+g,
+...   |
+781 | |     Ok(new_entr
+y)
+782 | | }
+    | |_- similarly nam
+ed function `add_knowle
+dge_entry` defined here
+
+Some errors have detail
+ed explanations: E0425,
+ E0599.
+For more information ab
+out an error, try `rust
+c --explain E0425`.
+error: could not compil
+e `tauri-app` (lib) due
+ to 2 previous errors

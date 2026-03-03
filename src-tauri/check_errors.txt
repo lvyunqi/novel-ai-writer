@@ -1,0 +1,89 @@
+cargo :     Checking ta
+uri-app v0.1.0 (C:\Proj
+ects\xiaoshuo\tauri-app
+\src-tauri)
+所在位置 行:1 字符: 1
++ cargo check 2>&1 | Ou
+t-String | Set-Content 
+check_errors.txt; Get-C
+on ...
++ ~~~~~~~~~~~~~~~~
+    + CategoryInfo     
+         : NotSpecifi  
+  ed: (    Checking    
+ ta...-app\src-taur    
+i):String) [], Rem    o
+teException
+    + FullyQualifiedEr 
+   rorId : NativeComm  
+  andError
+ 
+error[E0308]: mismatche
+d types
+   --> src\commands.rs:
+778:34
+    |
+778 | ...              
+     Some(entry.attribu
+tes.clone()),
+    |                  
+     ---- ^^^^^^^^^^^^^
+^^^^^^^^^^^ expected `H
+ashMap<String, Value>`,
+ found `HashMap<String,
+ String>`
+    |                  
+     |
+    |                  
+     arguments to this 
+enum variant are incorr
+ect
+    |
+    = note: expected st
+ruct `HashMap<_, JsonVa
+lue>`
+               found st
+ruct `HashMap<_, std::s
+tring::String>`
+help: the type construc
+ted contains `HashMap<s
+td::string::String, std
+::string::String>` due 
+to the type of the argu
+ment passed
+   --> src\commands.rs:
+778:29
+    |
+778 | ...              
+     Some(entry.attribu
+tes.clone()),
+    |                  
+     ^^^^^-------------
+-----------^
+    |                  
+          |
+    |                  
+          this argument
+ influences the type of
+ `Some`
+note: tuple variant def
+ined here
+   --> C:\Users\Adminis
+trator\.rustup\toolchai
+ns\stable-x86_64-pc-win
+dows-msvc\lib/rustlib/s
+rc/rust\library\core\sr
+c\option.rs:599:5
+    |
+599 |     Some(#[stable
+(feature = "rust1", sin
+ce = "1.0.0")] T),
+    |     ^^^^
+
+For more information ab
+out this error, try `ru
+stc --explain E0308`.
+error: could not compil
+e `tauri-app` (lib) due
+ to 1 previous error
+
