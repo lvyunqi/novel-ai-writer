@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 
 use super::common::GenericResult;
+use super::llm_shared::{normalize_chat_url, normalize_base_url, build_streaming_client, send_streaming_request};
 
 /// 获取可用模型列表的结果
 #[derive(Serialize, Deserialize, Debug)]
@@ -21,15 +22,8 @@ pub struct ChatMessage {
 /// 获取可用模型列表
 #[tauri::command]
 pub async fn fetch_models(endpoint: String, api_key: String) -> Result<FetchModelsResult, String> {
-    let mut api_endpoint = endpoint.trim_end_matches('/').to_string();
-
-    if api_endpoint.ends_with("/chat/completions") {
-        api_endpoint = api_endpoint.replace("/chat/completions", "");
-    } else if api_endpoint.ends_with("/chat") {
-        api_endpoint = api_endpoint.replace("/chat", "");
-    }
-
-    let url = format!("{}/models", api_endpoint);
+    let base = normalize_base_url(&endpoint);
+    let url = format!("{}/models", base);
     let client = reqwest::Client::new();
 
     match client
@@ -85,14 +79,7 @@ pub async fn chat_stream(
     temperature: Option<f64>,
     max_tokens: Option<u32>,
 ) -> Result<GenericResult, String> {
-    let mut api_url = endpoint.trim_end_matches('/').to_string();
-    if !api_url.ends_with("/chat/completions") {
-        if api_url.ends_with("/chat") {
-            api_url = format!("{}/completions", api_url);
-        } else {
-            api_url = format!("{}/chat/completions", api_url);
-        }
-    }
+    let api_url = normalize_chat_url(&endpoint);
 
     let body = serde_json::json!({
         "model": model,
@@ -102,98 +89,24 @@ pub async fn chat_stream(
         "stream": true
     });
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
+    let client = build_streaming_client()?;
 
-    let response = match client
-        .post(&api_url)
-        .header("Authorization", format!("Bearer {}", api_key))
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(r) => r,
+    match send_streaming_request(&app, &client, &api_url, &api_key, &body).await {
+        Ok(result) => {
+            let _ = app.emit("chat-done", "ok");
+            Ok(GenericResult {
+                success: true,
+                data: Some(result.content),
+                error: None,
+            })
+        }
         Err(e) => {
-            let _ = app.emit("chat-done", format!("连接失败: {}", e));
-            return Ok(GenericResult {
+            let _ = app.emit("chat-done", e.clone());
+            Ok(GenericResult {
                 success: false,
                 data: None,
-                error: Some(format!("请求失败: {}", e)),
-            });
-        }
-    };
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let body_text = response.text().await.unwrap_or_default();
-        let _ = app.emit("chat-done", format!("HTTP {}: {}", status, body_text));
-        return Ok(GenericResult {
-            success: false,
-            data: None,
-            error: Some(format!("API 错误 HTTP {}: {}", status, body_text)),
-        });
-    }
-
-    // 逐字节读取 SSE 流并解析 delta token
-    let mut full_content = String::new();
-    let mut stream = response.bytes_stream();
-    use futures_util::StreamExt;
-    let mut buffer = String::new();
-
-    while let Some(chunk_result) = stream.next().await {
-        match chunk_result {
-            Ok(chunk) => {
-                let text = String::from_utf8_lossy(&chunk);
-                buffer.push_str(&text);
-
-                while let Some(pos) = buffer.find('\n') {
-                    let line = buffer[..pos].trim().to_string();
-                    buffer = buffer[pos + 1..].to_string();
-
-                    if line.starts_with("data: ") {
-                        let data = &line[6..];
-                        if data == "[DONE]" {
-                            let _ = app.emit("chat-done", "ok");
-                            return Ok(GenericResult {
-                                success: true,
-                                data: Some(full_content),
-                                error: None,
-                            });
-                        }
-
-                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
-                            if let Some(delta) = json
-                                .get("choices")
-                                .and_then(|c| c.get(0))
-                                .and_then(|c| c.get("delta"))
-                                .and_then(|d| d.get("content"))
-                                .and_then(|c| c.as_str())
-                            {
-                                full_content.push_str(delta);
-                                let _ = app.emit("chat-token", delta.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                let _ = app.emit("chat-done", format!("流读取错误: {}", e));
-                return Ok(GenericResult {
-                    success: false,
-                    data: Some(full_content),
-                    error: Some(format!("流中断: {}", e)),
-                });
-            }
+                error: Some(e),
+            })
         }
     }
-
-    let _ = app.emit("chat-done", "ok");
-    Ok(GenericResult {
-        success: true,
-        data: Some(full_content),
-        error: None,
-    })
 }

@@ -1,5 +1,6 @@
 pub mod common;
 pub mod project;
+pub mod llm_shared;
 pub mod llm;
 pub mod config;
 pub mod stats;
