@@ -5,7 +5,6 @@ fn greet(name: &str) -> String {
 }
 
 mod commands;
-use commands::*;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -16,37 +15,38 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             greet,
-            fetch_models,
-            load_project,
-            read_config,
-            save_config,
-            list_chapters,
-            read_chapter,
-            save_chapter,
-            chat_stream,
-            refine_knowledge_from_outline,
-            extract_knowledge_from_chapter,
-            list_knowledge_entries,
-            search_knowledge,
-            add_knowledge_entry,
-            update_knowledge_entry,
-            delete_knowledge_entry,
-            load_outline,
-            save_outline,
-            update_outline_node,
-            create_ai_project,
-            batch_update_chapter_summaries,
-            batch_update_chapter_titles,
-            agent_write,
-            agent_chat,
-            load_inspiration_sessions,
-            save_inspiration_sessions,
-            generate_tiered_summary,
-            list_summaries,
-            read_summary,
-            get_writing_stats,
-            sync_writing_history,
-            export_project_to_txt
+            commands::llm::fetch_models,
+            commands::llm::chat_stream,
+            commands::project::load_project,
+            commands::project::export_project_to_txt,
+            commands::config::read_config,
+            commands::config::save_config,
+            commands::chapter::list_chapters,
+            commands::chapter::read_chapter,
+            commands::chapter::save_chapter,
+            commands::knowledge::list_knowledge_entries,
+            commands::knowledge::search_knowledge,
+            commands::knowledge::add_knowledge_entry,
+            commands::knowledge::update_knowledge_entry,
+            commands::knowledge::delete_knowledge_entry,
+            commands::knowledge::refine_knowledge_from_outline,
+            commands::knowledge::extract_knowledge_from_chapter,
+            commands::knowledge::save_knowledge_entry,
+            commands::outline::load_outline,
+            commands::outline::save_outline,
+            commands::outline::update_outline_node,
+            commands::outline::batch_update_chapter_summaries,
+            commands::outline::batch_update_chapter_titles,
+            commands::ai_project::create_ai_project,
+            commands::agent::agent_write,
+            commands::agent::generate_tiered_summary,
+            commands::inspiration::agent_chat,
+            commands::inspiration::load_inspiration_sessions,
+            commands::inspiration::save_inspiration_sessions,
+            commands::summaries::list_summaries,
+            commands::summaries::read_summary,
+            commands::stats::get_writing_stats,
+            commands::stats::sync_writing_history
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
