@@ -51,6 +51,32 @@ export function Write() {
     const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const savedContentRef = useRef<string>(''); // 上次保存的内容快照
 
+    // 共享辅助：更新大纲中章节状态
+    const updateChapterStatus = useCallback(async (chap: OutlineNode, newStatus: string) => {
+        if (!projectPath) return;
+        try {
+            await invoke('update_outline_node', {
+                projectPath,
+                nodeId: chap.id,
+                title: chap.title,
+                summary: chap.summary,
+                status: newStatus,
+                keyEvents: chap.key_events || [],
+                charactersInvolved: chap.characters_involved || [],
+                customRequirements: chap.custom_requirements || ''
+            });
+            // 同步更新本地大纲状态
+            setOutline(prev => prev.map(vol => ({
+                ...vol,
+                children: vol.children?.map(c =>
+                    c.id === chap.id ? { ...c, status: newStatus as any } : c
+                )
+            })));
+        } catch (e) {
+            console.error('更新章节状态失败:', e);
+        }
+    }, [projectPath]);
+
     // 内容变更处理：标记 dirty + 重置自动保存计时器
     const handleContentChange = useCallback((newContent: string) => {
         setContent(newContent);
@@ -83,6 +109,10 @@ export function Write() {
                 setIsDirty(false);
                 setAutoSaveStatus('saved');
                 setTimeout(() => setAutoSaveStatus(''), 3000);
+                // 自动保存时也同步更新章节状态（有内容则标记已完成）
+                if (content.trim().length > 0 && chap.status !== 'completed') {
+                    await updateChapterStatus(chap, 'completed');
+                }
             } catch {
                 setAutoSaveStatus('');
             }
@@ -197,27 +227,7 @@ export function Write() {
             showToast('章节已保存，正在提取知识...', 'success');
 
             // 更新大纲中章节状态为"已完成"
-            try {
-                await invoke('update_outline_node', {
-                    projectPath,
-                    nodeId: chap.id,
-                    title: chap.title,
-                    summary: chap.summary,
-                    status: 'completed',
-                    keyEvents: chap.key_events,
-                    charactersInvolved: chap.characters_involved,
-                    customRequirements: chap.custom_requirements || ''
-                });
-                // 同步更新本地大纲状态
-                setOutline(prev => prev.map(vol => ({
-                    ...vol,
-                    children: vol.children?.map(c =>
-                        c.id === chap.id ? { ...c, status: 'completed' } : c
-                    )
-                })));
-            } catch (e) {
-                console.error('更新章节状态失败:', e);
-            }
+            await updateChapterStatus(chap, 'completed');
 
             // 手动保存后触发自动化知识提取（自动保存不会触发此流程）
             setIsExtracting(true);
@@ -337,27 +347,7 @@ export function Write() {
         setAgentActions([]); // 清空思考日志
 
         // 更新大纲中章节状态为"进行中"
-        try {
-            const chap = selectedChapter.node;
-            await invoke('update_outline_node', {
-                projectPath,
-                nodeId: chap.id,
-                title: chap.title,
-                summary: chap.summary,
-                status: 'in_progress',
-                keyEvents: chap.key_events,
-                charactersInvolved: chap.characters_involved,
-                customRequirements: chap.custom_requirements || ''
-            });
-            setOutline(prev => prev.map(vol => ({
-                ...vol,
-                children: vol.children?.map(c =>
-                    c.id === chap.id ? { ...c, status: 'in_progress' } : c
-                )
-            })));
-        } catch (e) {
-            console.error('更新章节状态失败:', e);
-        }
+        await updateChapterStatus(selectedChapter.node, 'in_progress');
 
         try {
             // 计算当前章节在卷中的位置
@@ -541,9 +531,15 @@ ${localCustomReqs.trim() ? `## ⚠️ 本章特别要求（最高优先级，必
                                                         <div
                                                             key={chap.id}
                                                             onClick={() => handleSelectChapter(vol, chap)}
-                                                            className={`px-2 py-1.5 rounded-md text-xs cursor-pointer transition-colors ${selectedChapter?.chapId === chap.id ? 'bg-primary/10 text-primary font-medium' : 'hover:bg-muted text-muted-foreground hover:text-foreground'}`}
+                                                            className={`px-2 py-1.5 rounded-md text-xs cursor-pointer transition-colors flex items-center justify-between ${selectedChapter?.chapId === chap.id ? 'bg-primary/10 text-primary font-medium' : 'hover:bg-muted text-muted-foreground hover:text-foreground'}`}
                                                         >
-                                                            第{chapIdx + 1}章 {chap.title}
+                                                            <span className="truncate">第{chapIdx + 1}章 {chap.title}</span>
+                                                            {chap.status === 'completed' && (
+                                                                <span className="px-1 py-0.5 bg-green-500/15 text-green-500 text-[9px] font-bold rounded shrink-0 ml-1">✓</span>
+                                                            )}
+                                                            {chap.status === 'in_progress' && (
+                                                                <span className="px-1 py-0.5 bg-blue-500/15 text-blue-500 text-[9px] font-bold rounded shrink-0 ml-1">…</span>
+                                                            )}
                                                         </div>
                                                     ))}
                                                 </motion.div>
