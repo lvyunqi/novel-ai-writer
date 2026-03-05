@@ -6,6 +6,9 @@ on:
       - 'v*'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     strategy:
@@ -59,7 +62,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.ref_name }}
-          releaseName: 'Novel AI Writer ${{ github.ref_name }}'
+          releaseName: '织梦 ${{ github.ref_name }}'
           releaseBody: 'See the assets to download and install.'
           releaseDraft: true
           prerelease: false

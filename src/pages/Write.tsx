@@ -196,6 +196,29 @@ export function Write() {
             setIsDirty(false);
             showToast('章节已保存，正在提取知识...', 'success');
 
+            // 更新大纲中章节状态为"已完成"
+            try {
+                await invoke('update_outline_node', {
+                    projectPath,
+                    nodeId: chap.id,
+                    title: chap.title,
+                    summary: chap.summary,
+                    status: 'completed',
+                    keyEvents: chap.key_events,
+                    charactersInvolved: chap.characters_involved,
+                    customRequirements: chap.custom_requirements || ''
+                });
+                // 同步更新本地大纲状态
+                setOutline(prev => prev.map(vol => ({
+                    ...vol,
+                    children: vol.children?.map(c =>
+                        c.id === chap.id ? { ...c, status: 'completed' } : c
+                    )
+                })));
+            } catch (e) {
+                console.error('更新章节状态失败:', e);
+            }
+
             // 手动保存后触发自动化知识提取（自动保存不会触发此流程）
             setIsExtracting(true);
             setKbExtractProgress('正在准备章节分析环境...');
@@ -312,6 +335,29 @@ export function Write() {
         setIsGenerating(true);
         setContent(''); // 清空准备写入
         setAgentActions([]); // 清空思考日志
+
+        // 更新大纲中章节状态为"进行中"
+        try {
+            const chap = selectedChapter.node;
+            await invoke('update_outline_node', {
+                projectPath,
+                nodeId: chap.id,
+                title: chap.title,
+                summary: chap.summary,
+                status: 'in_progress',
+                keyEvents: chap.key_events,
+                charactersInvolved: chap.characters_involved,
+                customRequirements: chap.custom_requirements || ''
+            });
+            setOutline(prev => prev.map(vol => ({
+                ...vol,
+                children: vol.children?.map(c =>
+                    c.id === chap.id ? { ...c, status: 'in_progress' } : c
+                )
+            })));
+        } catch (e) {
+            console.error('更新章节状态失败:', e);
+        }
 
         try {
             // 计算当前章节在卷中的位置
