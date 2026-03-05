@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tauri::Emitter;
 use uuid::Uuid;
@@ -7,6 +7,8 @@ use chrono::Local;
 
 use super::common::GenericResult;
 use super::outline::{load_outline, OutlineData};
+use super::llm_shared::emit_llm_error;
+use super::character_state::{CharacterStateSnapshot, CharacterStateDetail, read_all_character_states, batch_save_character_states};
 
 /// 搜索知识库条目 (名称 / 描述部分匹配，按相关性排序)
 #[tauri::command]
@@ -143,6 +145,70 @@ pub fn write_knowledge_entries(project_path: &str, entries: &[KnowledgeEntryData
     Ok(())
 }
 
+/// 标准化名称：去掉分隔符和空格的差异，用于模糊匹配
+/// "林尘与白离" / "林尘 - 白离" / "林尘 × 白离" / "林尘 × 白离" → "林尘·白离"
+fn normalize_name(name: &str) -> String {
+    name.replace(" × ", "·")
+        .replace(" - ", "·")
+        .replace("×", "·")
+        .replace("-", "·")
+        .replace("与", "·")
+        .replace("和", "·")
+        .replace("  ", " ")
+        .trim()
+        .to_string()
+}
+
+/// 按 (name, category) 在已有条目中查找，返回匹配条目的索引
+/// 支持模糊名称匹配（标准化后比较）
+pub fn find_entry_by_name_category(entries: &[KnowledgeEntryData], name: &str, category: &str) -> Option<usize> {
+    // 先精确匹配
+    if let Some(idx) = entries.iter().position(|e| e.name == name && e.category == category) {
+        return Some(idx);
+    }
+    // 再标准化后模糊匹配
+    let norm = normalize_name(name);
+    entries.iter().position(|e| e.category == category && normalize_name(&e.name) == norm)
+}
+
+/// 合并 attributes：新值覆盖空值，保留已有非空值
+pub fn merge_attributes(
+    existing: &mut HashMap<String, serde_json::Value>,
+    incoming: &HashMap<String, serde_json::Value>,
+) {
+    for (k, v) in incoming {
+        let should_insert = match existing.get(k) {
+            None => true,
+            Some(old_v) => {
+                // 已有值为 null / 空字符串 / 空对象 / 空数组 → 用新值覆盖
+                old_v.is_null()
+                    || old_v.as_str().map_or(false, |s| s.is_empty())
+                    || old_v.as_object().map_or(false, |m| m.is_empty())
+                    || old_v.as_array().map_or(false, |a| a.is_empty())
+            }
+        };
+        if should_insert && !v.is_null() {
+            existing.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+/// 构建详细的已有知识库文本，包含 attributes 信息，帮助 AI 判断哪些条目需要补全
+fn build_detailed_kb_text(entries: &[KnowledgeEntryData]) -> String {
+    let mut text = String::new();
+    for entry in entries {
+        let attrs_info = if entry.attributes.is_empty() {
+            "(属性为空)".to_string()
+        } else {
+            let keys: Vec<&String> = entry.attributes.keys().collect();
+            format!("(attrs: {})", keys.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", "))
+        };
+        let desc_preview: String = entry.description.chars().take(80).collect();
+        text.push_str(&format!("- [{}] {} : {} {}\n", entry.category, entry.name, desc_preview, attrs_info));
+    }
+    text
+}
+
 /// 列出项目知识库所有条目 (可选 category 过滤)
 #[tauri::command]
 pub async fn list_knowledge_entries(
@@ -193,48 +259,119 @@ pub async fn refine_knowledge_from_outline(
         return Ok(GenericResult { success: false, data: None, error: Some("未找到选定的卷内容".to_string()) });
     }
 
+    let _ = app.emit("kb-refine-progress", format!("已加载 {} 卷大纲内容，正在分析现有知识库...", volume_ids.len()));
+
     // 2. 获取当前知识库内容
     let current_kb = list_knowledge_entries(project_path.clone(), None).await?;
-    let mut existing_names = Vec::new();
-    let mut existing_kb_text = String::new();
+    let mut existing_names: HashSet<String> = HashSet::new();
     for entry in &current_kb {
-        existing_names.push(entry.name.clone());
-        existing_kb_text.push_str(&format!("- [{}] {}\n", entry.category, entry.name));
+        existing_names.insert(normalize_name(&entry.name));
     }
+    let existing_kb_text = build_detailed_kb_text(&current_kb);
 
-    let categories = ["character", "faction", "location", "item"];
+    let categories = ["character", "faction", "location", "item", "relationship", "plot_thread", "timeline"];
     let mut added_count = 0;
+    let mut enriched_count = 0;
 
-    // 统一定义需要 JSON 序列化的返回格式，不需要 id 因为是新增条目
+    // 统一定义需要 JSON 序列化的返回格式
     #[derive(Deserialize, Debug)]
     struct ExtractedEntry {
         pub name: String,
         pub description: String,
         #[serde(default)]
-        pub attributes: HashMap<String, String>,
+        pub attributes: HashMap<String, serde_json::Value>,
         #[serde(default)]
         pub first_appearance: String,
     }
 
     #[derive(Deserialize, Debug)]
+    struct EnrichedEntry {
+        pub name: String,
+        #[serde(default)]
+        pub description: String,
+        #[serde(default)]
+        pub attributes: HashMap<String, serde_json::Value>,
+    }
+
+    #[derive(Deserialize, Debug)]
     struct ExtractedEntries {
+        #[serde(default)]
+        new_entries: Vec<ExtractedEntry>,
+        #[serde(default)]
+        enriched_entries: Vec<EnrichedEntry>,
+        // 兼容旧格式
+        #[serde(default)]
         entries: Vec<ExtractedEntry>,
     }
 
+    let _ = app.emit("kb-refine-progress", format!("现有 {} 个知识库条目，开始分类精炼...", current_kb.len()));
+
     // 分批次调用 AI 进行精炼（分角色、势力、地点、物品等），避免单次输出过长
-    for cat in categories {
+    let total_cats = categories.len();
+    for (cat_idx, &cat) in categories.iter().enumerate() {
         let cat_label = match cat {
             "character" => "角色",
             "faction" => "势力",
             "location" => "地点",
             "item" => "物品或功法",
+            "relationship" => "人物关系",
+            "plot_thread" => "伏笔与剧情线",
+            "timeline" => "时间线事件",
             _ => cat,
         };
 
+        let attrs_template = match cat {
+            "character" => r#""role": "protagonist/antagonist/supporting/minor", "gender": "性别", "age": "年龄", "appearance": {"face": "...", "build": "...", "hair": "...", "distinguishing_marks": "...", "usual_attire": "..."}, "personality": {"core_traits": ["特征"], "flaws": ["缺陷"], "fears": ["恐惧"], "desires": ["渴望"]}, "speech": {"style": "说话风格", "catchphrases": ["口头禅"], "habits": ["习惯"]}, "abilities": {"power_system": "体系", "current_level": "等级", "signature_moves": ["招式"], "limitations": ["限制"]}, "character_arc": {"arc_type": "成长/堕落/救赎", "starting_state": "...", "turning_points": ["..."], "ending_state": "..."}, "backstory": "背景故事""#,
+            "relationship" => r#""source_character": "角色A", "target_character": "角色B", "relationship_type": "friend/rival/romantic/enemy/family/mentor/alliance", "dynamics": "关系动态", "tension_points": "冲突点""#,
+            "faction" => r#""leader": "首领", "base_location": "驻地", "ideology": "理念", "goals": "目标", "members": ["重要成员"], "allies": ["盟友"], "enemies": ["敌对势力"]"#,
+            "location" => r#""terrain": "地形", "climate": "气候", "significance": "重要性", "inhabitants": "居民", "dangers": "危险因素", "notable_features": "标志性特征""#,
+            "item" => r#""item_type": "类型", "rarity": "稀有度", "abilities": "能力", "owner": "当前持有者", "origin": "来历", "limitations": "限制""#,
+            "plot_thread" => r#""thread_type": "mystery/romance/power/revenge/prophecy/secret", "priority": "main/secondary/minor", "status": "planted/active/partially_resolved/resolved", "planted_at": "埋设位置", "connected_characters": ["相关角色"]"#,
+            "timeline" => r#""timeline_type": "main/subplot""#,
+            _ => r#""#,
+        };
+
         let prompt = format!(
-            "你是一个小说知识库整理专家。现在有一份大纲和已有的知识库目录，请提取大纲中出现的所有**新的**[{}]，生成完整的详细信息补充到知识库中。\n\n大纲内容:\n{}\n\n已有知识库目录:\n{}\n\n\n要求：\n1. 请仅提取并补充类别为 [{}] 的条目。\n2. 如果大纲中出现的项已经存在于知识库目录中，请忽略。\n3. 以严格的 JSON 格式输出，格式必须为 `{{ \"entries\": [ {{ \"name\": \"...\", \"description\": \"...\", \"attributes\": {{\"键\": \"值\"}}, \"first_appearance\": \"...\" }} ] }}`，请不要包含任何解释和其他文字，直接输出 JSON。",
-            cat_label, selected_outline_text, existing_kb_text, cat
+            r#"你是一个小说知识库整理专家。你有两个任务：
+
+**任务1 — 提取新条目**：从大纲中找出尚未存在于知识库中的 [{cat_label}]，生成完整信息。
+**任务2 — 补全已有条目**：检查已有知识库中标注"属性为空"或属性不完整的 [{cat}] 类别条目，根据大纲中可推断的信息为它们补充详细属性。
+
+大纲内容:
+{outline}
+
+已有知识库（含属性状况）:
+{kb}
+
+本类别推荐的 attributes 结构:
+{{ {attrs_template} }}
+
+要求：
+1. 请仅处理类别为 [{cat}] 的条目
+2. 新条目放入 new_entries，已有条目的补全信息放入 enriched_entries
+3. enriched_entries 中只需包含你要补充的字段，无需重复已有的属性
+4. attributes 请尽量按上面的模板结构填写，信息丰富详细
+5. 如果大纲中没有足够信息推断某个属性，请省略该属性，不要编造
+
+以严格 JSON 格式输出：
+{{
+  "new_entries": [
+    {{ "name": "...", "description": "...", "attributes": {{...}}, "first_appearance": "..." }}
+  ],
+  "enriched_entries": [
+    {{ "name": "已有条目名", "description": "更详细的描述(可选)", "attributes": {{...}} }}
+  ]
+}}
+
+直接输出 JSON，不要包含任何解释文字。"#,
+            cat_label = cat_label,
+            cat = cat,
+            outline = selected_outline_text,
+            kb = existing_kb_text,
+            attrs_template = attrs_template,
         );
+
+        let _ = app.emit("kb-refine-progress", format!("({}/{}) 正在提取并补全 [{}]...", cat_idx + 1, total_cats, cat_label));
 
         let mut api_url = endpoint.trim_end_matches('/').to_string();
         if !api_url.ends_with("/chat/completions") {
@@ -244,7 +381,7 @@ pub async fn refine_knowledge_from_outline(
         let body = serde_json::json!({
             "model": model,
             "messages": [
-                {"role": "system", "content": "You must output a raw, valid JSON object, without any Markdown formatting, fences or backticks like ```json."},
+                {"role": "system", "content": "你必须直接输出合法的原始 JSON 对象，禁止使用 Markdown 格式、代码围栏或 ```json 等标记包裹。"},
                 {"role": "user", "content": prompt}
             ],
             "temperature": 0.3,
@@ -267,7 +404,7 @@ pub async fn refine_knowledge_from_outline(
         {
             Ok(r) => r,
             Err(e) => {
-                let _ = app.emit("chat-done", format!("提取[{}]失败: {}", cat_label, e));
+                emit_llm_error(&app, &format!("提取[{}]失败: {}", cat_label, e));
                 continue;
             }
         };
@@ -290,47 +427,66 @@ pub async fn refine_knowledge_from_outline(
 
                     if let Ok(extracted) = serde_json::from_str::<ExtractedEntries>(clean_content) {
                         let mut all_entries = read_all_knowledge_entries(&project_path);
-                        for new_entry in extracted.entries {
-                            // 二次检查是否真的重名
-                            if !existing_names.contains(&new_entry.name) {
-                                // 转换 HashMap<String, String> 为 HashMap<String, Value>
-                                let mut attrs = HashMap::new();
-                                for (k, v) in new_entry.attributes {
-                                    attrs.insert(k, serde_json::Value::String(v));
-                                }
+                        let mut cat_added = 0;
+                        let mut cat_enriched = 0;
 
+                        // 合并 new_entries 和兼容旧格式的 entries
+                        let mut all_new: Vec<ExtractedEntry> = extracted.new_entries;
+                        all_new.extend(extracted.entries);
+
+                        for new_entry in all_new {
+                            if !existing_names.contains(&normalize_name(&new_entry.name)) {
                                 all_entries.push(KnowledgeEntryData {
                                     id: Uuid::new_v4().to_string(),
                                     category: cat.to_string(),
                                     name: new_entry.name.clone(),
                                     description: new_entry.description,
-                                    attributes: attrs,
+                                    attributes: new_entry.attributes,
                                     first_appearance: new_entry.first_appearance,
                                     last_updated: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                                     related_entries: vec![],
                                 });
-                                existing_names.push(new_entry.name.clone());
+                                existing_names.insert(normalize_name(&new_entry.name));
                                 added_count += 1;
+                                cat_added += 1;
                             }
                         }
+
+                        // 处理 enriched_entries：为已有条目补全属性
+                        for enriched in extracted.enriched_entries {
+                            if let Some(idx) = find_entry_by_name_category(&all_entries, &enriched.name, cat) {
+                                merge_attributes(&mut all_entries[idx].attributes, &enriched.attributes);
+                                // 更新 description 如果新的更详细
+                                if !enriched.description.is_empty() && enriched.description.len() > all_entries[idx].description.len() {
+                                    all_entries[idx].description = enriched.description;
+                                }
+                                all_entries[idx].last_updated = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                                enriched_count += 1;
+                                cat_enriched += 1;
+                            }
+                        }
+
                         // 写回全部条目
                         let _ = write_knowledge_entries(&project_path, &all_entries);
+                        let _ = app.emit("kb-refine-progress", format!("({}/{}) [{}] 完成 — 新增 {}，补全 {}", cat_idx + 1, total_cats, cat_label, cat_added, cat_enriched));
                     } else {
-                        let _ = app.emit("chat-done", format!("解析[{}] JSON失败: {}", cat_label, clean_content));
+                        let _ = app.emit("kb-refine-progress", format!("({}/{}) [{}] AI 输出解析失败，跳过", cat_idx + 1, total_cats, cat_label));
                     }
                 }
             }
         }
     }
 
+    let _ = app.emit("kb-refine-progress", format!("全部完成！新增 {} 个词条，补全 {} 个已有词条", added_count, enriched_count));
+
     Ok(GenericResult {
         success: true,
-        data: Some(format!("精炼完成，共新增了 {} 个知识库词条", added_count)),
+        data: Some(format!("精炼完成，新增 {} 个词条，补全 {} 个已有词条", added_count, enriched_count)),
         error: None,
     })
 }
 
-/// 新增知识库条目
+/// 新增知识库条目（upsert 语义：同名同类已存在时合并 attributes 而非新增）
 #[tauri::command]
 pub async fn add_knowledge_entry(
     project_path: String,
@@ -341,22 +497,36 @@ pub async fn add_knowledge_entry(
     first_appearance: Option<String>,
 ) -> Result<KnowledgeEntryData, String> {
     let mut entries = read_all_knowledge_entries(&project_path);
+    let incoming_attrs = attributes.unwrap_or_default();
 
-    let new_entry = KnowledgeEntryData {
-        id: Uuid::new_v4().to_string(),
-        category,
-        name,
-        description,
-        attributes: attributes.unwrap_or_default(),
-        first_appearance: first_appearance.unwrap_or_default(),
-        last_updated: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
-        related_entries: vec![],
-    };
-
-    entries.push(new_entry.clone());
-    write_knowledge_entries(&project_path, &entries)?;
-
-    Ok(new_entry)
+    if let Some(idx) = find_entry_by_name_category(&entries, &name, &category) {
+        // 合并 attributes
+        merge_attributes(&mut entries[idx].attributes, &incoming_attrs);
+        // 仅当旧 desc 为空或新 desc 更长时覆盖
+        if entries[idx].description.is_empty() || description.len() > entries[idx].description.len() {
+            if !description.is_empty() {
+                entries[idx].description = description;
+            }
+        }
+        entries[idx].last_updated = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let result = entries[idx].clone();
+        write_knowledge_entries(&project_path, &entries)?;
+        Ok(result)
+    } else {
+        let new_entry = KnowledgeEntryData {
+            id: Uuid::new_v4().to_string(),
+            category,
+            name,
+            description,
+            attributes: incoming_attrs,
+            first_appearance: first_appearance.unwrap_or_default(),
+            last_updated: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+            related_entries: vec![],
+        };
+        entries.push(new_entry.clone());
+        write_knowledge_entries(&project_path, &entries)?;
+        Ok(new_entry)
+    }
 }
 
 /// 更新知识库条目
@@ -404,7 +574,7 @@ pub async fn update_knowledge_entry(
     }
 }
 
-/// 提取章节知识库条目
+/// 提取章节知识库条目 — 使用 LLM 分析章节内容，提取/更新知识库
 #[tauri::command]
 pub async fn extract_knowledge_from_chapter(
     app: tauri::AppHandle,
@@ -416,16 +586,623 @@ pub async fn extract_knowledge_from_chapter(
     api_key: String,
     model: String,
 ) -> Result<GenericResult, String> {
-    // 待实现
-    let _app = app;
-    let _project_path = project_path;
-    let _content = content;
-    let _volume_title = volume_title;
-    let _chapter_title = chapter_title;
-    let _endpoint = endpoint;
-    let _api_key = api_key;
-    let _model = model;
-    Ok(GenericResult { success: true, data: None, error: None })
+    if content.trim().is_empty() {
+        return Ok(GenericResult { success: true, data: Some("章节内容为空，跳过提取".to_string()), error: None });
+    }
+
+    let _ = app.emit("kb-extract-progress", "正在加载现有知识库...");
+
+    // 1. 加载现有知识库
+    let current_kb = read_all_knowledge_entries(&project_path);
+    let existing_kb_text = build_detailed_kb_text(&current_kb);
+
+    // 2. 加载现有人物状态
+    let current_states = read_all_character_states(&project_path);
+    let mut states_text = String::new();
+    for state in &current_states {
+        states_text.push_str(&format!("- {} ({}): 情绪={}, 位置={}, 实力={}\n",
+            state.character_name, state.chapter_ref,
+            state.snapshot.emotional_state, state.snapshot.location, state.snapshot.power_level));
+    }
+
+    let _ = app.emit("kb-extract-progress", "正在调用 AI 分析章节内容...");
+
+    // 3. 构建提取 prompt
+    let chapter_ref = format!("{} - {}", volume_title, chapter_title);
+    let prompt = format!(
+r#"你是专业的小说知识库管理员。请分析以下章节内容，提取/更新以下信息：
+
+1. **新出现的人物**：提取人物的外貌、性格、说话风格、能力等信息
+2. **人物状态变化**：情绪、实力、位置、持有物品、当前目标、已知秘密等变化
+3. **新的人物关系**：新建立或发生变化的关系
+4. **伏笔线索**：新埋设的伏笔或已有伏笔的推进
+5. **时间线事件**：本章发生的关键事件及时间节点
+6. **新地点/物品**：新出现的场景或重要道具
+
+已有知识库条目：
+{existing_kb_text}
+
+已有人物状态记录：
+{states_text}
+
+章节位置：{chapter_ref}
+章节内容：
+{content}
+
+请以严格 JSON 格式输出，格式如下：
+{{
+  "new_characters": [
+    {{
+      "name": "角色名",
+      "description": "简要描述",
+      "attributes": {{
+        "role": "protagonist/antagonist/supporting/minor",
+        "gender": "性别",
+        "appearance": {{ "face": "...", "build": "...", "distinguishing_marks": "..." }},
+        "personality": {{ "core_traits": ["特征1"], "flaws": ["缺陷1"] }},
+        "speech": {{ "style": "说话风格", "catchphrases": ["口头禅"] }},
+        "abilities": {{ "power_system": "体系", "current_level": "等级" }},
+        "backstory": "背景故事"
+      }}
+    }}
+  ],
+  "character_state_updates": [
+    {{
+      "character_name": "角色名",
+      "emotional_state": "情绪状态",
+      "physical_state": "身体状态",
+      "power_level": "实力等级",
+      "key_possessions": ["持有物品"],
+      "location": "当前位置",
+      "current_goals": ["当前目标"],
+      "secrets_known": ["已知秘密"]
+    }}
+  ],
+  "new_relationships": [
+    {{
+      "name": "角色A × 角色B",
+      "description": "关系描述",
+      "attributes": {{
+        "source_character": "角色A",
+        "target_character": "角色B",
+        "relationship_type": "friend/rival/romantic/enemy/family/mentor/alliance",
+        "dynamics": "关系动态"
+      }}
+    }}
+  ],
+  "plot_threads": [
+    {{
+      "name": "伏笔名称",
+      "description": "伏笔描述",
+      "is_new": true,
+      "attributes": {{
+        "thread_type": "mystery/romance/power/revenge/prophecy/secret",
+        "priority": "main/secondary/minor",
+        "status": "planted/active/partially_resolved/resolved",
+        "clue_type": "plant/hint/reveal/twist/resolve",
+        "clue_content": "本章中的线索内容",
+        "visibility": "explicit/subtle/hidden"
+      }}
+    }}
+  ],
+  "timeline_events": [
+    {{
+      "time": "故事内时间",
+      "event": "事件描述",
+      "characters": ["相关角色"],
+      "location": "地点",
+      "significance": "重要性说明"
+    }}
+  ],
+  "new_locations": [
+    {{ "name": "地点名", "description": "地点描述", "attributes": {{ "terrain": "地形", "climate": "气候", "significance": "重要性", "inhabitants": "居民", "dangers": "危险因素", "notable_features": "标志性特征" }} }}
+  ],
+  "new_items": [
+    {{ "name": "物品名", "description": "物品描述", "attributes": {{ "item_type": "类型", "rarity": "稀有度", "abilities": "能力", "owner": "当前持有者", "origin": "来历", "limitations": "限制" }} }}
+  ],
+  "new_factions": [
+    {{ "name": "势力名", "description": "势力描述", "attributes": {{ "leader": "首领", "base_location": "驻地", "ideology": "理念", "goals": "目标", "members": ["重要成员"], "allies": ["盟友"], "enemies": ["敌对势力"] }} }}
+  ]
+}}
+
+注意：
+- 如果某个已有角色在本章有新信息（如首次描述了外貌、展示了能力），请在 new_characters 中输出该角色的补充信息，系统会自动合并
+- 对地点、物品、关系等同理：如果已有条目在本章有新的详细信息，也请输出，系统会自动合并属性
+- 如果某个类别没有新内容，返回空数组
+- 人物状态变化：即使是已知角色，只要本章有状态变化就要记录
+- attributes 中的字段如果章节中没有足够信息推断，可以省略，不要编造"#,
+        existing_kb_text = existing_kb_text,
+        states_text = if states_text.is_empty() { "（暂无）".to_string() } else { states_text },
+        chapter_ref = chapter_ref,
+        content = if content.len() > 50000 { &content[..50000] } else { &content },
+    );
+
+    let mut api_url = endpoint.trim_end_matches('/').to_string();
+    if !api_url.ends_with("/chat/completions") {
+        api_url = format!("{}/chat/completions", api_url);
+    }
+
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "你必须直接输出合法的原始 JSON 对象，禁止使用 Markdown 格式、代码围栏或 ```json 等标记包裹。"},
+            {"role": "user", "content": prompt}
+        ],
+        "temperature": 0.3,
+        "max_tokens": 4096,
+        "response_format": { "type": "json_object" }
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
+        .unwrap();
+
+    let response = match client
+        .post(&api_url)
+        .header("Authorization", format!("Bearer {}", api_key))
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            emit_llm_error(&app, &format!("章节知识提取失败: {}", e));
+            return Ok(GenericResult { success: false, data: None, error: Some(format!("请求失败: {}", e)) });
+        }
+    };
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body_text = response.text().await.unwrap_or_default();
+        emit_llm_error(&app, &body_text);
+        return Ok(GenericResult { success: false, data: None, error: Some(format!("API 错误 {}: {}", status, body_text)) });
+    }
+
+    let json = response.json::<serde_json::Value>().await
+        .map_err(|e| format!("JSON 解析失败: {}", e))?;
+
+    let content_str = json
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("{}");
+
+    let clean_content = content_str
+        .trim()
+        .trim_start_matches("```json")
+        .trim_end_matches("```")
+        .trim();
+
+    let extracted: serde_json::Value = match serde_json::from_str(clean_content) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = app.emit("kb-extract-progress", format!("解析 AI 输出失败: {}", e));
+            return Ok(GenericResult { success: false, data: None, error: Some(format!("JSON 解析失败: {}", e)) });
+        }
+    };
+
+    let mut all_entries = read_all_knowledge_entries(&project_path);
+    let mut existing_names: HashSet<String> = all_entries.iter().map(|e| normalize_name(&e.name)).collect();
+    let mut added_count = 0;
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+    let mut merged_count = 0;
+
+    // 4a. 处理新人物（含已有角色的属性补全）
+    if let Some(chars) = extracted.get("new_characters").and_then(|v| v.as_array()) {
+        for ch in chars {
+            let name = ch.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+            if name.is_empty() { continue; }
+
+            let desc = ch.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string();
+            let mut attrs = HashMap::new();
+            if let Some(attr_obj) = ch.get("attributes") {
+                if let Some(map) = attr_obj.as_object() {
+                    for (k, v) in map {
+                        attrs.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+
+            if existing_names.contains(&normalize_name(&name)) {
+                // 已有角色：合并属性
+                if let Some(idx) = find_entry_by_name_category(&all_entries, &name, "character") {
+                    merge_attributes(&mut all_entries[idx].attributes, &attrs);
+                    if !desc.is_empty() && desc.len() > all_entries[idx].description.len() {
+                        all_entries[idx].description = desc;
+                    }
+                    all_entries[idx].last_updated = now.clone();
+                    merged_count += 1;
+                    let _ = app.emit("kb-extract-progress", format!("🔍 补全角色属性: {}", name));
+                }
+            } else {
+                all_entries.push(KnowledgeEntryData {
+                    id: Uuid::new_v4().to_string(),
+                    category: "character".to_string(),
+                    name: name.clone(),
+                    description: desc,
+                    attributes: attrs,
+                    first_appearance: chapter_ref.clone(),
+                    last_updated: now.clone(),
+                    related_entries: vec![],
+                });
+                existing_names.insert(normalize_name(&name));
+                added_count += 1;
+                let _ = app.emit("kb-extract-progress", format!("🔍 发现新角色: {}", name));
+            }
+        }
+    }
+
+    // 4b. 处理新关系（含已有关系的属性补全）
+    if let Some(rels) = extracted.get("new_relationships").and_then(|v| v.as_array()) {
+        for rel in rels {
+            let name = rel.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+            if name.is_empty() { continue; }
+
+            let desc = rel.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string();
+            let mut attrs = HashMap::new();
+            if let Some(attr_obj) = rel.get("attributes") {
+                if let Some(map) = attr_obj.as_object() {
+                    for (k, v) in map {
+                        attrs.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+
+            if existing_names.contains(&normalize_name(&name)) {
+                // 已有关系：合并属性
+                if let Some(idx) = find_entry_by_name_category(&all_entries, &name, "relationship") {
+                    merge_attributes(&mut all_entries[idx].attributes, &attrs);
+                    if !desc.is_empty() && desc.len() > all_entries[idx].description.len() {
+                        all_entries[idx].description = desc;
+                    }
+                    all_entries[idx].last_updated = now.clone();
+                    merged_count += 1;
+                    let _ = app.emit("kb-extract-progress", format!("🔍 补全关系属性: {}", name));
+                }
+            } else {
+                // 添加 evolution 初始条目
+                attrs.insert("evolution".to_string(), serde_json::json!([{
+                    "chapter": chapter_ref,
+                    "state": attrs.get("relationship_type").and_then(|v| v.as_str()).unwrap_or("unknown"),
+                    "event": desc.clone()
+                }]));
+
+                all_entries.push(KnowledgeEntryData {
+                    id: Uuid::new_v4().to_string(),
+                    category: "relationship".to_string(),
+                    name: name.clone(),
+                    description: desc,
+                    attributes: attrs,
+                    first_appearance: chapter_ref.clone(),
+                    last_updated: now.clone(),
+                    related_entries: vec![],
+                });
+                existing_names.insert(normalize_name(&name));
+                added_count += 1;
+                let _ = app.emit("kb-extract-progress", format!("🔍 发现新关系: {}", name));
+            }
+        }
+    }
+
+    // 4c. 处理伏笔线索
+    if let Some(threads) = extracted.get("plot_threads").and_then(|v| v.as_array()) {
+        for thread in threads {
+            let name = thread.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+            if name.is_empty() { continue; }
+
+            let is_new = thread.get("is_new").and_then(|b| b.as_bool()).unwrap_or(true);
+            let desc = thread.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string();
+
+            if is_new && !existing_names.contains(&normalize_name(&name)) {
+                let mut attrs = HashMap::new();
+                if let Some(attr_obj) = thread.get("attributes") {
+                    if let Some(map) = attr_obj.as_object() {
+                        for (k, v) in map {
+                            if k != "clue_type" && k != "clue_content" && k != "visibility" {
+                                attrs.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                }
+                // 构建 clues 数组
+                let clue_type = thread.get("attributes").and_then(|a| a.get("clue_type")).and_then(|v| v.as_str()).unwrap_or("plant");
+                let clue_content = thread.get("attributes").and_then(|a| a.get("clue_content")).and_then(|v| v.as_str()).unwrap_or("");
+                let visibility = thread.get("attributes").and_then(|a| a.get("visibility")).and_then(|v| v.as_str()).unwrap_or("explicit");
+                attrs.insert("planted_at".to_string(), serde_json::json!(chapter_ref));
+                attrs.insert("clues".to_string(), serde_json::json!([{
+                    "chapter": chapter_ref,
+                    "type": clue_type,
+                    "content": clue_content,
+                    "visibility": visibility
+                }]));
+
+                all_entries.push(KnowledgeEntryData {
+                    id: Uuid::new_v4().to_string(),
+                    category: "plot_thread".to_string(),
+                    name: name.clone(),
+                    description: desc,
+                    attributes: attrs,
+                    first_appearance: chapter_ref.clone(),
+                    last_updated: now.clone(),
+                    related_entries: vec![],
+                });
+                existing_names.insert(normalize_name(&name));
+                added_count += 1;
+                let _ = app.emit("kb-extract-progress", format!("🔍 发现新伏笔: {}", name));
+            } else {
+                // 更新已有伏笔的 clues
+                if let Some(existing) = all_entries.iter_mut().find(|e| e.category == "plot_thread" && e.name == name) {
+                    let clue_type = thread.get("attributes").and_then(|a| a.get("clue_type")).and_then(|v| v.as_str()).unwrap_or("hint");
+                    let clue_content = thread.get("attributes").and_then(|a| a.get("clue_content")).and_then(|v| v.as_str()).unwrap_or("");
+                    let visibility = thread.get("attributes").and_then(|a| a.get("visibility")).and_then(|v| v.as_str()).unwrap_or("explicit");
+
+                    let new_clue = serde_json::json!({
+                        "chapter": chapter_ref,
+                        "type": clue_type,
+                        "content": clue_content,
+                        "visibility": visibility
+                    });
+
+                    if let Some(clues) = existing.attributes.get_mut("clues") {
+                        if let Some(arr) = clues.as_array_mut() {
+                            arr.push(new_clue);
+                        }
+                    } else {
+                        existing.attributes.insert("clues".to_string(), serde_json::json!([new_clue]));
+                    }
+
+                    // 更新状态
+                    if let Some(attr_obj) = thread.get("attributes") {
+                        if let Some(status) = attr_obj.get("status").and_then(|s| s.as_str()) {
+                            existing.attributes.insert("status".to_string(), serde_json::json!(status));
+                        }
+                    }
+                    existing.last_updated = now.clone();
+                    let _ = app.emit("kb-extract-progress", format!("🔍 更新伏笔进度: {}", name));
+                }
+            }
+        }
+    }
+
+    // 4d. 处理时间线事件
+    if let Some(events) = extracted.get("timeline_events").and_then(|v| v.as_array()) {
+        if !events.is_empty() {
+            // 查找或创建主线时间轴
+            let timeline_name = "主线时间轴".to_string();
+            let timeline_entry = all_entries.iter_mut().find(|e| e.category == "timeline" && e.name == timeline_name);
+
+            if let Some(existing) = timeline_entry {
+                // 追加事件到已有时间轴
+                if let Some(existing_events) = existing.attributes.get_mut("events") {
+                    if let Some(arr) = existing_events.as_array_mut() {
+                        for evt in events {
+                            let mut event_obj = evt.clone();
+                            if let Some(obj) = event_obj.as_object_mut() {
+                                obj.insert("chapter_ref".to_string(), serde_json::json!(chapter_ref));
+                            }
+                            arr.push(event_obj);
+                        }
+                    }
+                }
+                existing.last_updated = now.clone();
+            } else {
+                // 创建新时间轴
+                let mut timeline_events = Vec::new();
+                for evt in events {
+                    let mut event_obj = evt.clone();
+                    if let Some(obj) = event_obj.as_object_mut() {
+                        obj.insert("chapter_ref".to_string(), serde_json::json!(chapter_ref));
+                    }
+                    timeline_events.push(event_obj);
+                }
+
+                let mut attrs = HashMap::new();
+                attrs.insert("timeline_type".to_string(), serde_json::json!("main"));
+                attrs.insert("events".to_string(), serde_json::json!(timeline_events));
+
+                all_entries.push(KnowledgeEntryData {
+                    id: Uuid::new_v4().to_string(),
+                    category: "timeline".to_string(),
+                    name: timeline_name,
+                    description: "故事主线的时间推进记录".to_string(),
+                    attributes: attrs,
+                    first_appearance: chapter_ref.clone(),
+                    last_updated: now.clone(),
+                    related_entries: vec![],
+                });
+                added_count += 1;
+            }
+            let _ = app.emit("kb-extract-progress", format!("🔍 记录了 {} 个时间线事件", events.len()));
+        }
+    }
+
+    // 4e. 处理新地点（含已有地点的属性补全）
+    if let Some(locs) = extracted.get("new_locations").and_then(|v| v.as_array()) {
+        for loc in locs {
+            let name = loc.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+            if name.is_empty() { continue; }
+            let desc = loc.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string();
+            let mut attrs = HashMap::new();
+            if let Some(attr_obj) = loc.get("attributes") {
+                if let Some(map) = attr_obj.as_object() {
+                    for (k, v) in map {
+                        attrs.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+
+            if existing_names.contains(&normalize_name(&name)) {
+                if let Some(idx) = find_entry_by_name_category(&all_entries, &name, "location") {
+                    merge_attributes(&mut all_entries[idx].attributes, &attrs);
+                    if !desc.is_empty() && desc.len() > all_entries[idx].description.len() {
+                        all_entries[idx].description = desc;
+                    }
+                    all_entries[idx].last_updated = now.clone();
+                    merged_count += 1;
+                }
+            } else {
+                all_entries.push(KnowledgeEntryData {
+                    id: Uuid::new_v4().to_string(),
+                    category: "location".to_string(),
+                    name: name.clone(),
+                    description: desc,
+                    attributes: attrs,
+                    first_appearance: chapter_ref.clone(),
+                    last_updated: now.clone(),
+                    related_entries: vec![],
+                });
+                existing_names.insert(normalize_name(&name));
+                added_count += 1;
+            }
+        }
+    }
+
+    // 4f. 处理新物品（含已有物品的属性补全）
+    if let Some(items) = extracted.get("new_items").and_then(|v| v.as_array()) {
+        for item in items {
+            let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+            if name.is_empty() { continue; }
+            let desc = item.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string();
+            let mut attrs = HashMap::new();
+            if let Some(attr_obj) = item.get("attributes") {
+                if let Some(map) = attr_obj.as_object() {
+                    for (k, v) in map {
+                        attrs.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+
+            if existing_names.contains(&normalize_name(&name)) {
+                if let Some(idx) = find_entry_by_name_category(&all_entries, &name, "item") {
+                    merge_attributes(&mut all_entries[idx].attributes, &attrs);
+                    if !desc.is_empty() && desc.len() > all_entries[idx].description.len() {
+                        all_entries[idx].description = desc;
+                    }
+                    all_entries[idx].last_updated = now.clone();
+                    merged_count += 1;
+                }
+            } else {
+                all_entries.push(KnowledgeEntryData {
+                    id: Uuid::new_v4().to_string(),
+                    category: "item".to_string(),
+                    name: name.clone(),
+                    description: desc,
+                    attributes: attrs,
+                    first_appearance: chapter_ref.clone(),
+                    last_updated: now.clone(),
+                    related_entries: vec![],
+                });
+                existing_names.insert(normalize_name(&name));
+                added_count += 1;
+            }
+        }
+    }
+
+    // 4g. 处理新势力（含已有势力的属性补全）
+    if let Some(factions) = extracted.get("new_factions").and_then(|v| v.as_array()) {
+        for faction in factions {
+            let name = faction.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+            if name.is_empty() { continue; }
+            let desc = faction.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string();
+            let mut attrs = HashMap::new();
+            if let Some(attr_obj) = faction.get("attributes") {
+                if let Some(map) = attr_obj.as_object() {
+                    for (k, v) in map {
+                        attrs.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+
+            if existing_names.contains(&normalize_name(&name)) {
+                if let Some(idx) = find_entry_by_name_category(&all_entries, &name, "faction") {
+                    merge_attributes(&mut all_entries[idx].attributes, &attrs);
+                    if !desc.is_empty() && desc.len() > all_entries[idx].description.len() {
+                        all_entries[idx].description = desc;
+                    }
+                    all_entries[idx].last_updated = now.clone();
+                    merged_count += 1;
+                }
+            } else {
+                all_entries.push(KnowledgeEntryData {
+                    id: Uuid::new_v4().to_string(),
+                    category: "faction".to_string(),
+                    name: name.clone(),
+                    description: desc,
+                    attributes: attrs,
+                    first_appearance: chapter_ref.clone(),
+                    last_updated: now.clone(),
+                    related_entries: vec![],
+                });
+                existing_names.insert(normalize_name(&name));
+                added_count += 1;
+            }
+        }
+    }
+
+    // 5. 写回知识库
+    let _ = app.emit("kb-extract-progress", "正在保存知识库更新...");
+    write_knowledge_entries(&project_path, &all_entries)?;
+
+    // 6. 处理人物状态更新
+    if let Some(state_updates) = extracted.get("character_state_updates").and_then(|v| v.as_array()) {
+        if !state_updates.is_empty() {
+            let mut new_states: Vec<CharacterStateSnapshot> = Vec::new();
+            for su in state_updates {
+                let char_name = su.get("character_name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+                if char_name.is_empty() { continue; }
+
+                // 查找角色 ID
+                let char_id = all_entries.iter()
+                    .find(|e| e.category == "character" && e.name == char_name)
+                    .map(|e| e.id.clone())
+                    .unwrap_or_default();
+
+                new_states.push(CharacterStateSnapshot {
+                    character_id: char_id,
+                    character_name: char_name,
+                    chapter_ref: chapter_ref.clone(),
+                    snapshot: CharacterStateDetail {
+                        emotional_state: su.get("emotional_state").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        physical_state: su.get("physical_state").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        power_level: su.get("power_level").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        key_possessions: su.get("key_possessions")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                            .unwrap_or_default(),
+                        location: su.get("location").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        current_goals: su.get("current_goals")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                            .unwrap_or_default(),
+                        secrets_known: su.get("secrets_known")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                            .unwrap_or_default(),
+                    },
+                    created_at: String::new(), // batch_save will set this
+                });
+            }
+
+            if !new_states.is_empty() {
+                let states_json = serde_json::to_string(&new_states).unwrap_or_default();
+                let _ = batch_save_character_states(project_path.clone(), states_json).await;
+                let _ = app.emit("kb-extract-progress", format!("🧠 更新了 {} 个角色的状态快照", new_states.len()));
+            }
+        }
+    }
+
+    let _ = app.emit("kb-extract-progress", format!("提取完成！新增 {} 个条目，补全 {} 个已有条目", added_count, merged_count));
+
+    Ok(GenericResult {
+        success: true,
+        data: Some(format!("提取完成，新增 {} 个条目，补全 {} 个已有条目", added_count, merged_count)),
+        error: None,
+    })
 }
 
 /// 删除知识库条目
@@ -486,6 +1263,89 @@ pub async fn save_knowledge_entry(
     Ok(GenericResult {
         success: true,
         data: Some("保存知识库成功".to_string()),
+        error: None,
+    })
+}
+
+/// 一键清理知识库中的重复条目
+/// 按 (normalized_name, category) 分组，保留 attributes 最丰富的，合并其他条目的非空字段，删除多余条目
+#[tauri::command]
+pub async fn deduplicate_knowledge(
+    project_path: String,
+) -> Result<GenericResult, String> {
+    let entries = read_all_knowledge_entries(&project_path);
+
+    // 按 (normalized_name, category) 分组，这样 "林尘与白离" / "林尘 - 白离" / "林尘 × 白离" 会归为一组
+    let mut groups: HashMap<(String, String), Vec<KnowledgeEntryData>> = HashMap::new();
+    for entry in entries {
+        let key = (normalize_name(&entry.name), entry.category.clone());
+        groups
+            .entry(key)
+            .or_default()
+            .push(entry);
+    }
+
+    let mut deduplicated: Vec<KnowledgeEntryData> = Vec::new();
+    let mut merged_count = 0;
+    let mut removed_count = 0;
+    let mut merged_names: Vec<String> = Vec::new();
+
+    for ((_name, _category), mut group) in groups {
+        if group.len() <= 1 {
+            deduplicated.extend(group);
+            continue;
+        }
+
+        // 按 attributes 字段数降序排列，保留最丰富的作为基底
+        group.sort_by(|a, b| b.attributes.len().cmp(&a.attributes.len()));
+        let mut keeper = group.remove(0);
+
+        // 合并其余条目的字段
+        for other in &group {
+            merge_attributes(&mut keeper.attributes, &other.attributes);
+            // description: 保留最长的
+            if other.description.len() > keeper.description.len() {
+                keeper.description = other.description.clone();
+            }
+            // first_appearance: 保留非空的
+            if keeper.first_appearance.is_empty() && !other.first_appearance.is_empty() {
+                keeper.first_appearance = other.first_appearance.clone();
+            }
+            // related_entries: 合并去重
+            for rel in &other.related_entries {
+                if !keeper.related_entries.contains(rel) {
+                    keeper.related_entries.push(rel.clone());
+                }
+            }
+        }
+
+        keeper.last_updated = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+        removed_count += group.len();
+        merged_count += 1;
+        merged_names.push(_name.clone());
+        deduplicated.push(keeper);
+    }
+
+    if removed_count == 0 {
+        return Ok(GenericResult {
+            success: true,
+            data: Some("未发现重复条目，知识库已是干净状态".to_string()),
+            error: None,
+        });
+    }
+
+    write_knowledge_entries(&project_path, &deduplicated)?;
+
+    let summary = format!(
+        "清理完成：合并了 {} 组重复条目，删除了 {} 个多余条目。\n合并的条目：{}",
+        merged_count,
+        removed_count,
+        merged_names.join("、")
+    );
+
+    Ok(GenericResult {
+        success: true,
+        data: Some(summary),
         error: None,
     })
 }

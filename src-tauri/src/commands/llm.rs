@@ -80,6 +80,7 @@ pub async fn chat_stream(
     max_tokens: Option<u32>,
 ) -> Result<GenericResult, String> {
     let api_url = normalize_chat_url(&endpoint);
+    eprintln!("[chat_stream] URL={}, model={}", api_url, model);
 
     let body = serde_json::json!({
         "model": model,

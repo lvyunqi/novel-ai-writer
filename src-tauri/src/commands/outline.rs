@@ -22,6 +22,8 @@ pub struct OutlineNodeData {
     #[serde(default)]
     pub characters_involved: Vec<String>,
     #[serde(default)]
+    pub custom_requirements: String,
+    #[serde(default)]
     pub children: Vec<OutlineNodeData>,
 }
 
@@ -114,6 +116,7 @@ pub async fn update_outline_node(
     status: Option<String>,
     key_events: Option<Vec<String>>,
     characters_involved: Option<Vec<String>>,
+    custom_requirements: Option<String>,
 ) -> Result<GenericResult, String> {
     let outline_path = Path::new(&project_path).join("outline.yaml");
 
@@ -131,7 +134,7 @@ pub async fn update_outline_node(
     let mut outline: OutlineData =
         serde_yaml::from_str(&content).map_err(|e| format!("解析大纲失败: {}", e))?;
 
-    fn update_node_recursive(nodes: &mut Vec<OutlineNodeData>, id: &str, title: &Option<String>, summary: &Option<String>, status: &Option<String>, key_events: &Option<Vec<String>>, characters_involved: &Option<Vec<String>>) -> bool {
+    fn update_node_recursive(nodes: &mut Vec<OutlineNodeData>, id: &str, title: &Option<String>, summary: &Option<String>, status: &Option<String>, key_events: &Option<Vec<String>>, characters_involved: &Option<Vec<String>>, custom_requirements: &Option<String>) -> bool {
         for node in nodes.iter_mut() {
             if node.id == id {
                 if let Some(t) = title { node.title = t.clone(); }
@@ -139,9 +142,10 @@ pub async fn update_outline_node(
                 if let Some(st) = status { node.status = st.clone(); }
                 if let Some(ke) = key_events { node.key_events = ke.clone(); }
                 if let Some(ci) = characters_involved { node.characters_involved = ci.clone(); }
+                if let Some(cr) = custom_requirements { node.custom_requirements = cr.clone(); }
                 return true;
             }
-            if update_node_recursive(&mut node.children, id, title, summary, status, key_events, characters_involved) {
+            if update_node_recursive(&mut node.children, id, title, summary, status, key_events, characters_involved, custom_requirements) {
                 return true;
             }
         }
@@ -156,6 +160,7 @@ pub async fn update_outline_node(
         &status,
         &key_events,
         &characters_involved,
+        &custom_requirements,
     );
 
     if !found {
@@ -184,6 +189,7 @@ pub struct ChapterSummaryUpdate {
     pub summary: String,
     pub key_events: Option<Vec<String>>,
     pub characters_involved: Option<Vec<String>>,
+    pub custom_requirements: Option<String>,
 }
 
 /// 批量更新大纲中的章节摘要 (用于 Tier 2 批量生成)
@@ -215,6 +221,7 @@ pub async fn batch_update_chapter_summaries(
         new_summary: &str,
         new_key_events: &Option<Vec<String>>,
         new_characters: &Option<Vec<String>>,
+        new_custom_requirements: &Option<String>,
     ) -> bool {
         for node in nodes.iter_mut() {
             if node.id == id {
@@ -225,9 +232,12 @@ pub async fn batch_update_chapter_summaries(
                 if let Some(ci) = new_characters {
                     node.characters_involved = ci.clone();
                 }
+                if let Some(cr) = new_custom_requirements {
+                    node.custom_requirements = cr.clone();
+                }
                 return true;
             }
-            if update_node_recursive(&mut node.children, id, new_summary, new_key_events, new_characters) {
+            if update_node_recursive(&mut node.children, id, new_summary, new_key_events, new_characters, new_custom_requirements) {
                 return true;
             }
         }
@@ -236,7 +246,7 @@ pub async fn batch_update_chapter_summaries(
 
     let mut updated_count = 0;
     for update in updates {
-        if update_node_recursive(&mut outline.volumes, &update.chapter_id, &update.summary, &update.key_events, &update.characters_involved) {
+        if update_node_recursive(&mut outline.volumes, &update.chapter_id, &update.summary, &update.key_events, &update.characters_involved, &update.custom_requirements) {
             updated_count += 1;
         }
     }

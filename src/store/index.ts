@@ -59,16 +59,24 @@ interface AppState {
     /** 默认使用的模型名称 */
     llmModel: string
 
+    /** 最近打开的项目路径列表 (最多5个) */
+    recentProjects: string[]
+
+    /** 从大纲编辑器跳转到写作页时，待自动选中的章节 ID */
+    pendingChapterId: string | null
+
     // Actions
     setProjectPath: (path: string | null) => void
     setBookTitle: (title: string | null) => void
     setActivePanel: (panel: ActivePanel) => void
+    setPendingChapterId: (id: string | null) => void
     toggleSidebar: () => void
     setDarkMode: (isDark: boolean) => void
     setThemeColor: (color: 'blue' | 'purple' | 'green' | 'rose' | 'amber') => void
     setLlmEndpoint: (endpoint: string) => void
     setLlmApiKey: (key: string) => void
     setLlmModel: (model: string) => void
+    addRecentProject: (path: string) => void
 }
 
 /**
@@ -89,7 +97,11 @@ export const useAppStore = create<AppState>()(
             llmApiKey: '',
             llmModel: '',
 
+            recentProjects: [],
+            pendingChapterId: null,
+
             setProjectPath: (path) => set({ projectPath: path }),
+            setPendingChapterId: (id) => set({ pendingChapterId: id }),
             setBookTitle: (title) => set({ bookTitle: title }),
             setActivePanel: (panel) => set({ activePanel: panel }),
             toggleSidebar: () => set((state) => ({ isSidebarCollapsed: !state.isSidebarCollapsed })),
@@ -98,6 +110,10 @@ export const useAppStore = create<AppState>()(
             setLlmEndpoint: (endpoint) => set({ llmEndpoint: endpoint }),
             setLlmApiKey: (key) => set({ llmApiKey: key }),
             setLlmModel: (model) => set({ llmModel: model }),
+            addRecentProject: (path) => set((state) => {
+                const filtered = state.recentProjects.filter(p => p !== path)
+                return { recentProjects: [path, ...filtered].slice(0, 5) }
+            }),
         }),
         {
             name: 'ai-novel-writer-config', // 存储键名
@@ -111,6 +127,7 @@ export const useAppStore = create<AppState>()(
                 llmEndpoint: state.llmEndpoint,
                 llmApiKey: state.llmApiKey,
                 llmModel: state.llmModel,
+                recentProjects: state.recentProjects,
             }),
         }
     )

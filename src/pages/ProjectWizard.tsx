@@ -6,51 +6,61 @@ import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useAppStore } from '../store';
 
-const THEME_GENERATION_PROMPT = `你是一位专业的小说策划师。请根据用户的想法，首先用富有感染力的自然语言（可使用Markdown排版）详细推演并描绘一个完整的小说题材方案。
+const THEME_GENERATION_PROMPT = `你是一位专业的小说策划师。请根据用户的想法，首先用富有感染力的自然语言（可使用 Markdown 排版）详细推演并描绘一个完整的小说题材方案。
 
 用户想法：
 "{user_idea}"
 
 你的推演内容需包含：
-1. 小说标题与项目英文简写名
+1. 小说标题与项目英文简写名（用于文件夹命名，仅使用小写字母、数字和连字符）
 2. 类型分类与核心冲突
 3. 剧情大纲概述（生动描绘整个故事的发展走向）
 4. 构思的主要出场人物、势力组织、力量体系、关键地点等设定
 5. 卷结构规划与预计总章节数
 
-推演描绘完成后，**请务必在最后附带一段严格的 JSON 格式数据**，用 \`\`\`json 和 \`\`\` 包裹，以便系统底层自动化拆解录入。不要在 JSON 中加入任何注释。
-JSON 格式范例如下：
+推演描绘完成后，**必须在最后输出一段 JSON 数据块**。
+
+⚠️ JSON 输出的严格规范（违反任何一条都会导致系统解析失败）：
+1. JSON 必须被 \`\`\`json 和 \`\`\` 独占一行包裹
+2. JSON 中禁止出现任何注释（// 或 /* */）
+3. JSON 中所有字符串值内的双引号必须用 \\" 转义，换行必须用 \\n 转义
+4. 确保 JSON 是完整闭合的，所有括号和花括号必须正确配对
+5. \`\`\`json 代码块在整个回复中只允许出现一次，且必须位于回复末尾
+
+JSON 结构如下（请严格遵循此结构，不要增减顶层字段）：
+\`\`\`json
 {
   "title": "小说标题",
   "folder_name": "novel-short-name",
   "genre": "小说类型",
-  "core_conflict": "核心冲突描述...",
-  "plot_outline": "剧情大纲概述...",
+  "core_conflict": "核心冲突描述",
+  "plot_outline": "剧情大纲概述",
   "target_chapters": 100,
   "volumes": [
-    { 
-      "title": "第一卷标题", 
-      "summary": "本卷概述", 
+    {
+      "title": "第一卷标题",
+      "summary": "本卷概述",
       "chapter_count": 20,
       "chapters": [
-        { 
-          "title": "第一章标题", 
+        {
+          "title": "第一章标题",
           "summary": "本章事件概要",
-          "key_events": ["主角觉醒能力", "遭遇反派试探"],
-          "characters_involved": ["林风", "白老"]
+          "key_events": ["事件1", "事件2"],
+          "characters_involved": ["人物1", "人物2"]
         }
       ]
     }
   ],
-  "main_characters": [ { "name": "主角名", "role": "主角", "description": "简要描述", "motivation": "动机" } ],
-  "main_relationships": [ { "name": "主角与反派", "description": "宿命之敌" } ],
-  "main_factions": [ { "name": "某宗门", "description": "天下第一大宗" } ],
-  "system_rules": [ { "name": "灵气设定", "description": "吸纳天地灵气" } ],
-  "key_locations": [ { "name": "落日森林", "description": "妖兽出没地" } ],
-  "important_items": [ { "name": "镇妖剑", "description": "上古神器" } ],
-  "historical_events": [ { "name": "百年前的正邪大战", "description": "某核心人物陨落" } ],
-  "worldview_elements": [ { "name": "种族设定", "description": "人族与妖族对立的格局" } ]
-}`;
+  "main_characters": [{"name": "角色名", "role": "主角", "description": "简要描述", "motivation": "动机"}],
+  "main_relationships": [{"name": "关系名", "description": "关系描述"}],
+  "main_factions": [{"name": "势力名", "description": "势力描述"}],
+  "system_rules": [{"name": "体系名", "description": "体系描述"}],
+  "key_locations": [{"name": "地点名", "description": "地点描述"}],
+  "important_items": [{"name": "物品名", "description": "物品描述"}],
+  "historical_events": [{"name": "事件名", "description": "事件描述"}],
+  "worldview_elements": [{"name": "设定名", "description": "设定描述"}]
+}
+\`\`\``;
 
 export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
     const { llmEndpoint, llmApiKey, llmModel, setProjectPath, setActivePanel } = useAppStore();
@@ -131,29 +141,62 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
         }
     };
 
-    // 解析 LLM 的纯文本 JSON（健壮版）
+    // 解析失败状态
+    const [parseError, setParseError] = useState<string>('');
+
+    // 解析 LLM 的纯文本 JSON（多策略健壮版）
     const handleParseJSON = (fullText: string) => {
-        try {
-            // 策略 1: 用正则提取最外层的 {...} 对象
-            const match = fullText.match(/\{[\s\S]*\}/);
-            if (match) {
-                const jsonObj = JSON.parse(match[0]);
+        setParseError('');
+
+        // 策略 1: 提取 ```json ... ``` 代码块中的内容
+        const fenceMatch = fullText.match(/```json\s*\n?([\s\S]*?)\n?\s*```/);
+        if (fenceMatch) {
+            try {
+                const jsonObj = JSON.parse(fenceMatch[1].trim());
                 setParsedData(jsonObj);
                 setStep(3);
                 return;
+            } catch (e) {
+                console.warn('代码块内 JSON 解析失败，尝试其他策略', e);
             }
+        }
 
-            // 策略 2: 洗净 markdown 代码块，再解析
+        // 策略 2: 找到最后一个 { 开头、} 结尾的大块（JSON 通常在末尾）
+        const lastBrace = fullText.lastIndexOf('}');
+        if (lastBrace !== -1) {
+            // 从末尾的 } 往前找配对的 {
+            let depth = 0;
+            let startIdx = -1;
+            for (let i = lastBrace; i >= 0; i--) {
+                if (fullText[i] === '}') depth++;
+                if (fullText[i] === '{') depth--;
+                if (depth === 0) { startIdx = i; break; }
+            }
+            if (startIdx !== -1) {
+                try {
+                    const jsonObj = JSON.parse(fullText.substring(startIdx, lastBrace + 1));
+                    setParsedData(jsonObj);
+                    setStep(3);
+                    return;
+                } catch (e) {
+                    console.warn('花括号配对 JSON 解析失败', e);
+                }
+            }
+        }
+
+        // 策略 3: 清洗后整体解析
+        try {
             let clean = fullText.trim();
             clean = clean.replace(/```json\s*/g, '').replace(/```\s*/g, '').trim();
             const jsonObj = JSON.parse(clean);
             setParsedData(jsonObj);
             setStep(3);
-        } catch (err) {
-            console.error('解析 JSON 失败', err, '\n原文前200字:', fullText.substring(0, 200));
-            alert('AI 吐出的格式无法解析，您可以重试或者检查 Raw 文本。');
-            setStep(1);
-        }
+            return;
+        } catch { /* fall through */ }
+
+        // 全部失败：保留在 step 2 让用户看到 raw 文本
+        console.error('所有 JSON 解析策略均失败，原文长度:', fullText.length);
+        setParseError('AI 输出的 JSON 格式有误，无法自动解析。您可以查看下方原始文本排查问题，或点击重试。');
     };
 
     // 保存实体项目
@@ -256,16 +299,40 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
                     {/* 第二步：生成流 */}
                     {step === 2 && (
                         <div className="flex flex-col h-full py-4 animate-in fade-in duration-300">
-                            <div className="flex items-center space-x-3 mb-6 bg-primary/5 p-4 rounded-xl border border-primary/20">
+                            <div className={`flex items-center space-x-3 mb-6 p-4 rounded-xl border ${parseError ? 'bg-destructive/5 border-destructive/20' : 'bg-primary/5 border-primary/20'}`}>
                                 {isGenerating ? (
                                     <RefreshCw className="w-6 h-6 text-primary animate-spin shrink-0" />
+                                ) : parseError ? (
+                                    <X className="w-6 h-6 text-destructive shrink-0" />
                                 ) : (
                                     <Check className="w-6 h-6 text-green-500 shrink-0" />
                                 )}
-                                <div>
-                                    <h3 className="font-bold">{isGenerating ? 'AI 正在疯狂燃烧算力，为您构筑全新世界...' : '逻辑推演完毕，正在封装最终档案...'}</h3>
-                                    <p className="text-xs text-muted-foreground mt-0.5">小说结构庞大，通常需要 20~60 秒，请倒杯茶耐心等待</p>
+                                <div className="flex-1">
+                                    <h3 className="font-bold">
+                                        {isGenerating ? 'AI 正在疯狂燃烧算力，为您构筑全新世界...'
+                                            : parseError ? '格式解析失败' : '逻辑推演完毕，正在封装最终档案...'}
+                                    </h3>
+                                    <p className="text-xs text-muted-foreground mt-0.5">
+                                        {isGenerating ? '小说结构庞大，通常需要 20~60 秒，请倒杯茶耐心等待'
+                                            : parseError ? parseError : '即将进入校对页面'}
+                                    </p>
                                 </div>
+                                {parseError && (
+                                    <div className="flex gap-2 shrink-0">
+                                        <button
+                                            onClick={() => handleParseJSON(fullStreamTextRef.current)}
+                                            className="px-4 py-2 bg-primary/10 text-primary rounded-lg text-sm font-medium hover:bg-primary/20 transition-colors"
+                                        >
+                                            重新解析
+                                        </button>
+                                        <button
+                                            onClick={() => { setParseError(''); setStep(1); }}
+                                            className="px-4 py-2 bg-secondary text-secondary-foreground rounded-lg text-sm font-medium hover:bg-secondary/80 transition-colors"
+                                        >
+                                            返回重试
+                                        </button>
+                                    </div>
+                                )}
                             </div>
 
                             {/* 中央：实时解析的可视化大屏 */}
@@ -273,11 +340,11 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
                                 <div className="absolute -right-10 -top-10 w-40 h-40 bg-primary/10 blur-3xl rounded-full" />
                                 <h3 className="text-sm font-bold text-muted-foreground uppercase tracking-wider mb-4 flex items-center col-span-2">
                                     <Sparkles className="w-4 h-4 mr-2 text-primary" />
-                                    造物主思维推演台
+                                    {parseError ? '原始输出（可复制排查）' : '造物主思维推演台'}
                                 </h3>
 
                                 <div className="flex-1 overflow-y-auto custom-scrollbar text-sm leading-loose text-foreground/80 whitespace-pre-wrap px-2">
-                                    {displayStreamText}
+                                    {parseError ? rawStreamText : displayStreamText}
                                     {isGenerating && !rawStreamText.includes('```json') && (
                                         <span className="animate-pulse font-bold text-primary ml-1">|</span>
                                     )}

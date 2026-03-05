@@ -32,6 +32,7 @@ pub fn run() {
             commands::knowledge::refine_knowledge_from_outline,
             commands::knowledge::extract_knowledge_from_chapter,
             commands::knowledge::save_knowledge_entry,
+            commands::knowledge::deduplicate_knowledge,
             commands::outline::load_outline,
             commands::outline::save_outline,
             commands::outline::update_outline_node,
@@ -46,7 +47,11 @@ pub fn run() {
             commands::summaries::list_summaries,
             commands::summaries::read_summary,
             commands::stats::get_writing_stats,
-            commands::stats::sync_writing_history
+            commands::stats::sync_writing_history,
+            commands::character_state::list_character_states,
+            commands::character_state::get_latest_character_state,
+            commands::character_state::save_character_state,
+            commands::character_state::batch_save_character_states
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

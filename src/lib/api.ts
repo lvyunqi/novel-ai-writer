@@ -109,3 +109,92 @@ export async function exportProjectToTxt(projectPath: string, targetFilePath: st
         return { success: false, error: String(error) };
     }
 }
+
+// ---- 知识库相关接口 ----
+
+export interface KnowledgeEntry {
+    id: string;
+    category: string;
+    name: string;
+    description: string;
+    attributes: Record<string, unknown>;
+    first_appearance: string;
+    last_updated: string;
+    related_entries: string[];
+}
+
+/** 列出知识库条目 */
+export async function listKnowledgeEntries(projectPath: string, category?: string): Promise<KnowledgeEntry[]> {
+    try {
+        return await invoke<KnowledgeEntry[]>('list_knowledge_entries', { projectPath, category });
+    } catch (error) {
+        console.error('List knowledge entries error:', error);
+        return [];
+    }
+}
+
+/** 搜索知识库 */
+export async function searchKnowledge(projectPath: string, query: string, category?: string): Promise<KnowledgeEntry[]> {
+    try {
+        return await invoke<KnowledgeEntry[]>('search_knowledge', { projectPath, query, category });
+    } catch (error) {
+        console.error('Search knowledge error:', error);
+        return [];
+    }
+}
+
+/** 清理知识库中的重复条目 */
+export async function deduplicateKnowledge(projectPath: string): Promise<GenericResult> {
+    try {
+        return await invoke<GenericResult>('deduplicate_knowledge', { projectPath });
+    } catch (error) {
+        return { success: false, error: String(error) };
+    }
+}
+
+// ---- 人物状态相关接口 ----
+
+export interface CharacterStateSnapshot {
+    character_id: string;
+    character_name: string;
+    chapter_ref: string;
+    snapshot: {
+        emotional_state: string;
+        physical_state: string;
+        power_level: string;
+        key_possessions: string[];
+        location: string;
+        current_goals: string[];
+        secrets_known: string[];
+    };
+    created_at: string;
+}
+
+/** 列出人物状态快照 */
+export async function listCharacterStates(projectPath: string, characterName?: string, chapterRef?: string): Promise<CharacterStateSnapshot[]> {
+    try {
+        return await invoke<CharacterStateSnapshot[]>('list_character_states', { projectPath, characterName, chapterRef });
+    } catch (error) {
+        console.error('List character states error:', error);
+        return [];
+    }
+}
+
+/** 获取角色最新状态 */
+export async function getLatestCharacterState(projectPath: string, characterName: string): Promise<CharacterStateSnapshot | null> {
+    try {
+        return await invoke<CharacterStateSnapshot | null>('get_latest_character_state', { projectPath, characterName });
+    } catch (error) {
+        console.error('Get latest character state error:', error);
+        return null;
+    }
+}
+
+/** 保存人物状态快照 */
+export async function saveCharacterState(projectPath: string, stateJson: string): Promise<GenericResult> {
+    try {
+        return await invoke<GenericResult>('save_character_state', { projectPath, stateJson });
+    } catch (error) {
+        return { success: false, error: String(error) };
+    }
+}

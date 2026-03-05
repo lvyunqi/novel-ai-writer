@@ -9,6 +9,7 @@ use super::knowledge::search_knowledge;
 use super::llm_shared::{
     normalize_chat_url, build_streaming_client, send_streaming_request,
     build_standard_tools, build_assistant_tool_message, execute_tool,
+    emit_llm_error,
 };
 
 // 内部辅助：调用 LLM 获取 JSON（仅用于 generate_tiered_summary 的非流式请求）
@@ -197,7 +198,10 @@ pub async fn generate_tiered_summary(
 
         let response_json = match call_llm_json(&endpoint, &api_key, &body).await {
             Ok(json) => json,
-            Err(e) => return Ok(GenericResult { success: false, data: None, error: Some(format!("LLM 请求失败: {}", e)) })
+            Err(e) => {
+                emit_llm_error(&app, &e);
+                return Ok(GenericResult { success: false, data: None, error: Some(format!("LLM 请求失败: {}", e)) });
+            }
         };
 
         let choice = &response_json["choices"][0];
@@ -287,23 +291,27 @@ pub async fn agent_write(
     user_prompt: String,
     temperature: Option<f64>,
     max_tokens: Option<u32>,
-    max_tool_rounds: Option<u32>,
+    _max_tool_rounds: Option<u32>,
 ) -> Result<GenericResult, String> {
     let mut messages = vec![
         serde_json::json!({"role": "system", "content": system_prompt}),
         serde_json::json!({"role": "user", "content": user_prompt}),
     ];
-    let rounds = max_tool_rounds.unwrap_or(5);
+    let safety_cap: u32 = 50; // 防死循环安全上限
 
     let tools = build_standard_tools(
         "【写作前必用】在动笔写小说正文之前，请务必先调用此工具进行深度思考。内容应包括：1. 对已有大纲和前文设定的核心梳理；2. 本章要解决的伏笔或新引入冲突的分析；3. 详细的写作大纲规划。严禁在生成最终小说正文时混入这些推演文字。"
     );
 
     let api_url = normalize_chat_url(&endpoint);
+    eprintln!("[agent_write] 开始，URL={}, model={}, safety_cap={}", api_url, model, safety_cap);
     let client = build_streaming_client()?;
     let mut final_content = String::new();
+    let mut round: u32 = 0;
 
-    for _round in 0..rounds {
+    loop {
+        round += 1;
+        let _ = app.emit("agent-action", format!("⏳ 第{}轮请求已发送，等待模型响应...", round));
         let body = serde_json::json!({
             "model": model,
             "messages": messages,
@@ -313,19 +321,53 @@ pub async fn agent_write(
             "stream": true
         });
 
-        let result = match send_streaming_request(&app, &client, &api_url, &api_key, &body).await {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = app.emit("chat-done", e.clone());
-                return Ok(GenericResult { success: false, data: None, error: Some(e) });
+        // 带重试的请求：遇到超时/网络错误时自动重试（最多 3 次）
+        let max_retries: u32 = 3;
+        let mut last_err = String::new();
+        let mut result_opt: Option<super::llm_shared::StreamRoundResult> = None;
+
+        for attempt in 1..=max_retries {
+            match send_streaming_request(&app, &client, &api_url, &api_key, &body).await {
+                Ok(r) => {
+                    eprintln!("[agent_write] 第{}轮完成（第{}次尝试），content_len={}, tool_calls={}", round, attempt, r.content.len(), r.tool_calls.len());
+                    result_opt = Some(r);
+                    break;
+                },
+                Err(e) => {
+                    eprintln!("[agent_write] 第{}轮第{}次尝试失败: {}", round, attempt, e);
+                    last_err = e;
+                    if attempt < max_retries {
+                        let wait_secs = attempt * 3;
+                        let _ = app.emit("agent-action", format!("⚠️ 第{}轮请求失败，{}秒后自动重试（{}/{}）...", round, wait_secs, attempt + 1, max_retries));
+                        tokio::time::sleep(std::time::Duration::from_secs(wait_secs as u64)).await;
+                    }
+                }
+            }
+        }
+
+        let result = match result_opt {
+            Some(r) => r,
+            None => {
+                eprintln!("[agent_write] 第{}轮重试{}次后仍失败: {}", round, max_retries, last_err);
+                let _ = app.emit("agent-action", format!("❌ 第{}轮请求重试{}次后仍失败", round, max_retries));
+                let _ = app.emit("chat-done", last_err.clone());
+                return Ok(GenericResult { success: false, data: None, error: Some(last_err) });
             }
         };
 
         final_content.push_str(&result.content);
 
+        // 模型不再调用工具 → 自然结束
         if result.tool_calls.is_empty() {
             let _ = app.emit("chat-done", "ok");
             return Ok(GenericResult { success: true, data: Some(final_content), error: None });
+        }
+
+        // 安全上限：防止极端情况下的死循环
+        if round >= safety_cap {
+            eprintln!("[agent_write] 达到安全上限 {} 轮，强制结束工具循环", safety_cap);
+            let _ = app.emit("agent-action", format!("已达工具调用安全上限（{}轮），正在生成正文...", safety_cap));
+            break;
         }
 
         messages.push(build_assistant_tool_message(&result.content, &result.reasoning_content, &result.tool_calls));
@@ -348,25 +390,39 @@ pub async fn agent_write(
                         "relationships" => "人物关系",
                         _ => "全部分类"
                     };
-                    format!("正在查阅知识库「{}」—— 搜索关键词：{}", cat_label, query)
+                    format!("🔍 [第{}轮] 查阅知识库「{}」—— {}", round, cat_label, query)
                 },
-                "get_outline" => "正在通读整本小说大纲，掌握全局剧情脉络...".to_string(),
-                "list_chapters" => "正在检索已完成的章节列表...".to_string(),
+                "get_outline" => format!("📋 [第{}轮] 通读整本小说大纲...", round),
+                "list_chapters" => format!("📂 [第{}轮] 检索已完成的章节列表...", round),
                 "read_chapter" => {
                     let vol = args.get("volume").and_then(|v| v.as_str()).unwrap_or("未知卷");
                     let fname = args.get("filename").and_then(|f| f.as_str()).unwrap_or("未知章节");
-                    format!("正在回顾前文：{} / {}", vol, fname.trim_end_matches(".md"))
+                    format!("📖 [第{}轮] 回顾前文：{} / {}", round, vol, fname.trim_end_matches(".md"))
                 },
-                "list_arc_summaries" => "正在检索可用的弧摘要列表...".to_string(),
+                "list_arc_summaries" => format!("📑 [第{}轮] 检索弧摘要列表...", round),
                 "read_arc_summary" => {
                     let sid = args.get("summary_id").and_then(|s| s.as_str()).unwrap_or("未知摘要");
-                    format!("正在阅读弧摘要：{}", sid)
+                    format!("📑 [第{}轮] 阅读弧摘要：{}", round, sid)
                 },
                 "think_out_loud" => {
                     let thought = args.get("thought").and_then(|t| t.as_str()).unwrap_or("正在思考...");
-                    format!("AI 思考中：{}", thought)
+                    format!("🧠 [第{}轮] {}", round, thought)
                 },
-                _ => format!("正在执行: {}", t.name)
+                "get_character_profile" => {
+                    let name = args.get("name").and_then(|n| n.as_str()).unwrap_or("未知");
+                    format!("👤 [第{}轮] 调阅角色档案：{}", round, name)
+                },
+                "get_character_state" => {
+                    let name = args.get("name").and_then(|n| n.as_str()).unwrap_or("未知");
+                    format!("👤 [第{}轮] 查看角色状态：{}", round, name)
+                },
+                "get_character_relationships" => {
+                    let name = args.get("name").and_then(|n| n.as_str()).unwrap_or("未知");
+                    format!("🔗 [第{}轮] 检索角色关系网：{}", round, name)
+                },
+                "get_active_plot_threads" => format!("🧩 [第{}轮] 检索活跃伏笔与剧情线...", round),
+                "get_timeline" => format!("⏱️ [第{}轮] 调阅故事时间线...", round),
+                _ => format!("[第{}轮] 正在执行: {}", round, t.name)
             };
             let _ = app.emit("agent-action", friendly_msg);
 
@@ -381,7 +437,34 @@ pub async fn agent_write(
         }
     }
 
-    let _ = app.emit("chat-done", "Max rounds reached");
+    // 安全上限触发时，做一次不带 tools 的请求强制输出正文（同样带重试）
+    let final_body = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "temperature": temperature.unwrap_or(0.7),
+        "max_tokens": max_tokens.unwrap_or(4096),
+        "stream": true
+    });
+
+    for attempt in 1..=3u32 {
+        match send_streaming_request(&app, &client, &api_url, &api_key, &final_body).await {
+            Ok(r) => {
+                eprintln!("[agent_write] 最终无工具请求完成（第{}次），content_len={}", attempt, r.content.len());
+                final_content.push_str(&r.content);
+                break;
+            },
+            Err(e) => {
+                eprintln!("[agent_write] 最终请求第{}次失败: {}", attempt, e);
+                if attempt < 3 {
+                    let wait_secs = attempt * 3;
+                    let _ = app.emit("agent-action", format!("⚠️ 最终生成请求失败，{}秒后重试（{}/3）...", wait_secs, attempt + 1));
+                    tokio::time::sleep(std::time::Duration::from_secs(wait_secs as u64)).await;
+                }
+            }
+        }
+    }
+
+    let _ = app.emit("chat-done", "ok");
     Ok(GenericResult {
         success: true,
         data: Some(final_content),

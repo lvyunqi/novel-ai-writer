@@ -5,6 +5,69 @@ import { cn } from '../lib/utils';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { useAppStore } from '../store';
+import { showToast } from '../components/ui/ToastContainer';
+
+/**
+ * 健壮的 JSON 数组解析器：多策略容错
+ * 处理模型输出中常见的格式问题（多余文字、中文标点、未闭合括号等）
+ */
+function robustParseJsonArray(raw: string): any[] {
+    // 策略 1: 提取 ```json ... ``` 代码块
+    const fenceMatch = raw.match(/```json\s*\n?([\s\S]*?)\n?\s*```/);
+    const candidate = fenceMatch ? fenceMatch[1].trim() : raw;
+
+    // 策略 2: 用正则提取最外层 [...]
+    const arrMatch = candidate.match(/\[[\s\S]*\]/);
+    let jsonStr = arrMatch ? arrMatch[0] : candidate;
+
+    // 清洗常见问题
+    jsonStr = jsonStr
+        .replace(/```json/g, '').replace(/```/g, '')  // 残留 fence
+        .replace(/，/g, ',')     // 中文逗号
+        .replace(/：/g, ':')     // 中文冒号
+        .replace(/"/g, '"').replace(/"/g, '"')  // 中文引号
+        .replace(/[\x00-\x1f]/g, (ch) => ch === '\n' || ch === '\r' || ch === '\t' ? ch : '') // 控制字符
+        .trim();
+
+    // 确保首尾是 []
+    if (!jsonStr.startsWith('[')) jsonStr = '[' + jsonStr;
+    if (!jsonStr.endsWith(']')) {
+        // 尝试截断到最后一个 }] 或 } 并补 ]
+        const lastBrace = jsonStr.lastIndexOf('}');
+        if (lastBrace > 0) {
+            jsonStr = jsonStr.substring(0, lastBrace + 1) + ']';
+        }
+    }
+
+    try {
+        const parsed = JSON.parse(jsonStr);
+        if (Array.isArray(parsed)) return parsed;
+    } catch { /* fall through */ }
+
+    // 策略 3: 尝试去除尾部不完整的对象后再解析
+    // 常见情况：最后一个对象被截断
+    const lastCompleteObj = jsonStr.lastIndexOf('},');
+    if (lastCompleteObj > 0) {
+        const truncated = jsonStr.substring(0, lastCompleteObj + 1) + ']';
+        try {
+            const parsed = JSON.parse(truncated);
+            if (Array.isArray(parsed)) return parsed;
+        } catch { /* fall through */ }
+    }
+
+    // 策略 4: 逐对象提取
+    const objects: any[] = [];
+    const objRegex = /\{[^{}]*\}/g;
+    let m;
+    while ((m = objRegex.exec(jsonStr)) !== null) {
+        try {
+            objects.push(JSON.parse(m[0]));
+        } catch { /* skip malformed */ }
+    }
+    if (objects.length > 0) return objects;
+
+    throw new Error('无法从模型输出中解析 JSON 数组');
+}
 
 // 对应 Rust 的 OutlineNodeData
 interface OutlineNode {
@@ -15,6 +78,7 @@ interface OutlineNode {
     status: string;
     key_events: string[];
     characters_involved: string[];
+    custom_requirements?: string;
     children?: OutlineNode[];
     isExpanded?: boolean; // 前端 UI 状态
 }
@@ -26,7 +90,7 @@ interface OutlineData {
 }
 
 export function OutlineEditor() {
-    const { projectPath, llmEndpoint, llmApiKey, llmModel, setActivePanel } = useAppStore();
+    const { projectPath, llmEndpoint, llmApiKey, llmModel, setActivePanel, setPendingChapterId } = useAppStore();
     const [outline, setOutline] = useState<OutlineNode[]>([]);
     const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
@@ -40,6 +104,7 @@ export function OutlineEditor() {
     // 表单状态用于受控输入
     const [editedTitle, setEditedTitle] = useState('');
     const [editedSummary, setEditedSummary] = useState('');
+    const [editedCustomReqs, setEditedCustomReqs] = useState('');
 
     const loadOutline = useCallback(async () => {
         if (!projectPath) return;
@@ -84,8 +149,9 @@ export function OutlineEditor() {
         if (selectedNode) {
             setEditedTitle(selectedNode.title);
             setEditedSummary(selectedNode.summary || '');
+            setEditedCustomReqs(selectedNode.custom_requirements || '');
         }
-    }, [selectedNodeId, selectedNode?.title, selectedNode?.summary]);
+    }, [selectedNodeId, selectedNode?.title, selectedNode?.summary, selectedNode?.custom_requirements]);
 
     function validateAndGetSelectedNode(nodes: OutlineNode[], id: string | null): OutlineNode | null {
         if (!id) return null;
@@ -257,6 +323,7 @@ export function OutlineEditor() {
 
     const [isBatchGenerating, setIsBatchGenerating] = useState(false);
     const [batchProgress, setBatchProgress] = useState({ current: 0, total: 0 });
+    const [skipExistingSummaries, setSkipExistingSummaries] = useState(false);
 
     // Tier 2: 批量生成章纲 (按批次分段生成，避免 Token 超长导致 JSON 截断)
     const handleBatchGenerateChapters = async () => {
@@ -268,7 +335,16 @@ export function OutlineEditor() {
         }
 
         setIsBatchGenerating(true);
-        const children = selectedNode.children;
+        const allChildren = selectedNode.children;
+        // 过滤掉已有摘要的章节（如果启用了跳过选项）
+        const children = skipExistingSummaries
+            ? allChildren.filter(c => !c.summary || !c.summary.trim())
+            : allChildren;
+        if (children.length === 0) {
+            alert('所有章节已有摘要，无需生成');
+            setIsBatchGenerating(false);
+            return;
+        }
         const totalChapters = children.length;
         setBatchProgress({ current: 0, total: totalChapters });
 
@@ -292,12 +368,16 @@ export function OutlineEditor() {
 当前世界知识辅助：${contextStr}
 ${previousSummariesContext ? `前序章节回顾：\n${previousSummariesContext}\n请紧接着上面的剧情继续推演。` : ''}
 
-必须严格返回 JSON 数组格式，没有任何多余解释，示例：
-[
-    {"chapter_index": ${startIndex}, "summary": "描述情节...", "key_events": ["事件1"], "characters_involved": ["人物1"]},
-    {"chapter_index": ${endIndex}, "summary": "描述情节...", "key_events": ["事件2"], "characters_involved": ["人物2"]}
-]
-你的返回数组必须有正好 ${currentBatchSize} 个元素。`;
+你必须且只能返回一个纯 JSON 数组，禁止输出任何解释、标题、代码围栏或额外文字。
+数组必须恰好包含 ${currentBatchSize} 个对象，每个对象的字段如下：
+- chapter_index: 章节序号（从 ${startIndex} 递增到 ${endIndex}）
+- summary: 本章剧情摘要（string）
+- key_events: 关键事件列表（string[]）
+- characters_involved: 出场人物列表（string[]）
+
+所有字符串中的双引号必须用 \\" 转义，禁止使用中文引号。
+示例（仅展示格式，请生成完整 ${currentBatchSize} 个）：
+[{"chapter_index":${startIndex},"summary":"剧情...","key_events":["事件"],"characters_involved":["人物"]}]`;
 
                 // 包装在一个 Promise 里方便 await 这个流的过程
                 await new Promise<void>(async (resolve, reject) => {
@@ -309,47 +389,36 @@ ${previousSummariesContext ? `前序章节回顾：\n${previousSummariesContext}
                     const unlistenEnd = await listen<string>('chat-done', async () => {
                         unlistenText(); unlistenEnd();
                         try {
-                            let jsonStr = '';
-                            const match = fullText.match(/\[[\s\S]*\]/);
-                            if (match) {
-                                jsonStr = match[0];
-                            } else {
-                                jsonStr = fullText.replace(/```json/g, '').replace(/```/g, '').trim();
-                                if (!jsonStr.startsWith('[')) jsonStr = '[' + jsonStr;
-                                if (!jsonStr.endsWith(']')) jsonStr = jsonStr + ']';
-                            }
+                            const updates = robustParseJsonArray(fullText);
 
-                            const updates = JSON.parse(jsonStr);
+                            const nodeUpdates = batchChildren.map((child, localIdx) => {
+                                const absoluteIdx = i + localIdx + 1;
+                                const generated = updates.find((u: any) => u.chapter_index === absoluteIdx) || updates[localIdx];
+                                return {
+                                    chapter_id: child.id,
+                                    summary: generated ? generated.summary : '',
+                                    key_events: generated ? generated.key_events : [],
+                                    characters_involved: generated ? generated.characters_involved : []
+                                };
+                            });
 
-                            if (Array.isArray(updates)) {
-                                const nodeUpdates = batchChildren.map((child, localIdx) => {
-                                    const absoluteIdx = i + localIdx + 1;
-                                    const generated = updates.find((u: any) => u.chapter_index === absoluteIdx) || updates[localIdx];
-                                    return {
-                                        chapter_id: child.id,
-                                        summary: generated ? generated.summary : '',
-                                        key_events: generated ? generated.key_events : [],
-                                        characters_involved: generated ? generated.characters_involved : []
-                                    };
-                                });
+                            await invoke('batch_update_chapter_summaries', {
+                                projectPath,
+                                updates: nodeUpdates
+                            });
 
-                                await invoke('batch_update_chapter_summaries', {
-                                    projectPath,
-                                    updates: nodeUpdates
-                                });
+                            // 取本批次最后 3 章摘要作为前序上下文
+                            const lastFew = nodeUpdates.slice(-3).map(u => u.summary).join(' | ');
+                            previousSummariesContext = `...最后发生的剧情：${lastFew}`;
 
-                                // 取本批次最后 3 章摘要作为前序上下文
-                                const lastFew = nodeUpdates.slice(-3).map(u => u.summary).join(' | ');
-                                previousSummariesContext = `...最后发生的剧情：${lastFew}`;
-
-                                setBatchProgress(prev => ({ ...prev, current: prev.current + currentBatchSize }));
-                                resolve();
-                            } else {
-                                reject(new Error("非数组结构"));
-                            }
+                            setBatchProgress(prev => ({ ...prev, current: prev.current + currentBatchSize }));
+                            resolve();
                         } catch (e) {
-                            console.error("解析批次章纲失败, 原文:", fullText);
-                            reject(e);
+                            console.error("解析批次章纲失败, 原文:", fullText.substring(0, 500));
+                            // 跳过失败批次而非中断整个流程
+                            showToast(`第 ${startIndex}-${endIndex} 章解析失败，已跳过`, 'warning');
+                            setBatchProgress(prev => ({ ...prev, current: prev.current + currentBatchSize }));
+                            resolve(); // 继续下一批次
                         }
                     });
 
@@ -357,7 +426,10 @@ ${previousSummariesContext ? `前序章节回顾：\n${previousSummariesContext}
                         endpoint: llmEndpoint || 'https://api.openai.com/v1/chat/completions',
                         apiKey: llmApiKey,
                         model: llmModel || 'gpt-3.5-turbo',
-                        messages: [{ role: 'user', content: prompt }],
+                        messages: [
+                            { role: 'system', content: '你是一个小说策划助手。你必须直接输出合法的原始 JSON 数组，禁止使用 Markdown 格式、代码围栏或任何非 JSON 文字。' },
+                            { role: 'user', content: prompt }
+                        ],
                         temperature: 0.7,
                         maxTokens: 3000,
                     }).catch(reject);
@@ -412,17 +484,17 @@ ${previousSummariesContext ? `前序章节回顾：\n${previousSummariesContext}
                     `第${startIndex + idx}章: ${child.summary || '（暂无摘要）'}`
                 ).join('\n');
 
-                const prompt = `你是一个专业的小说命名大师。请根据以下章节剧情摘要，为每一章生成一个富有悬念感、意境感的章节标题（4~10个字）。
+                const prompt = `请根据以下章节剧情摘要，为每一章生成一个富有悬念感、意境感的章节标题（4~10个字）。
 
 卷名: ${selectedNode.title}
 ${chapterList}
 
-必须严格返回 JSON 数组格式，不要有其他任何多余文字。示例：
-[
-  {"chapter_index": ${startIndex}, "title": "龙墟之下"},
-  {"chapter_index": ${startIndex + 1}, "title": "暗夜追踪"}
-]
-返回数组必须有 ${batchChildren.length} 个元素，chapter_index 从 ${startIndex} 开始递增。`;
+你必须且只能返回一个纯 JSON 数组，禁止输出任何解释、标题、代码围栏或额外文字。
+数组必须恰好包含 ${batchChildren.length} 个对象，每个对象仅有两个字段：
+- chapter_index: 章节序号（从 ${startIndex} 递增）
+- title: 章节标题（string，4~10个中文字）
+
+示例：[{"chapter_index":${startIndex},"title":"龙墟之下"}]`;
 
                 await new Promise<void>(async (resolve, reject) => {
                     let fullText = "";
@@ -433,41 +505,29 @@ ${chapterList}
                     const unlistenEnd = await listen<string>('chat-done', async () => {
                         unlistenText(); unlistenEnd();
                         try {
-                            let jsonStr = '';
-                            const match = fullText.match(/\[[\s\S]*\]/);
-                            if (match) {
-                                jsonStr = match[0];
-                            } else {
-                                jsonStr = fullText.replace(/```json/g, '').replace(/```/g, '').trim();
-                                if (!jsonStr.startsWith('[')) jsonStr = '[' + jsonStr;
-                                if (!jsonStr.endsWith(']')) jsonStr = jsonStr + ']';
-                            }
+                            const updates = robustParseJsonArray(fullText);
 
-                            const updates = JSON.parse(jsonStr);
+                            const titleUpdates = batchChildren.map((child, localIdx) => {
+                                const absoluteIdx = i + localIdx + 1;
+                                const generated = updates.find((u: any) => u.chapter_index === absoluteIdx) || updates[localIdx];
+                                return {
+                                    chapter_id: child.id,
+                                    title: generated ? generated.title : child.title
+                                };
+                            });
 
-                            if (Array.isArray(updates)) {
-                                const titleUpdates = batchChildren.map((child, localIdx) => {
-                                    const absoluteIdx = i + localIdx + 1;
-                                    const generated = updates.find((u: any) => u.chapter_index === absoluteIdx) || updates[localIdx];
-                                    return {
-                                        chapter_id: child.id,
-                                        title: generated ? generated.title : child.title
-                                    };
-                                });
-
-                                await invoke('batch_update_chapter_titles', {
-                                    projectPath,
+                            await invoke('batch_update_chapter_titles', {
+                                projectPath,
                                     updates: titleUpdates
                                 });
 
                                 setNamingProgress(prev => ({ ...prev, current: prev.current + batchChildren.length }));
                                 resolve();
-                            } else {
-                                reject(new Error("非数组结构"));
-                            }
                         } catch (e) {
-                            console.error("解析批次章名失败, 原文:", fullText);
-                            reject(e);
+                            console.error("解析批次章名失败, 原文:", fullText.substring(0, 500));
+                            showToast(`第 ${startIndex} 章起的章名解析失败，已跳过`, 'warning');
+                            setNamingProgress(prev => ({ ...prev, current: prev.current + batchChildren.length }));
+                            resolve();
                         }
                     });
 
@@ -475,7 +535,10 @@ ${chapterList}
                         endpoint: llmEndpoint || 'https://api.openai.com/v1/chat/completions',
                         apiKey: llmApiKey,
                         model: llmModel || 'gpt-3.5-turbo',
-                        messages: [{ role: 'user', content: prompt }],
+                        messages: [
+                            { role: 'system', content: '你是一个小说命名助手。你必须直接输出合法的原始 JSON 数组，禁止使用 Markdown 格式、代码围栏或任何非 JSON 文字。' },
+                            { role: 'user', content: prompt }
+                        ],
                         temperature: 0.8,
                         maxTokens: 2000,
                     }).catch(reject);
@@ -520,7 +583,8 @@ ${chapterList}
                 summary: editedSummary,
                 status: selectedNode.status,
                 keyEvents: selectedNode.key_events,
-                charactersInvolved: selectedNode.characters_involved
+                charactersInvolved: selectedNode.characters_involved,
+                customRequirements: editedCustomReqs
             });
 
             if (res.success) {
@@ -528,7 +592,7 @@ ${chapterList}
                 const updateNode = (nodes: OutlineNode[]): OutlineNode[] => {
                     return nodes.map(n => {
                         if (n.id === selectedNode.id) {
-                            return { ...n, title: editedTitle, summary: editedSummary };
+                            return { ...n, title: editedTitle, summary: editedSummary, custom_requirements: editedCustomReqs };
                         }
                         if (n.children) {
                             return { ...n, children: updateNode(n.children) };
@@ -689,9 +753,16 @@ ${chapterList}
                             {displayTitle}
                         </span>
 
-                        {/* 状态指示小圆点 */}
-                        {node.status === 'completed' && <div className="w-1.5 h-1.5 rounded-full bg-green-500 mr-2" title="已完成"></div>}
-                        {node.status === 'in_progress' && <div className="w-1.5 h-1.5 rounded-full bg-blue-500 mr-2" title="进行中"></div>}
+                        {/* 状态标签 */}
+                        {node.status === 'completed' && (
+                            <span className="px-1.5 py-0.5 bg-green-500/15 text-green-500 text-[10px] font-bold rounded-md mr-1 shrink-0">已完成</span>
+                        )}
+                        {node.status === 'in_progress' && (
+                            <span className="px-1.5 py-0.5 bg-blue-500/15 text-blue-500 text-[10px] font-bold rounded-md mr-1 shrink-0">进行中</span>
+                        )}
+                        {node.status === 'not_started' && node.level === 2 && (
+                            <span className="px-1.5 py-0.5 bg-muted text-muted-foreground text-[10px] font-bold rounded-md mr-1 shrink-0">未开始</span>
+                        )}
                     </button>
 
                     {/* 递归渲染子节点 */}
@@ -720,7 +791,32 @@ ${chapterList}
     }
 
     return (
-        <div className="h-full flex space-x-6">
+        <div className="h-full flex flex-col gap-4">
+            {/* 顶部全局进度条 */}
+            {(isBatchGenerating || isBatchNaming) && (
+                <div className="glass-panel rounded-2xl p-4 flex items-center gap-4 shrink-0 border border-primary/20">
+                    <Loader2 className="w-5 h-5 text-primary animate-spin shrink-0" />
+                    <div className="flex-1">
+                        <div className="flex justify-between text-sm font-medium mb-1">
+                            <span>{isBatchGenerating ? '批量生成章纲' : '批量生成章名'}</span>
+                            <span className="text-primary">{isBatchGenerating ? `${batchProgress.current}/${batchProgress.total}` : `${namingProgress.current}/${namingProgress.total}`}</span>
+                        </div>
+                        <div className="w-full h-2 bg-muted rounded-full overflow-hidden">
+                            <div
+                                className="h-full bg-primary rounded-full transition-all duration-500"
+                                style={{
+                                    width: `${isBatchGenerating
+                                        ? (batchProgress.total > 0 ? (batchProgress.current / batchProgress.total) * 100 : 0)
+                                        : (namingProgress.total > 0 ? (namingProgress.current / namingProgress.total) * 100 : 0)
+                                    }%`
+                                }}
+                            />
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            <div className="flex-1 flex space-x-6 min-h-0">
             {/* 左侧大纲树容器 */}
             <div className="w-80 h-full flex flex-col glass-panel rounded-2xl overflow-hidden border border-border/50 shadow-lg">
                 <div className="p-4 border-b border-border/50 bg-muted/20 flex justify-between items-center shrink-0">
@@ -814,10 +910,21 @@ ${chapterList}
                                     </div>
                                 )}
 
+                                {selectedNode.level === 1 && (
+                                    <label className="flex items-center gap-1.5 text-[10px] text-muted-foreground cursor-pointer mr-2 shrink-0">
+                                        <input
+                                            type="checkbox"
+                                            checked={skipExistingSummaries}
+                                            onChange={e => setSkipExistingSummaries(e.target.checked)}
+                                            className="rounded border-border text-primary focus:ring-primary/50 w-3 h-3"
+                                        />
+                                        跳过已有章纲
+                                    </label>
+                                )}
                                 {/* Normal Action Group */}
                                 {selectedNode.level === 2 && (
                                     <button
-                                        onClick={() => setActivePanel('write')}
+                                        onClick={() => { setPendingChapterId(selectedNode.id); setActivePanel('write'); }}
                                         className="h-9 flex items-center px-4 bg-muted hover:bg-muted/80 text-foreground/80 border border-border/50 rounded-xl transition-all text-xs font-bold shrink-0"
                                     >
                                         <FileEdit className="w-3.5 h-3.5 mr-2" />
@@ -888,6 +995,22 @@ ${chapterList}
                                     </button>
                                 </div>
                             </div>
+
+                            {selectedNode.level === 2 && (
+                                <div className="space-y-2">
+                                    <label className="text-sm font-semibold text-foreground/80 flex items-center">
+                                        <Settings2 className="w-4 h-4 mr-2" />
+                                        自定义写作要求
+                                    </label>
+                                    <textarea
+                                        value={editedCustomReqs}
+                                        onChange={e => setEditedCustomReqs(e.target.value)}
+                                        className="w-full min-h-[120px] bg-background border border-border/60 rounded-xl p-4 focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all resize-none leading-relaxed"
+                                        placeholder="如风格、节奏、禁忌、特殊剧情指令等，将以最高优先级注入 AI 写作提示词..."
+                                    />
+                                    <p className="text-xs text-muted-foreground">此内容将在 AI 创作时以最高优先级注入提示词，实现精细干预。</p>
+                                </div>
+                            )}
                         </div>
                     </div>
                 ) : (
@@ -896,6 +1019,7 @@ ${chapterList}
                         <p>{outline.length > 0 ? '请在左侧选择一个节点进行编辑' : '大纲尚未初始化'}</p>
                     </div>
                 )}
+            </div>
             </div>
         </div>
     );

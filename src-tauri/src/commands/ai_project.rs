@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use super::common::GenericResult;
 use super::outline::{OutlineData, OutlineNodeData};
 use super::project::load_project;
-use super::knowledge::{read_all_knowledge_entries, write_knowledge_entries, KnowledgeEntryData};
+use super::knowledge::{read_all_knowledge_entries, write_knowledge_entries, KnowledgeEntryData, find_entry_by_name_category, merge_attributes};
 
 /// 创建 AI 辅助生成的项目
 #[tauri::command]
@@ -72,6 +72,7 @@ pub async fn create_ai_project(
                         status: "not_started".to_string(),
                         key_events,
                         characters_involved,
+                        custom_requirements: String::new(),
                         children: vec![],
                     });
                     global_chapter_index += 1;
@@ -89,6 +90,7 @@ pub async fn create_ai_project(
                     status: "not_started".to_string(),
                     key_events: vec![],
                     characters_involved: vec![],
+                    custom_requirements: String::new(),
                     children: vec![],
                 });
                 global_chapter_index += 1;
@@ -103,6 +105,7 @@ pub async fn create_ai_project(
                 status: "not_started".to_string(),
                 key_events: vec![],
                 characters_involved: vec![],
+                custom_requirements: String::new(),
                 children,
             };
             outline_volumes.push(node);
@@ -146,23 +149,86 @@ pub async fn create_ai_project(
 
                 let mut attrs = HashMap::new();
                 if category == "character" {
-                    let role = val.get("role").and_then(|r| r.as_str()).unwrap_or("").to_string();
+                    let role = val.get("role").and_then(|r| r.as_str()).unwrap_or("supporting").to_string();
                     let motivation = val.get("motivation").and_then(|m| m.as_str()).unwrap_or("").to_string();
-                    if !role.is_empty() { attrs.insert("role".to_string(), serde_json::json!(role)); }
-                    if !motivation.is_empty() { attrs.insert("motivation".to_string(), serde_json::json!(motivation)); }
+                    let gender = val.get("gender").and_then(|g| g.as_str()).unwrap_or("").to_string();
+                    let age = val.get("age").and_then(|a| a.as_str()).unwrap_or("").to_string();
+
+                    attrs.insert("role".to_string(), serde_json::json!(role));
+                    if !gender.is_empty() { attrs.insert("gender".to_string(), serde_json::json!(gender)); }
+                    if !age.is_empty() { attrs.insert("age".to_string(), serde_json::json!(age)); }
+
+                    // 结构化外貌
+                    let mut appearance = serde_json::Map::new();
+                    if let Some(face) = val.get("face").and_then(|f| f.as_str()) { appearance.insert("face".to_string(), serde_json::json!(face)); }
+                    if let Some(build) = val.get("build").and_then(|b| b.as_str()) { appearance.insert("build".to_string(), serde_json::json!(build)); }
+                    if !appearance.is_empty() { attrs.insert("appearance".to_string(), serde_json::Value::Object(appearance)); }
+
+                    // 结构化性格
+                    let mut personality = serde_json::Map::new();
+                    if let Some(traits) = val.get("personality_traits").and_then(|p| p.as_array()) {
+                        personality.insert("core_traits".to_string(), serde_json::json!(traits));
+                    }
+                    if let Some(flaws) = val.get("flaws").and_then(|f| f.as_array()) {
+                        personality.insert("flaws".to_string(), serde_json::json!(flaws));
+                    }
+                    if !personality.is_empty() { attrs.insert("personality".to_string(), serde_json::Value::Object(personality)); }
+
+                    // 说话风格
+                    if let Some(speech_style) = val.get("speech_style").and_then(|s| s.as_str()) {
+                        attrs.insert("speech".to_string(), serde_json::json!({ "style": speech_style }));
+                    }
+
+                    // 能力设定
+                    let mut abilities = serde_json::Map::new();
+                    if let Some(power) = val.get("power_system").and_then(|p| p.as_str()) { abilities.insert("power_system".to_string(), serde_json::json!(power)); }
+                    if let Some(level) = val.get("current_level").and_then(|l| l.as_str()) { abilities.insert("current_level".to_string(), serde_json::json!(level)); }
+                    if !abilities.is_empty() { attrs.insert("abilities".to_string(), serde_json::Value::Object(abilities)); }
+
+                    // 弧光
+                    if let Some(arc_type) = val.get("arc_type").and_then(|a| a.as_str()) {
+                        attrs.insert("character_arc".to_string(), serde_json::json!({ "arc_type": arc_type }));
+                    }
+
+                    if !motivation.is_empty() { attrs.insert("backstory".to_string(), serde_json::json!(motivation)); }
+                } else if category == "relationship" {
+                    // 关系类别结构化
+                    if let Some(src) = val.get("source_character").and_then(|s| s.as_str()) {
+                        attrs.insert("source_character".to_string(), serde_json::json!(src));
+                    }
+                    if let Some(tgt) = val.get("target_character").and_then(|t| t.as_str()) {
+                        attrs.insert("target_character".to_string(), serde_json::json!(tgt));
+                    }
+                    if let Some(rel_type) = val.get("relationship_type").and_then(|r| r.as_str()) {
+                        attrs.insert("relationship_type".to_string(), serde_json::json!(rel_type));
+                    }
+                    if let Some(dynamics) = val.get("dynamics").and_then(|d| d.as_str()) {
+                        attrs.insert("dynamics".to_string(), serde_json::json!(dynamics));
+                    }
                 }
 
-                let new_entry = KnowledgeEntryData {
-                    id: Uuid::new_v4().to_string(),
-                    category: category.to_string(),
-                    name,
-                    description: desc,
-                    attributes: attrs,
-                    first_appearance: "".to_string(),
-                    last_updated: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
-                    related_entries: vec![],
-                };
-                kb_entries.push(new_entry);
+                if let Some(idx) = find_entry_by_name_category(&kb_entries, &name, category) {
+                    // 同名同类已存在：合并 attributes
+                    merge_attributes(&mut kb_entries[idx].attributes, &attrs);
+                    if kb_entries[idx].description.is_empty() || desc.len() > kb_entries[idx].description.len() {
+                        if !desc.is_empty() {
+                            kb_entries[idx].description = desc;
+                        }
+                    }
+                    kb_entries[idx].last_updated = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+                } else {
+                    let new_entry = KnowledgeEntryData {
+                        id: Uuid::new_v4().to_string(),
+                        category: category.to_string(),
+                        name,
+                        description: desc,
+                        attributes: attrs,
+                        first_appearance: "".to_string(),
+                        last_updated: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+                        related_entries: vec![],
+                    };
+                    kb_entries.push(new_entry);
+                }
             }
         }
     }

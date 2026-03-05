@@ -64,6 +64,7 @@ pub async fn agent_chat(
     );
 
     let api_url = normalize_chat_url(&endpoint);
+    eprintln!("[agent_chat] URL={}, model={}", api_url, model);
     let client = build_streaming_client()?;
     let mut final_content = String::new();
 
@@ -105,6 +106,11 @@ pub async fn agent_chat(
                 "list_arc_summaries" => "📑 正在查看剧情简報列表...".to_string(),
                 "read_arc_summary" => "📝 正在阅读选定的剧情弧摘要...".to_string(),
                 "think_out_loud" => format!("🧠 AI 思考中: {}", args.get("thought").and_then(|t| t.as_str()).unwrap_or("正在思考...")),
+                "get_character_profile" => format!("📋 正在调阅角色档案: {}", args.get("name").and_then(|n| n.as_str()).unwrap_or("未知")),
+                "get_character_state" => format!("📊 正在查看角色状态: {}", args.get("name").and_then(|n| n.as_str()).unwrap_or("未知")),
+                "get_character_relationships" => format!("🔗 正在检索角色关系: {}", args.get("name").and_then(|n| n.as_str()).unwrap_or("未知")),
+                "get_active_plot_threads" => "🧩 正在检索活跃伏笔线索...".to_string(),
+                "get_timeline" => "⏰ 正在调阅故事时间线...".to_string(),
                 _ => format!("⚙️ 执行工具: {}", t.name)
             };
             let _ = app.emit("agent-action", friendly_msg);

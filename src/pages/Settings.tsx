@@ -1,12 +1,13 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { fetchModels } from '../lib/api';
-import { Save, RefreshCw, Moon, Sun, CheckCircle2 } from 'lucide-react';
+import { RefreshCw, Moon, Sun, CheckCircle2, Eye, EyeOff, Wifi, WifiOff, Loader2 } from 'lucide-react';
 import { useAppStore } from '../store';
 import { cn } from '../lib/utils';
+import { showToast } from '../components/ui/ToastContainer';
 
 /**
  * 设置与偏好页面
- * LLM 配置和外观主题全部通过 Zustand persist 自动持久化到 localStorage
+ * LLM 配置实时自动保存到 Zustand persist
  */
 export function Settings() {
     const {
@@ -17,21 +18,44 @@ export function Settings() {
         llmModel, setLlmModel,
     } = useAppStore();
 
-    // 本地临时编辑态 — 初始值从 store 加载
+    // 本地编辑态
     const [endpoint, setEndpoint] = useState(llmEndpoint);
     const [apiKey, setApiKey] = useState(llmApiKey);
     const [selectedModel, setSelectedModel] = useState(llmModel);
     const [loading, setLoading] = useState(false);
     const [models, setModels] = useState<string[]>([]);
-    const [message, setMessage] = useState('');
-    const [saved, setSaved] = useState(false);
+    const [showKey, setShowKey] = useState(false);
 
-    // 当 store 变化时同步（例如多窗口）
+    // 连通性测试
+    const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'success' | 'fail'>('idle');
+
+    // 自动保存计时器
+    const autoSaveRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const [autoSaved, setAutoSaved] = useState(false);
+
+    // 当 store 变化时同步
     useEffect(() => {
         setEndpoint(llmEndpoint);
         setApiKey(llmApiKey);
         setSelectedModel(llmModel);
     }, [llmEndpoint, llmApiKey, llmModel]);
+
+    // 自动保存：每次本地编辑态变化后 1.5 秒自动同步到 store
+    const scheduleAutoSave = useCallback(() => {
+        if (autoSaveRef.current) clearTimeout(autoSaveRef.current);
+        autoSaveRef.current = setTimeout(() => {
+            setLlmEndpoint(endpoint);
+            setLlmApiKey(apiKey);
+            setLlmModel(selectedModel);
+            setAutoSaved(true);
+            setTimeout(() => setAutoSaved(false), 2500);
+        }, 1500);
+    }, [endpoint, apiKey, selectedModel, setLlmEndpoint, setLlmApiKey, setLlmModel]);
+
+    useEffect(() => {
+        scheduleAutoSave();
+        return () => { if (autoSaveRef.current) clearTimeout(autoSaveRef.current); };
+    }, [endpoint, apiKey, selectedModel, scheduleAutoSave]);
 
     const themes = [
         { id: 'blue', label: '默认蓝', colorClass: 'bg-blue-500' },
@@ -43,49 +67,65 @@ export function Settings() {
 
     const handleFetchModels = async () => {
         if (!endpoint || !apiKey) {
-            setMessage('请先填写 Endpoint 和 API Key');
+            showToast('请先填写 Endpoint 和 API Key', 'warning');
             return;
         }
         setLoading(true);
-        setMessage('正在获取模型列表...');
 
         const result = await fetchModels(endpoint, apiKey);
         if (result.success) {
             setModels(result.models);
-            setMessage(`成功获取 ${result.models.length} 个模型`);
+            showToast(`成功获取 ${result.models.length} 个模型`, 'success');
             if (result.models.length > 0 && !selectedModel) {
                 setSelectedModel(result.models[0]);
             }
         } else {
-            setMessage(`获取失败: ${result.error}`);
+            showToast(`获取模型失败: ${result.error}`, 'error');
         }
         setLoading(false);
     };
 
-    /**
-     * 保存配置 — 写入 Zustand store，自动通过 persist 中间件同步到 localStorage
-     */
-    const handleSave = () => {
-        setLlmEndpoint(endpoint);
-        setLlmApiKey(apiKey);
-        setLlmModel(selectedModel);
-        setSaved(true);
-        setMessage('');
-        setTimeout(() => setSaved(false), 2500);
+    const handleTestConnection = async () => {
+        if (!endpoint || !apiKey) {
+            showToast('请先填写 Endpoint 和 API Key', 'warning');
+            return;
+        }
+        setTestStatus('testing');
+        try {
+            const result = await fetchModels(endpoint, apiKey);
+            if (result.success) {
+                setTestStatus('success');
+                showToast('连接成功，API 可用', 'success');
+            } else {
+                setTestStatus('fail');
+                showToast(`连接失败: ${result.error}`, 'error');
+            }
+        } catch {
+            setTestStatus('fail');
+            showToast('连接异常', 'error');
+        }
+        setTimeout(() => setTestStatus('idle'), 5000);
     };
 
     return (
         <div className="max-w-4xl mx-auto py-8">
-            <h2 className="text-3xl font-bold mb-8">偏好设置</h2>
+            <div className="flex items-center justify-between mb-8">
+                <h2 className="text-3xl font-bold">偏好设置</h2>
+                {autoSaved && (
+                    <span className="flex items-center text-sm text-green-500 font-medium animate-in fade-in">
+                        <CheckCircle2 className="w-4 h-4 mr-1.5" />
+                        配置已自动保存
+                    </span>
+                )}
+            </div>
 
             <div className="glass-panel p-8 rounded-2xl relative overflow-hidden">
-                {/* 背景装饰图案 */}
                 <div className="absolute -top-24 -right-24 w-64 h-64 bg-primary/5 rounded-full blur-[80px] pointer-events-none" />
 
                 <h3 className="text-xl font-semibold mb-6 flex items-center">
                     LLM 服务配置
                     <span className="ml-3 text-xs text-muted-foreground font-normal">
-                        配置会自动保存到本地，重启后自动恢复
+                        修改后自动保存，重启后自动恢复
                     </span>
                 </h3>
 
@@ -104,13 +144,23 @@ export function Settings() {
 
                         <div className="space-y-2">
                             <label className="text-sm font-medium text-muted-foreground">API Key</label>
-                            <input
-                                type="password"
-                                value={apiKey}
-                                onChange={(e) => setApiKey(e.target.value)}
-                                placeholder="sk-..."
-                                className="w-full bg-background border border-border/50 rounded-lg px-4 py-2.5 focus:outline-none focus:ring-2 focus:ring-primary/50 transition-shadow"
-                            />
+                            <div className="relative">
+                                <input
+                                    type={showKey ? 'text' : 'password'}
+                                    value={apiKey}
+                                    onChange={(e) => setApiKey(e.target.value)}
+                                    placeholder="sk-..."
+                                    className="w-full bg-background border border-border/50 rounded-lg px-4 py-2.5 pr-10 focus:outline-none focus:ring-2 focus:ring-primary/50 transition-shadow"
+                                />
+                                <button
+                                    type="button"
+                                    onClick={() => setShowKey(!showKey)}
+                                    className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
+                                    title={showKey ? '隐藏' : '显示'}
+                                >
+                                    {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                                </button>
+                            </div>
                         </div>
                     </div>
 
@@ -145,33 +195,30 @@ export function Settings() {
                         />
                     </div>
 
-                    {message && (
-                        <div className="p-3 text-sm bg-primary/10 text-primary rounded-lg border border-primary/20">
-                            {message}
-                        </div>
-                    )}
-
-                    <div className="pt-4 flex justify-end">
+                    {/* 连通性测试 */}
+                    <div className="pt-4 flex items-center gap-3">
                         <button
-                            onClick={handleSave}
+                            onClick={handleTestConnection}
+                            disabled={testStatus === 'testing'}
                             className={cn(
-                                "flex items-center px-6 py-2.5 rounded-lg transition-all duration-300 font-medium shadow-lg",
-                                saved
-                                    ? "bg-green-500 text-white shadow-green-500/20"
-                                    : "bg-primary text-primary-foreground hover:bg-primary/90 shadow-primary/20"
+                                "flex items-center px-5 py-2.5 rounded-lg transition-all duration-300 font-medium text-sm",
+                                testStatus === 'success'
+                                    ? "bg-green-500/10 text-green-500 border border-green-500/20"
+                                    : testStatus === 'fail'
+                                    ? "bg-destructive/10 text-destructive border border-destructive/20"
+                                    : "bg-primary/10 text-primary border border-primary/20 hover:bg-primary/20"
                             )}
                         >
-                            {saved ? (
-                                <>
-                                    <CheckCircle2 className="w-4 h-4 mr-2" />
-                                    已保存 ✓
-                                </>
+                            {testStatus === 'testing' ? (
+                                <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                            ) : testStatus === 'success' ? (
+                                <Wifi className="w-4 h-4 mr-2" />
+                            ) : testStatus === 'fail' ? (
+                                <WifiOff className="w-4 h-4 mr-2" />
                             ) : (
-                                <>
-                                    <Save className="w-4 h-4 mr-2" />
-                                    保存配置
-                                </>
+                                <Wifi className="w-4 h-4 mr-2" />
                             )}
+                            {testStatus === 'testing' ? '测试中...' : testStatus === 'success' ? '连接成功' : testStatus === 'fail' ? '连接失败' : '测试连接'}
                         </button>
                     </div>
                 </div>

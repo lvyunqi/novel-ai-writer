@@ -11,3 +11,4 @@ pub mod summaries;
 pub mod agent;
 pub mod ai_project;
 pub mod inspiration;
+pub mod character_state;

@@ -1,9 +1,10 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, FileText } from 'lucide-react';
+import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, FileText, StopCircle } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
+import { showToast } from '../components/ui/ToastContainer';
 
 // 借用大纲页面的类型定义，也可将其抽取为公共类型
 interface OutlineNode {
@@ -14,6 +15,7 @@ interface OutlineNode {
     status: 'not_started' | 'in_progress' | 'completed' | 'revised';
     key_events: string[];
     characters_involved: string[];
+    custom_requirements?: string;
     children?: OutlineNode[];
     isExpanded?: boolean;
 }
@@ -25,7 +27,7 @@ interface OutlineData {
 }
 
 export function Write() {
-    const { projectPath, llmEndpoint, llmApiKey, llmModel } = useAppStore();
+    const { projectPath, llmEndpoint, llmApiKey, llmModel, pendingChapterId, setPendingChapterId } = useAppStore();
 
     // 状态管理
     const [content, setContent] = useState('');
@@ -35,13 +37,63 @@ export function Write() {
     const [isLeftSidebarOpen, setIsLeftSidebarOpen] = useState(true); // 左侧边栏 目录
     const [isGenerating, setIsGenerating] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
-    const [useContextEnd, setUseContextEnd] = useState(true);
-    const [useCharacterDb, setUseCharacterDb] = useState(true);
+    // Agent 模式：AI 通过工具自主查阅知识库/前文，不再预塞上下文
     const [agentActions, setAgentActions] = useState<string[]>([]);
     const [localKeyEvents, setLocalKeyEvents] = useState('');
+    const [localCustomReqs, setLocalCustomReqs] = useState('');
     const [isExtracting, setIsExtracting] = useState(false);
     const [kbExtractProgress, setKbExtractProgress] = useState('');
     const [kbExtractActions, setKbExtractActions] = useState<string[]>([]);
+
+    // 自动保存 + dirty 标记
+    const [isDirty, setIsDirty] = useState(false);
+    const [autoSaveStatus, setAutoSaveStatus] = useState<string>('');
+    const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const savedContentRef = useRef<string>(''); // 上次保存的内容快照
+
+    // 内容变更处理：标记 dirty + 重置自动保存计时器
+    const handleContentChange = useCallback((newContent: string) => {
+        setContent(newContent);
+        if (newContent !== savedContentRef.current) {
+            setIsDirty(true);
+        }
+        // 重置自动保存计时器
+        if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = setTimeout(() => {
+            // 触发自动保存
+            setAutoSaveStatus('saving');
+        }, 30000); // 30秒无操作自动保存
+    }, []);
+
+    // 自动保存执行
+    useEffect(() => {
+        if (autoSaveStatus !== 'saving') return;
+        if (!projectPath || !selectedChapter || !isDirty || isGenerating) {
+            setAutoSaveStatus('');
+            return;
+        }
+        const doAutoSave = async () => {
+            try {
+                const chap = selectedChapter.node;
+                const volTitle = selectedChapter.volTitle;
+                const filename = `${chap.title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
+                const volname = volTitle.replace(/[\\/:*?"<>|]/g, '_');
+                await invoke('save_chapter', { projectPath, volume: volname, filename, content });
+                savedContentRef.current = content;
+                setIsDirty(false);
+                setAutoSaveStatus('saved');
+                setTimeout(() => setAutoSaveStatus(''), 3000);
+            } catch {
+                setAutoSaveStatus('');
+            }
+        };
+        doAutoSave();
+    }, [autoSaveStatus, projectPath, selectedChapter, content, isDirty, isGenerating]);
+
+    // 清理计时器
+    useEffect(() => {
+        return () => { if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current); };
+    }, []);
 
     // 初始化加载大纲和章节列表
     useEffect(() => {
@@ -65,8 +117,15 @@ export function Write() {
 
     // 选择章节并尝试从本地读取已有内容
     const handleSelectChapter = async (vol: OutlineNode, chap: OutlineNode) => {
+        // 未保存变更提醒
+        if (isDirty && selectedChapter) {
+            const confirmed = window.confirm('当前章节有未保存的修改，确定要切换吗？');
+            if (!confirmed) return;
+        }
         setSelectedChapter({ volId: vol.id, chapId: chap.id, node: chap, volTitle: vol.title });
         setLocalKeyEvents(chap.key_events?.join('\n') || '');
+        setLocalCustomReqs(chap.custom_requirements || '');
+        setIsDirty(false);
         if (!projectPath) return;
 
         try {
@@ -84,17 +143,41 @@ export function Write() {
 
             if (res.success && res.data) {
                 setContent(res.data);
+                savedContentRef.current = res.data;
             } else {
-                setContent(''); // 没有本地内容
+                setContent('');
+                savedContentRef.current = '';
             }
         } catch (err) {
             console.error('读取章节内容失败', err);
-            setContent(''); // 如果文件不存在则设为空
+            setContent('');
+            savedContentRef.current = '';
         }
     };
 
+    // 从大纲编辑器跳转时，自动选中待定章节
+    useEffect(() => {
+        if (!pendingChapterId || outline.length === 0) return;
+        for (const vol of outline) {
+            const chap = vol.children?.find(c => c.id === pendingChapterId);
+            if (chap) {
+                handleSelectChapter(vol, chap);
+                break;
+            }
+        }
+        setPendingChapterId(null);
+    }, [pendingChapterId, outline]);
+
     const handleSave = async () => {
         if (!projectPath || !selectedChapter) return;
+
+        // 手动保存时，清除自动保存计时器，避免重复保存
+        if (autoSaveTimerRef.current) {
+            clearTimeout(autoSaveTimerRef.current);
+            autoSaveTimerRef.current = null;
+        }
+        setAutoSaveStatus('');
+
         setIsSaving(true);
         try {
             const chap = selectedChapter.node;
@@ -109,7 +192,11 @@ export function Write() {
                 content
             });
 
-            // 保存成功后触发自动化知识提取
+            savedContentRef.current = content;
+            setIsDirty(false);
+            showToast('章节已保存，正在提取知识...', 'success');
+
+            // 手动保存后触发自动化知识提取（自动保存不会触发此流程）
             setIsExtracting(true);
             setKbExtractProgress('正在准备章节分析环境...');
             setKbExtractActions([]);
@@ -233,29 +320,8 @@ export function Write() {
             const chapIndex = chaptersInVol.findIndex(c => c.id === selectedChapter.chapId) + 1;
             const totalChapsInVol = chaptersInVol.length;
 
-            // 1. 获取关联角色设定 (可选)
-            let characterContext = '';
-            if (useCharacterDb && selectedChapter.node.characters_involved?.length > 0) {
-                const kvRes = await invoke<any>('list_knowledge_entries', { projectPath });
-                if (kvRes.success && kvRes.data) {
-                    const allKnowledge = kvRes.data;
-                    const matchedChars = allKnowledge.filter((k: any) =>
-                        k.category === 'characters' &&
-                        selectedChapter.node.characters_involved.includes(k.name)
-                    );
-                    if (matchedChars.length > 0) {
-                        characterContext = '## 本章涉及人物设定（来源知识库）\n' + matchedChars.map((c: any) =>
-                            `【${c.name}】\n描述: ${c.description}\n性格与特征: ${JSON.stringify(c.attributes || {})}`
-                        ).join('\n\n') + '\n\n';
-                    }
-                }
-            }
-
-            // 2. 获取上一章结尾 (可选)
-            let prevChapterContext = '';
-            if (useContextEnd) {
-                prevChapterContext = '## 写作要求与前文连贯性\n请平滑承接前文，维持语言风格一致。\n\n';
-            }
+            // 构建 prompt — 只提供章节元信息，让 Agent 自主通过工具获取角色/伏笔/前文等详情
+            const involvedChars = selectedChapter.node.characters_involved || [];
 
             const prompt = `请撰写本章小说正文。
 
@@ -264,16 +330,19 @@ export function Write() {
 章节标题：${selectedChapter.node.title}
 章节核心概要：${selectedChapter.node.summary}
 关键事件：${localKeyEvents.trim() ? localKeyEvents.replace(/\n/g, '，') : '无特定限制'}
-涉及人物：${selectedChapter.node.characters_involved?.join('、') || '未指定'}
+涉及人物：${involvedChars.join('、') || '未指定'}
 
-## 写作前准备
-在输出正文之前，请先自行判断需要查阅哪些资料。一般建议：
-- 用 get_outline 了解全局剧情走向和本章在整卷中的位置
-- 用 search_knowledge 查阅不确定的角色名、势力名、地点等专有名词的设定
-- 用 list_chapters + read_chapter 读取前一章的结尾段落来确保衔接自然
-你可以根据自己的判断自由决定调用哪些工具、调用几次，但务必在动笔前至少做一轮基本查阅。
+${localCustomReqs.trim() ? `## ⚠️ 本章特别要求（最高优先级，必须严格遵守）\n${localCustomReqs.trim()}\n` : ''}## 写作前准备（必须执行）
+你**必须**在动笔前通过工具查阅资料，禁止凭空编写。请按以下流程操作：
+1. 先调用 \`think_out_loud\` 制定查阅计划
+2. 调用 \`get_outline\` 了解全局剧情走向和本章在整卷中的位置
+3. 对本章涉及的每个角色，调用 \`get_character_profile\` 获取完整档案（外貌、性格、说话风格等）
+4. 调用 \`get_character_relationships\` 获取关键角色的关系网
+5. 调用 \`get_active_plot_threads\` 检查需要推进或呼应的伏笔
+6. 调用 \`list_arc_summaries\` + \`read_arc_summary\`（或 \`list_chapters\` + \`read_chapter\`）回顾前文确保衔接
+7. 如遇不确定的专有名词，用 \`search_knowledge\` 核实
+8. 最后再次 \`think_out_loud\` 整理写作大纲，然后开始写正文
 
-${characterContext}${prevChapterContext}
 ## 最终输出与格式要求
 1. 内容必须翔实生动、细节丰满，带有足够的感官描写。
 2. **重要：请务必将小说正文内容用 <story> 和 </story> 标签包裹。** 标签之外的内容（如分析、致谢、解释）将被系统自动过滤，不会存入章节。
@@ -317,10 +386,25 @@ ${characterContext}${prevChapterContext}
                 setAgentActions(prev => [...prev, event.payload]);
             });
 
+            // 思维链 token（reasoning_content）— 显示为"模型正在深度思考"
+            let reasoningChunkCount = 0;
+            const unlistenReasoning = await listen<string>('chat-reasoning', () => {
+                reasoningChunkCount++;
+                // 每收到首个和每 80 个 chunk 更新一次提示，避免刷屏
+                if (reasoningChunkCount === 1 || reasoningChunkCount % 80 === 0) {
+                    setAgentActions(prev => {
+                        const tag = '💭 模型深度思考中';
+                        const filtered = prev.filter(a => !a.startsWith(tag));
+                        return [...filtered, `${tag}（已接收 ${reasoningChunkCount} 个思维片段...）`];
+                    });
+                }
+            });
+
             const unlistenDone = await listen<string>('chat-done', () => {
                 setIsGenerating(false);
                 unlistenToken();
                 unlistenAction();
+                unlistenReasoning();
                 unlistenDone();
             });
 
@@ -340,17 +424,24 @@ ${characterContext}${prevChapterContext}
 • read_chapter — 阅读某个已写章节的完整正文，用于回顾前文
 • list_arc_summaries — 列出所有层级摘要（碎片简报、卷期提纲等），包含每份摘要的 ID 和 标题
 • read_arc_summary — 通过摘要 ID 读取具体的摘要内容（核心剧情、人物动态、伏笔线索）
+• get_character_profile — 获取角色的完整人物档案（外貌、性格、说话风格、弧光、能力等）和最新状态
+• get_character_state — 获取角色在指定章节的状态快照（情绪、位置、实力、目标等）
+• get_character_relationships — 获取角色的所有人物关系及关系动态
+• get_active_plot_threads — 获取当前活跃的伏笔/剧情线列表，帮你在写作时推进或呼应
+• get_timeline — 获取故事时间线事件，确保时间和地点连续性
 
 【行为准则（严格遵守）】
 1. 🛑 【前置思考】在开始写正文之前，你**必须**首先调用 \`think_out_loud\` 工具，陈述你需要核实哪些前置设定、需要阅读哪些前文。
-2. 🔄 【分步查阅】基于你的思考，逐次调用 \`get_outline\`、\`search_knowledge\`、\`read_arc_summary\` 等工具收集所需素材。如果一次没查清，可以分多次调用。
+2. 🔄 【分步查阅】基于你的思考，逐次调用 \`get_outline\`、\`get_character_profile\`、\`get_active_plot_threads\`、\`read_arc_summary\` 等工具收集所需素材。
 3. 📖 【精准核实】如果遇到不确定的人名、地名、门派名、功法名，必须用 \`search_knowledge\` 核实，绝不编造。回顾前文优先用弧摘要。
-4. ✍️ 【最终输出】当你通过工具确信已经掌握了所有必须的上下文后，**再开始输出小说正文**。
-5. ⚠️ 【纯净正文】除了最后一步写小说正文外，你的思考必须全部放在 \`think_out_loud\` 的参数里，绝对不能直接将带有分析或计划的文字渲染出来！输出正文时，只需写小说内容，不要加任何元信息或解释。`,
+4. 👤 【人物一致性】写作前务必用 \`get_character_profile\` 查阅涉及角色的完整档案，确保外貌描写、说话风格、性格表现与设定一致。
+5. 🧩 【伏笔推进】用 \`get_active_plot_threads\` 检查是否有伏笔需要在本章推进或呼应，避免遗忘。
+6. ✍️ 【最终输出】当你通过工具确信已经掌握了所有必须的上下文后，**再开始输出小说正文**。
+7. ⚠️ 【纯净正文】除了最后一步写小说正文外，你的思考必须全部放在 \`think_out_loud\` 的参数里，绝对不能直接将带有分析或计划的文字渲染出来！输出正文时，只需写小说内容，不要加任何元信息或解释。`,
                 userPrompt: prompt,
                 temperature: 0.8,
                 maxTokens: 4096,
-                maxToolRounds: 8
+                maxToolRounds: null
             });
 
         } catch (err) {
@@ -433,7 +524,12 @@ ${characterContext}${prevChapterContext}
                         <span className="text-sm font-medium text-foreground">
                             {selectedChapter ? `${selectedChapter.volTitle} / ${selectedChapter.node.title}` : '当前未选择章节'}
                         </span>
-                        <span className="text-xs ml-4 opacity-60">字数: {content.length}</span>
+                        <span className="text-xs ml-4 opacity-60">
+                            本章: {content.replace(/\s/g, '').length} 字
+                        </span>
+                        {isDirty && <span className="text-xs ml-2 text-amber-500 font-medium">未保存</span>}
+                        {autoSaveStatus === 'saved' && <span className="text-xs ml-2 text-green-500 font-medium">已自动保存（手动保存以更新知识库）</span>}
+                        {autoSaveStatus === 'saving' && <span className="text-xs ml-2 text-primary font-medium animate-pulse">自动保存中...</span>}
                     </div>
                     <div className="flex items-center space-x-2">
                         <button onClick={() => setIsSidebarOpen(!isSidebarOpen)} className="p-2 hover:bg-muted/50 rounded-lg transition-colors text-muted-foreground" title="切换右侧 AI 助手面板">
@@ -459,7 +555,7 @@ ${characterContext}${prevChapterContext}
                     ) : (
                         <textarea
                             value={content}
-                            onChange={(e) => setContent(e.target.value)}
+                            onChange={(e) => handleContentChange(e.target.value)}
                             className="w-full h-full resize-none bg-transparent p-8 md:px-12 focus:outline-none text-lg leading-loose font-serif text-foreground/90 custom-scrollbar"
                             placeholder="在此输入您的故事..."
                             spellCheck={false}
@@ -513,6 +609,13 @@ ${characterContext}${prevChapterContext}
                                             : '模型正在构思最佳剧情走向'
                                         }
                                     </p>
+                                    <button
+                                        onClick={() => setIsGenerating(false)}
+                                        className="mt-4 flex items-center px-4 py-2 bg-destructive/10 text-destructive border border-destructive/20 rounded-xl hover:bg-destructive/20 transition-all text-sm font-medium"
+                                    >
+                                        <StopCircle className="w-4 h-4 mr-2" />
+                                        停止生成
+                                    </button>
                                 </div>
                             </motion.div>
                         )}
@@ -625,6 +728,18 @@ ${characterContext}${prevChapterContext}
                                 </div>
 
                                 <div className="space-y-2">
+                                    <h4 className="font-bold text-foreground">自定义写作要求</h4>
+                                    <textarea
+                                        value={localCustomReqs}
+                                        onChange={(e) => setLocalCustomReqs(e.target.value)}
+                                        className="w-full bg-muted/30 border border-border/50 rounded-lg p-3 text-sm text-foreground focus:ring-1 focus:ring-primary focus:outline-none placeholder:text-muted-foreground resize-none custom-scrollbar"
+                                        rows={4}
+                                        placeholder="如风格、节奏、禁忌、特殊剧情指令等，将以最高优先级注入 AI 提示词..."
+                                    />
+                                    <p className="text-xs text-muted-foreground opacity-80 mt-1">此处内容将作为最高优先级指令注入 AI 写作提示词，可在大纲编辑器中持久保存。</p>
+                                </div>
+
+                                <div className="space-y-2">
                                     <h4 className="font-bold text-foreground">登场人物联动</h4>
                                     {selectedChapter.node.characters_involved?.length > 0 ? (
                                         <div className="flex flex-wrap gap-2">
@@ -644,14 +759,7 @@ ${characterContext}${prevChapterContext}
 
                                 <div className="space-y-2">
                                     <h4 className="font-bold text-foreground">生成选项</h4>
-                                    <label className="flex items-center space-x-2 text-muted-foreground cursor-pointer">
-                                        <input type="checkbox" checked={useContextEnd} onChange={e => setUseContextEnd(e.target.checked)} className="rounded border-border text-primary focus:ring-primary/50" />
-                                        <span>尝试附加平滑的情感/文风延续指令</span>
-                                    </label>
-                                    <label className="flex items-center space-x-2 text-muted-foreground cursor-pointer mt-2">
-                                        <input type="checkbox" checked={useCharacterDb} onChange={e => setUseCharacterDb(e.target.checked)} className="rounded border-border text-primary focus:ring-primary/50" />
-                                        <span>从知识库严格装载涉及人物的设定</span>
-                                    </label>
+                                    <p className="text-xs text-muted-foreground">Agent 模式：AI 会自主调用工具查阅知识库、大纲、前文等资料后再写作</p>
                                 </div>
 
                                 {/* 弧摘要生成区域 */}

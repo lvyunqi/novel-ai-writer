@@ -1,6 +1,7 @@
 import React from 'react'
 import { motion } from 'framer-motion'
 import { Sidebar } from './Sidebar'
+import { ToastContainer } from '../ui/ToastContainer'
 import { Minus, Square, X } from 'lucide-react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 
@@ -17,10 +18,11 @@ export function AppLayout({ children }: AppLayoutProps) {
 
     return (
         <div className="flex flex-col h-screen w-full overflow-hidden bg-background text-foreground transition-colors duration-300">
+            <ToastContainer />
             {/* 自定义拖拽顶栏 (Tauri Frameless) */}
             <div data-tauri-drag-region className="h-8 flex-shrink-0 flex justify-end items-center z-50 bg-black/5 dark:bg-white/5 backdrop-blur-md border-b border-border/50">
                 <div data-tauri-drag-region className="absolute left-4 text-xs font-semibold tracking-wider text-muted-foreground flex items-center h-full pointer-events-none select-none">
-                    AI Novel Writer
+                    织梦
                 </div>
                 <div className="flex h-full">
                     <button onClick={() => appWindow.minimize()} className="h-full px-4 hover:bg-black/10 dark:hover:bg-white/10 text-muted-foreground transition-colors flex items-center justify-center">

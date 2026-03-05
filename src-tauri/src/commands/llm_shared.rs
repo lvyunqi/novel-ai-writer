@@ -2,10 +2,31 @@ use std::collections::HashMap;
 use futures_util::StreamExt;
 use tauri::Emitter;
 
-use super::knowledge::search_knowledge;
+use super::knowledge::{search_knowledge, read_all_knowledge_entries};
 use super::outline::load_outline;
 use super::chapter::{list_chapters, read_chapter};
 use super::summaries::{list_summaries, read_summary};
+use super::character_state::{read_all_character_states, get_latest_character_state};
+
+/// 解析 API 错误响应并通过 `llm-error` 事件推送给前端展示
+pub fn emit_llm_error(app: &tauri::AppHandle, raw_error: &str) {
+    // 尝试从错误文本中提取 JSON error.message
+    let message = if let Some(json_start) = raw_error.find('{') {
+        let json_str = &raw_error[json_start..];
+        serde_json::from_str::<serde_json::Value>(json_str)
+            .ok()
+            .and_then(|json| {
+                json.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| raw_error.to_string())
+    } else {
+        raw_error.to_string()
+    };
+    let _ = app.emit("llm-error", message);
+}
 
 /// SSE 流式传输中的工具调用追踪器
 #[derive(Default, Debug, Clone)]
@@ -45,10 +66,10 @@ pub fn normalize_base_url(endpoint: &str) -> String {
     }
 }
 
-/// 创建 300 秒超时的流式请求 HTTP 客户端
+/// 创建流式请求 HTTP 客户端（无全局超时，仅靠连接超时保护）
 pub fn build_streaming_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
+        .connect_timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))
 }
@@ -62,6 +83,8 @@ pub async fn send_streaming_request(
     api_key: &str,
     body: &serde_json::Value,
 ) -> Result<StreamRoundResult, String> {
+    eprintln!("[llm_shared] send_streaming_request -> POST {}", api_url);
+
     let response = client
         .post(api_url)
         .header("Authorization", format!("Bearer {}", api_key))
@@ -69,12 +92,22 @@ pub async fn send_streaming_request(
         .json(body)
         .send()
         .await
-        .map_err(|e| format!("请求失败: {}", e))?;
+        .map_err(|e| {
+            eprintln!("[llm_shared] 连接失败: {}", e);
+            let msg = format!("请求失败: {}", e);
+            emit_llm_error(app, &msg);
+            msg
+        })?;
+
+    eprintln!("[llm_shared] HTTP 状态: {}", response.status());
 
     if !response.status().is_success() {
         let status = response.status();
         let body_text = response.text().await.unwrap_or_default();
-        return Err(format!("API 错误 HTTP {}: {}", status, body_text));
+        let err = format!("API 错误 HTTP {}: {}", status, body_text);
+        eprintln!("[llm_shared] API 报错: {} - {}", status, body_text);
+        emit_llm_error(app, &body_text);
+        return Err(err);
     }
 
     let mut stream = response.bytes_stream();
@@ -83,9 +116,26 @@ pub async fn send_streaming_request(
     let mut content = String::new();
     let mut reasoning_content = String::new();
 
+    let read_timeout = std::time::Duration::from_secs(120); // 单个 chunk 读取超时
     let mut is_done = false;
-    while let Some(chunk_result) = stream.next().await {
+    loop {
         if is_done { break; }
+        let chunk_future = stream.next();
+        let chunk_result = match tokio::time::timeout(read_timeout, chunk_future).await {
+            Ok(Some(result)) => result,
+            Ok(None) => break, // 流正常结束
+            Err(_) => {
+                // 超时：超过 120 秒未收到任何数据
+                let has_data = !content.is_empty() || !reasoning_content.is_empty() || !tool_calls_map.is_empty();
+                if has_data {
+                    // 已有部分数据，视为流意外中断但保留已有内容
+                    eprintln!("[llm_shared] 读取超时但已有部分数据，视为完成");
+                    break;
+                } else {
+                    return Err("STALL: 服务端超过120秒无响应数据".to_string());
+                }
+            }
+        };
         match chunk_result {
             Ok(chunk) => {
                 let text = String::from_utf8_lossy(&chunk);
@@ -109,7 +159,8 @@ pub async fn send_streaming_request(
                             {
                                 if let Some(r) = delta.get("reasoning_content").and_then(|r| r.as_str()) {
                                     reasoning_content.push_str(r);
-                                    let _ = app.emit("chat-token", r.to_string());
+                                    // 思维链 token 单独事件，不混入 chat-token 以免污染 <story> 标签检测
+                                    let _ = app.emit("chat-reasoning", r.to_string());
                                 }
                                 if let Some(c) = delta.get("content").and_then(|c| c.as_str()) {
                                     content.push_str(c);
@@ -265,6 +316,76 @@ pub fn build_standard_tools(think_desc: &str) -> serde_json::Value {
                     "required": ["thought"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_character_profile",
+                "description": "获取某个角色的完整人物档案，包括外貌、性格、说话风格、人物弧光、能力设定和背景故事等详细信息。比 search_knowledge 更精确，专门用于获取角色的结构化设定。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "角色名称（精确匹配）" }
+                    },
+                    "required": ["name"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_character_state",
+                "description": "获取某个角色在指定章节（或最新）的状态快照，包括情绪、身体状态、实力等级、持有物品、所在位置、当前目标和已知秘密。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "角色名称" },
+                        "chapter": { "type": "string", "description": "章节引用（可选，不传则返回最新状态）" }
+                    },
+                    "required": ["name"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_character_relationships",
+                "description": "获取某个角色的所有人物关系列表，包括关系类型、关系动态和演变历程。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "角色名称" }
+                    },
+                    "required": ["name"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_active_plot_threads",
+                "description": "获取当前所有活跃的伏笔/剧情线列表，包括状态、优先级、线索推进历程和关联角色。帮助你在写作时注意推进或呼应已有伏笔。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "status_filter": { "type": "string", "description": "可选状态过滤：planted/active/partially_resolved/resolved（默认返回所有非abandoned状态）" }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_timeline",
+                "description": "获取故事时间线上的事件记录，用于确保时间和地点的连续性。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "timeline_name": { "type": "string", "description": "时间线名称（默认为'主线时间轴'）" },
+                        "last_n": { "type": "integer", "description": "只返回最近N个事件（默认返回全部）" }
+                    }
+                }
+            }
         }
     ])
 }
@@ -319,6 +440,125 @@ pub async fn execute_tool(
         },
         "think_out_loud" => {
             "Ack. Thought recorded. Please proceed with next tool or finish.".to_string()
+        },
+        "get_character_profile" => {
+            let char_name = args.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+            // 精确查找角色
+            let entries = read_all_knowledge_entries(project_path);
+            let character = entries.iter().find(|e| e.category == "character" && e.name == char_name);
+            match character {
+                Some(ch) => {
+                    let mut profile = serde_json::json!({
+                        "name": ch.name,
+                        "description": ch.description,
+                        "attributes": ch.attributes,
+                        "first_appearance": ch.first_appearance,
+                    });
+                    // 附加最新状态
+                    if let Ok(Some(state)) = get_latest_character_state(project_path.to_string(), char_name.clone()).await {
+                        profile["latest_state"] = serde_json::json!({
+                            "chapter": state.chapter_ref,
+                            "emotional_state": state.snapshot.emotional_state,
+                            "physical_state": state.snapshot.physical_state,
+                            "power_level": state.snapshot.power_level,
+                            "location": state.snapshot.location,
+                            "key_possessions": state.snapshot.key_possessions,
+                            "current_goals": state.snapshot.current_goals,
+                            "secrets_known": state.snapshot.secrets_known,
+                        });
+                    }
+                    serde_json::to_string_pretty(&profile).unwrap_or_else(|_| "{}".to_string())
+                },
+                None => format!("未找到名为「{}」的角色", char_name)
+            }
+        },
+        "get_character_state" => {
+            let char_name = args.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+            let chapter = args.get("chapter").and_then(|c| c.as_str()).map(|s| s.to_string());
+
+            if let Some(ch_ref) = chapter {
+                // 查找特定章节的状态
+                let states = read_all_character_states(project_path);
+                let state = states.iter().find(|s| s.character_name == char_name && s.chapter_ref == ch_ref);
+                match state {
+                    Some(s) => serde_json::to_string_pretty(s).unwrap_or_else(|_| "{}".to_string()),
+                    None => format!("未找到「{}」在「{}」的状态记录", char_name, ch_ref)
+                }
+            } else {
+                // 返回最新状态
+                match get_latest_character_state(project_path.to_string(), char_name.clone()).await {
+                    Ok(Some(s)) => serde_json::to_string_pretty(&s).unwrap_or_else(|_| "{}".to_string()),
+                    Ok(None) => format!("未找到「{}」的状态记录", char_name),
+                    Err(e) => format!("Error: {}", e)
+                }
+            }
+        },
+        "get_character_relationships" => {
+            let char_name = args.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+            let entries = read_all_knowledge_entries(project_path);
+            let rels: Vec<_> = entries.iter()
+                .filter(|e| e.category == "relationship")
+                .filter(|e| {
+                    let attrs = &e.attributes;
+                    let source = attrs.get("source_character").and_then(|v| v.as_str()).unwrap_or("");
+                    let target = attrs.get("target_character").and_then(|v| v.as_str()).unwrap_or("");
+                    source == char_name || target == char_name
+                })
+                .collect();
+
+            if rels.is_empty() {
+                format!("未找到「{}」的人物关系记录", char_name)
+            } else {
+                serde_json::to_string_pretty(&rels).unwrap_or_else(|_| "[]".to_string())
+            }
+        },
+        "get_active_plot_threads" => {
+            let status_filter = args.get("status_filter").and_then(|s| s.as_str()).map(|s| s.to_string());
+            let entries = read_all_knowledge_entries(project_path);
+            let threads: Vec<_> = entries.iter()
+                .filter(|e| e.category == "plot_thread")
+                .filter(|e| {
+                    let status = e.attributes.get("status").and_then(|v| v.as_str()).unwrap_or("active");
+                    if let Some(ref filter) = status_filter {
+                        status == filter
+                    } else {
+                        status != "abandoned"
+                    }
+                })
+                .collect();
+
+            if threads.is_empty() {
+                "当前没有活跃的伏笔/剧情线".to_string()
+            } else {
+                serde_json::to_string_pretty(&threads).unwrap_or_else(|_| "[]".to_string())
+            }
+        },
+        "get_timeline" => {
+            let timeline_name = args.get("timeline_name").and_then(|n| n.as_str()).unwrap_or("主线时间轴").to_string();
+            let last_n = args.get("last_n").and_then(|n| n.as_u64()).map(|n| n as usize);
+
+            let entries = read_all_knowledge_entries(project_path);
+            let timeline = entries.iter().find(|e| e.category == "timeline" && e.name == timeline_name);
+
+            match timeline {
+                Some(tl) => {
+                    if let Some(last_n) = last_n {
+                        if let Some(events) = tl.attributes.get("events").and_then(|v| v.as_array()) {
+                            let start = if events.len() > last_n { events.len() - last_n } else { 0 };
+                            let recent: Vec<_> = events[start..].to_vec();
+                            let result = serde_json::json!({
+                                "name": tl.name,
+                                "description": tl.description,
+                                "events": recent,
+                                "total_events": events.len(),
+                            });
+                            return serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
+                        }
+                    }
+                    serde_json::to_string_pretty(&tl).unwrap_or_else(|_| "{}".to_string())
+                },
+                None => format!("未找到名为「{}」的时间线", timeline_name)
+            }
         },
         _ => "Unknown tool".to_string()
     }

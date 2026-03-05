@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback } from 'react'
+import { useState, useRef, useEffect, useCallback, ChangeEvent } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
     Sparkles,
@@ -19,12 +19,14 @@ import {
     Edit2,
     ChevronLeft,
     ChevronRight,
-    Terminal
+    Terminal,
+    Copy
 } from 'lucide-react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { useAppStore } from '../store'
 import { cn } from '../lib/utils'
+import { showToast } from '../components/ui/ToastContainer'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import './Inspiration.css'
@@ -78,6 +80,15 @@ export function Inspiration() {
     const messagesContainerRef = useRef<HTMLDivElement>(null)
     const streamContentRef = useRef('')
     const currentMessagesRef = useRef<ChatMessage[]>([])
+    const textareaRef = useRef<HTMLTextAreaElement>(null)
+
+    // textarea 自适应高度
+    const autoResizeTextarea = useCallback(() => {
+        const el = textareaRef.current
+        if (!el) return
+        el.style.height = 'auto'
+        el.style.height = Math.min(el.scrollHeight, 144) + 'px' // max ~6 lines
+    }, [])
 
     // 获取并载入会话
     const loadSessions = async () => {
@@ -437,11 +448,25 @@ export function Inspiration() {
                                                     </div>
                                                 )}
                                             </div>
-                                            {msg.timestamp && (
-                                                <div className="text-[10px] text-muted-foreground/50 font-mono px-2">
-                                                    {msg.timestamp}
-                                                </div>
-                                            )}
+                                            <div className="flex items-center gap-2 px-2">
+                                                {msg.timestamp && (
+                                                    <span className="text-[10px] text-muted-foreground/50 font-mono">
+                                                        {msg.timestamp}
+                                                    </span>
+                                                )}
+                                                {msg.role === 'assistant' && msg.content && (
+                                                    <button
+                                                        onClick={() => {
+                                                            navigator.clipboard.writeText(msg.content || '')
+                                                            showToast('已复制到剪贴板', 'success')
+                                                        }}
+                                                        className="text-muted-foreground/40 hover:text-muted-foreground transition-colors"
+                                                        title="复制全文"
+                                                    >
+                                                        <Copy className="w-3 h-3" />
+                                                    </button>
+                                                )}
+                                            </div>
                                         </div>
                                     </motion.div>
                                 ))}
@@ -489,9 +514,13 @@ export function Inspiration() {
                             >
                                 <div className="relative flex-1">
                                     <textarea
+                                        ref={textareaRef}
                                         value={input}
-                                        onChange={(e) => setInput(e.target.value)}
-                                        placeholder={isStreaming ? "灵感流淌中..." : "在此输入你的想法，或者点击左侧模板..."}
+                                        onChange={(e: ChangeEvent<HTMLTextAreaElement>) => {
+                                            setInput(e.target.value)
+                                            autoResizeTextarea()
+                                        }}
+                                        placeholder={isStreaming ? "灵感流淌中..." : "在此输入你的想法，或者点击右侧模板..."}
                                         rows={1}
                                         disabled={isStreaming}
                                         onKeyDown={(e) => {
@@ -500,7 +529,7 @@ export function Inspiration() {
                                                 handleSubmit()
                                             }
                                         }}
-                                        className="w-full bg-muted/30 border border-border/50 rounded-xl pl-4 pr-12 py-3 focus:outline-none focus:ring-1 focus:ring-primary/40 text-sm resize-none min-h-[48px] max-h-32 transition-all scrollbar-hide"
+                                        className="w-full bg-muted/30 border border-border/50 rounded-xl pl-4 pr-12 py-3 focus:outline-none focus:ring-1 focus:ring-primary/40 text-sm resize-none min-h-[48px] max-h-36 transition-all scrollbar-hide"
                                     />
                                     <button
                                         type="submit"
@@ -520,14 +549,13 @@ export function Inspiration() {
                         {INSPIRATION_TEMPLATES.map(tpl => (
                             <button
                                 key={tpl.id}
-                                onClick={() => {
-                                    setInput(tpl.prompt)
-                                }}
-                                className="bg-muted/10 border border-border/50 hover:border-primary/30 p-4 rounded-xl text-left transition-all hover:bg-primary/5 group"
+                                onClick={() => handleSubmit(tpl.prompt)}
+                                disabled={isStreaming}
+                                className="bg-muted/10 border border-border/50 hover:border-primary/30 p-4 rounded-xl text-left transition-all hover:bg-primary/5 group disabled:opacity-50"
                             >
                                 <tpl.icon className="w-4 h-4 text-primary/60 mb-2 group-hover:scale-110 transition-transform" />
                                 <div className="text-xs font-bold mb-1">{tpl.label}</div>
-                                <div className="text-[10px] text-muted-foreground line-clamp-2 leading-relaxed">点击快速开启头脑风暴</div>
+                                <div className="text-[10px] text-muted-foreground line-clamp-2 leading-relaxed">点击直接发送模板</div>
                             </button>
                         ))}
 
