@@ -16,8 +16,8 @@ import { About } from './pages/About'
 import { message } from '@tauri-apps/plugin-dialog'
 import { exit } from '@tauri-apps/plugin-process'
 
-// 设置过期时间：2026年5月1日0时
-const EXPIRATION_DATE = new Date('2026-05-01T00:00:00Z').getTime();
+// 设置过期时间：2026年10月31日23时
+const EXPIRATION_DATE = new Date('2026-10-31T23:00:00Z').getTime();
 
 /**
  * 主应用组件
@@ -32,7 +32,7 @@ function App() {
     const checkExpiration = async () => {
       const now = new Date().getTime();
       if (now > EXPIRATION_DATE) {
-        await message('当前测试版已超过使用期限 (2026年5月1日)。\n程序将退出，请获取最新版本。', {
+        await message('当前测试版已超过使用期限 (2026年10月31日23:00)。\n程序将退出，请获取最新版本。', {
           title: '授权过期',
           kind: 'error',
         });

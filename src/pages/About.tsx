@@ -6,7 +6,7 @@ export function About() {
   const [timeLeft, setTimeLeft] = useState<string>('')
 
   useEffect(() => {
-    const expirationDate = new Date('2026-05-01T00:00:00Z').getTime();
+    const expirationDate = new Date('2026-10-31T23:00:00Z').getTime();
 
     const calculateTimeLeft = () => {
       const now = new Date().getTime();
@@ -139,7 +139,7 @@ export function About() {
               {timeLeft}
             </div>
             <div className="text-xs text-muted-foreground mt-2">
-              到期时间: 2026年5月1日 00:00:00 (UTC)
+              到期时间: 2026年10月31日 23:00:00 (UTC)
             </div>
           </div>
         </motion.div>
