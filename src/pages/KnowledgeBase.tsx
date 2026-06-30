@@ -4,6 +4,7 @@ import { Users, Map, Package, Clock, Plus, Search, X, Edit3, Trash2, Loader2, Gl
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
+import { getFallbackEndpoint, getFallbackModel } from '../lib/llmProviders';
 
 // 与 Rust KnowledgeEntryData 对齐的类型
 interface KnowledgeEntry {
@@ -307,7 +308,9 @@ function SectionHeader({ title }: { title: string }) {
 // ======================== 主组件 ========================
 
 export function KnowledgeBase() {
-    const { projectPath, llmEndpoint, llmApiKey, llmModel } = useAppStore();
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel } = useAppStore();
+    const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
+    const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const [activeTab, setActiveTab] = useState('character');
     const [searchQuery, setSearchQuery] = useState('');
     const [entries, setEntries] = useState<KnowledgeEntry[]>([]);
@@ -549,9 +552,9 @@ export function KnowledgeBase() {
             const res = await invoke<any>('refine_knowledge_from_outline', {
                 projectPath,
                 volumeIds: selectedVolIds,
-                endpoint: llmEndpoint || 'https://api.openai.com/v1/chat/completions',
+                endpoint: fallbackEndpoint,
                 apiKey: llmApiKey || '',
-                model: llmModel || 'gpt-3.5-turbo'
+                model: llmModel || fallbackModel
             });
 
             if (res.success) {

@@ -4,6 +4,7 @@ import { Terminal as TerminalIcon, Sparkles, Loader2 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
+import { getFallbackEndpoint, getFallbackModel } from '../lib/llmProviders';
 
 interface ChatMessage {
     id: string;
@@ -26,7 +27,9 @@ export function Terminal() {
             timestamp: new Date().toLocaleTimeString()
         }
     ]);
-    const { llmEndpoint, llmApiKey, llmModel } = useAppStore();
+    const { llmProvider, llmEndpoint, llmApiKey, llmModel } = useAppStore();
+    const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
+    const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const [input, setInput] = useState('');
     const [isStreaming, setIsStreaming] = useState(false);
     const messagesContainerRef = useRef<HTMLDivElement>(null);
@@ -134,9 +137,9 @@ export function Terminal() {
             // 调用 Rust chat_stream 命令 — 它会通过事件推送 token
             // 从 Zustand store 中读取用户保存的配置
             await invoke('chat_stream', {
-                endpoint: llmEndpoint,
+                endpoint: fallbackEndpoint,
                 apiKey: llmApiKey,
-                model: llmModel,
+                model: llmModel || fallbackModel,
                 messages: chatHistory,
                 temperature: 0.7,
                 maxTokens: 4096,
@@ -153,7 +156,7 @@ export function Terminal() {
             unlistenToken();
             unlistenDone();
         }
-    }, [input, isStreaming, messages]);
+    }, [input, isStreaming, messages, fallbackEndpoint, llmApiKey, llmModel, fallbackModel]);
 
     return (
         <div className="h-full w-full flex flex-col pt-0">

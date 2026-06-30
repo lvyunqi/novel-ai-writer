@@ -5,6 +5,7 @@ use super::common::GenericResult;
 use super::llm_shared::{
     normalize_chat_url, build_streaming_client, send_streaming_request,
     build_standard_tools, build_assistant_tool_message, execute_tool,
+    build_chat_completion_body, build_tool_result_message,
 };
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -69,14 +70,15 @@ pub async fn agent_chat(
     let mut final_content = String::new();
 
     for _round in 0..rounds {
-        let body = serde_json::json!({
-            "model": model,
-            "messages": messages,
-            "tools": tools,
-            "temperature": temperature.unwrap_or(0.8),
-            "max_tokens": max_tokens.unwrap_or(2048),
-            "stream": true
-        });
+        let mut body = build_chat_completion_body(
+            model.clone(),
+            serde_json::json!(messages.clone()),
+            temperature.unwrap_or(0.8),
+            max_tokens.unwrap_or(2048),
+            true,
+            None,
+        );
+        body["tools"] = tools.clone();
 
         let result = match send_streaming_request(&app, &client, &api_url, &api_key, &body).await {
             Ok(r) => r,
@@ -117,12 +119,7 @@ pub async fn agent_chat(
 
             let tool_result = execute_tool(&t.name, &args, &project_path).await;
 
-            messages.push(serde_json::json!({
-                "tool_call_id": t.id,
-                "role": "tool",
-                "name": t.name,
-                "content": tool_result
-            }));
+            messages.push(build_tool_result_message(&t.id, tool_result));
         }
     }
 

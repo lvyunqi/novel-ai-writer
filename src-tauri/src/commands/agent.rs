@@ -9,7 +9,7 @@ use super::knowledge::search_knowledge;
 use super::llm_shared::{
     normalize_chat_url, build_streaming_client, send_streaming_request,
     build_standard_tools, build_assistant_tool_message, execute_tool,
-    emit_llm_error,
+    emit_llm_error, build_chat_completion_body, build_tool_result_message,
 };
 use super::skill::{query_writing_skill_internal, get_writing_style_guide_internal};
 
@@ -160,10 +160,15 @@ pub async fn generate_tiered_summary(
         current_round += 1;
         let _ = app.emit("kb-extract-progress", format!("🧠 Summary Agent 正在进行第 {}/{} 轮深度分析...", current_round, max_rounds));
 
-        let body = serde_json::json!({
-            "model": model,
-            "messages": messages,
-            "tools": [
+        let mut body = build_chat_completion_body(
+            model.clone(),
+            serde_json::json!(messages.clone()),
+            0.7,
+            4096,
+            false,
+            None,
+        );
+        body["tools"] = serde_json::json!([
                 {
                     "type": "function",
                     "function": {
@@ -193,9 +198,8 @@ pub async fn generate_tiered_summary(
                         }
                     }
                 }
-            ],
-            "tool_choice": "auto"
-        });
+            ]);
+        body["tool_choice"] = serde_json::json!("auto");
 
         let response_json = match call_llm_json(&endpoint, &api_key, &body).await {
             Ok(json) => json,
@@ -243,11 +247,8 @@ pub async fn generate_tiered_summary(
                 _ => "Unknown tool".to_string()
             };
 
-            messages.push(serde_json::json!({
-                "role": "tool",
-                "tool_call_id": tool_call["id"],
-                "content": tool_res
-            }));
+            let tool_call_id = tool_call["id"].as_str().unwrap_or_default();
+            messages.push(build_tool_result_message(tool_call_id, tool_res));
         }
     }
 
@@ -350,14 +351,15 @@ pub async fn agent_write(
     loop {
         round += 1;
         let _ = app.emit("agent-action", format!("⏳ 第{}轮请求已发送，等待模型响应...", round));
-        let body = serde_json::json!({
-            "model": model,
-            "messages": messages,
-            "tools": tools,
-            "temperature": temperature.unwrap_or(0.7),
-            "max_tokens": max_tokens.unwrap_or(4096),
-            "stream": true
-        });
+        let mut body = build_chat_completion_body(
+            model.clone(),
+            serde_json::json!(messages.clone()),
+            temperature.unwrap_or(0.7),
+            max_tokens.unwrap_or(4096),
+            true,
+            None,
+        );
+        body["tools"] = tools.clone();
 
         // 带重试的请求：遇到超时/网络错误时自动重试（最多 3 次）
         let max_retries: u32 = 3;
@@ -420,12 +422,7 @@ pub async fn agent_write(
                     );
                     eprintln!("[agent_write] Tool {} args parse error: {}, raw: {}", t.name, e, t.arguments);
                     let _ = app.emit("agent-action", format!("⚠️ [第{}轮] {} 参数格式错误，已提示模型修正", round, t.name));
-                    messages.push(serde_json::json!({
-                        "tool_call_id": t.id,
-                        "role": "tool",
-                        "name": t.name,
-                        "content": err_msg
-                    }));
+                    messages.push(build_tool_result_message(&t.id, err_msg));
                     continue;
                 }
             };
@@ -531,23 +528,19 @@ pub async fn agent_write(
                 _ => execute_tool(&t.name, &args, &project_path).await,
             };
 
-            messages.push(serde_json::json!({
-                "tool_call_id": t.id,
-                "role": "tool",
-                "name": t.name,
-                "content": tool_result
-            }));
+            messages.push(build_tool_result_message(&t.id, tool_result));
         }
     }
 
     // 安全上限触发时，做一次不带 tools 的请求强制输出正文（同样带重试）
-    let final_body = serde_json::json!({
-        "model": model,
-        "messages": messages,
-        "temperature": temperature.unwrap_or(0.7),
-        "max_tokens": max_tokens.unwrap_or(4096),
-        "stream": true
-    });
+    let final_body = build_chat_completion_body(
+        model,
+        serde_json::json!(messages),
+        temperature.unwrap_or(0.7),
+        max_tokens.unwrap_or(4096),
+        true,
+        None,
+    );
 
     for attempt in 1..=3u32 {
         match send_streaming_request(&app, &client, &api_url, &api_key, &final_body).await {

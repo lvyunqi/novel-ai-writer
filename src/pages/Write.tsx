@@ -6,6 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
 import { listSkills, type SkillMeta } from '../lib/api';
+import { getFallbackEndpoint, getFallbackModel } from '../lib/llmProviders';
 
 // 借用大纲页面的类型定义，也可将其抽取为公共类型
 interface OutlineNode {
@@ -28,7 +29,9 @@ interface OutlineData {
 }
 
 export function Write() {
-    const { projectPath, llmEndpoint, llmApiKey, llmModel, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds } = useAppStore();
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds } = useAppStore();
+    const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
+    const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
 
     // 状态管理
     const [content, setContent] = useState('');
@@ -263,9 +266,9 @@ export function Write() {
                     content,
                     volumeTitle: volTitle,
                     chapterTitle: chap.title,
-                    endpoint: llmEndpoint || 'https://api.openai.com/v1',
+                    endpoint: fallbackEndpoint,
                     apiKey: llmApiKey,
-                    model: llmModel || 'gpt-3.5-turbo'
+                    model: llmModel || fallbackModel
                 });
             } finally {
                 unlistenKb();
@@ -337,9 +340,9 @@ export function Write() {
                 startChapter: arcStart,
                 endChapter: arcEnd,
                 subSummaryIds: [],
-                endpoint: llmEndpoint || 'https://api.openai.com/v1/chat/completions',
+                endpoint: fallbackEndpoint,
                 apiKey: llmApiKey || '',
-                model: llmModel || 'gpt-3.5-turbo',
+                model: llmModel || fallbackModel,
             });
 
             if (result) {
@@ -473,9 +476,9 @@ ${localCustomReqs.trim() ? `## ⚠️ 本章特别要求（最高优先级，必
             // 触发 AI Agent 带有自主思考和查阅能力的流式生成
             await invoke('agent_write', {
                 projectPath,
-                endpoint: llmEndpoint || 'https://api.openai.com/v1/chat/completions',
+                endpoint: fallbackEndpoint,
                 apiKey: llmApiKey || '',
-                model: llmModel || 'gpt-3.5-turbo',
+                model: llmModel || fallbackModel,
                 systemPrompt: `你是一个顶级网文作家 AI Agent，你拥有以下工具帮助你进行写作：
 
 【可用工具】

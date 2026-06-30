@@ -7,7 +7,7 @@ use chrono::Local;
 
 use super::common::GenericResult;
 use super::outline::{load_outline, OutlineData};
-use super::llm_shared::emit_llm_error;
+use super::llm_shared::{build_chat_completion_body, emit_llm_error, normalize_chat_url};
 use super::character_state::{CharacterStateSnapshot, CharacterStateDetail, read_all_character_states, batch_save_character_states};
 
 /// 搜索知识库条目 (名称 / 描述部分匹配，按相关性排序)
@@ -373,21 +373,19 @@ pub async fn refine_knowledge_from_outline(
 
         let _ = app.emit("kb-refine-progress", format!("({}/{}) 正在提取并补全 [{}]...", cat_idx + 1, total_cats, cat_label));
 
-        let mut api_url = endpoint.trim_end_matches('/').to_string();
-        if !api_url.ends_with("/chat/completions") {
-            api_url = format!("{}/chat/completions", api_url);
-        }
+        let api_url = normalize_chat_url(&endpoint);
 
-        let body = serde_json::json!({
-            "model": model,
-            "messages": [
+        let body = build_chat_completion_body(
+            model.clone(),
+            serde_json::json!([
                 {"role": "system", "content": "你必须直接输出合法的原始 JSON 对象，禁止使用 Markdown 格式、代码围栏或 ```json 等标记包裹。"},
                 {"role": "user", "content": prompt}
-            ],
-            "temperature": 0.3,
-            "max_tokens": 4096,
-            "response_format": { "type": "json_object" }
-        });
+            ]),
+            0.3,
+            4096,
+            false,
+            Some(serde_json::json!({ "type": "json_object" })),
+        );
 
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
@@ -717,21 +715,19 @@ r#"你是专业的小说知识库管理员。请分析以下章节内容，提�
         content = if content.len() > 50000 { &content[..50000] } else { &content },
     );
 
-    let mut api_url = endpoint.trim_end_matches('/').to_string();
-    if !api_url.ends_with("/chat/completions") {
-        api_url = format!("{}/chat/completions", api_url);
-    }
+    let api_url = normalize_chat_url(&endpoint);
 
-    let body = serde_json::json!({
-        "model": model,
-        "messages": [
+    let body = build_chat_completion_body(
+        model,
+        serde_json::json!([
             {"role": "system", "content": "你必须直接输出合法的原始 JSON 对象，禁止使用 Markdown 格式、代码围栏或 ```json 等标记包裹。"},
             {"role": "user", "content": prompt}
-        ],
-        "temperature": 0.3,
-        "max_tokens": 4096,
-        "response_format": { "type": "json_object" }
-    });
+        ]),
+        0.3,
+        4096,
+        false,
+        Some(serde_json::json!({ "type": "json_object" })),
+    );
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(180))

@@ -27,6 +27,7 @@ import { listen } from '@tauri-apps/api/event'
 import { useAppStore } from '../store'
 import { cn } from '../lib/utils'
 import { showToast } from '../components/ui/ToastContainer'
+import { getFallbackEndpoint, getFallbackModel } from '../lib/llmProviders'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import './Inspiration.css'
@@ -66,7 +67,9 @@ const INSPIRATION_SYSTEM_PROMPT = `你是一个知识渊博、富有创造力的
 你的目标是成为作者大脑的延伸，不仅提供答案，更要激发灵感。`;
 
 export function Inspiration() {
-    const { projectPath, llmEndpoint, llmApiKey, llmModel, setLlmModel } = useAppStore()
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, setLlmModel } = useAppStore()
+    const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint)
+    const fallbackModel = getFallbackModel(llmProvider, llmEndpoint)
     const [sessions, setSessions] = useState<InspirationSession[]>([])
     const [currentSessionId, setCurrentSessionId] = useState<string | null>(null)
     const [messages, setMessages] = useState<ChatMessage[]>([])
@@ -172,10 +175,10 @@ export function Inspiration() {
     }, [messages])
 
     const fetchModels = async () => {
-        if (!llmEndpoint || !llmApiKey) return
+        if (!fallbackEndpoint || !llmApiKey) return
         setIsFetchingModels(true)
         try {
-            const res = await invoke<any>('fetch_models', { endpoint: llmEndpoint, apiKey: llmApiKey })
+            const res = await invoke<any>('fetch_models', { endpoint: fallbackEndpoint, apiKey: llmApiKey })
             if (res && res.models) {
                 setAvailableModels(res.models)
                 if (!llmModel && res.models.length > 0) {
@@ -191,7 +194,7 @@ export function Inspiration() {
 
     useEffect(() => {
         fetchModels()
-    }, [llmEndpoint, llmApiKey])
+    }, [fallbackEndpoint, llmApiKey])
 
     useEffect(() => {
         if (messagesContainerRef.current) {
@@ -250,9 +253,9 @@ export function Inspiration() {
         try {
             const result = await invoke<any>('agent_chat', {
                 projectPath,
-                endpoint: llmEndpoint,
+                endpoint: fallbackEndpoint,
                 apiKey: llmApiKey,
-                model: llmModel,
+                model: llmModel || fallbackModel,
                 messages: [
                     { role: 'system', content: INSPIRATION_SYSTEM_PROMPT },
                     ...newMessages.map(m => {
@@ -296,7 +299,7 @@ export function Inspiration() {
             unlistenAction()
             unlistenDone()
         }
-    }, [input, isStreaming, messages, llmEndpoint, llmApiKey, llmModel, projectPath, sessions, currentSessionId])
+    }, [input, isStreaming, messages, fallbackEndpoint, llmApiKey, llmModel, fallbackModel, projectPath, sessions, currentSessionId])
 
     return (
         <div className="h-full flex gap-4 overflow-hidden">

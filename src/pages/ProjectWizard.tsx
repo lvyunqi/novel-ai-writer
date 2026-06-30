@@ -5,6 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useAppStore } from '../store';
+import { getFallbackEndpoint, getFallbackModel } from '../lib/llmProviders';
 
 const THEME_GENERATION_PROMPT = `你是一位专业的小说策划师。请根据用户的想法，首先用富有感染力的自然语言（可使用 Markdown 排版）详细推演并描绘一个完整的小说题材方案。
 
@@ -63,7 +64,9 @@ JSON 结构如下（请严格遵循此结构，不要增减顶层字段）：
 \`\`\``;
 
 export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
-    const { llmEndpoint, llmApiKey, llmModel, setProjectPath, setActivePanel } = useAppStore();
+    const { llmProvider, llmEndpoint, llmApiKey, llmModel, setProjectPath, setActivePanel } = useAppStore();
+    const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
+    const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
 
     // Step 1: 基础配置与灵感
     const [step, setStep] = useState<1 | 2 | 3>(1);
@@ -123,9 +126,9 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
 
             // 不 await，让流式事件驱动 UI 更新
             invoke<any>('chat_stream', {
-                endpoint: llmEndpoint || 'https://api.openai.com/v1/chat/completions',
+                endpoint: fallbackEndpoint,
                 apiKey: llmApiKey,
-                model: llmModel || 'gpt-3.5-turbo',
+                model: llmModel || fallbackModel,
                 messages: [{ role: 'user', content: prompt }],
                 temperature: 0.7,
                 maxTokens: 4096,

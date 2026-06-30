@@ -4,6 +4,7 @@ import { RefreshCw, Moon, Sun, CheckCircle2, Eye, EyeOff, Wifi, WifiOff, Loader2
 import { useAppStore } from '../store';
 import { cn } from '../lib/utils';
 import { showToast } from '../components/ui/ToastContainer';
+import { getProviderPreset, LLM_PROVIDER_PRESETS, type LlmProvider } from '../lib/llmProviders';
 
 /**
  * 设置与偏好页面
@@ -13,12 +14,14 @@ export function Settings() {
     const {
         isDarkMode, setDarkMode,
         themeColor, setThemeColor,
+        llmProvider, setLlmProvider,
         llmEndpoint, setLlmEndpoint,
         llmApiKey, setLlmApiKey,
         llmModel, setLlmModel,
     } = useAppStore();
 
     // 本地编辑态
+    const [provider, setProvider] = useState<LlmProvider>(llmProvider);
     const [endpoint, setEndpoint] = useState(llmEndpoint);
     const [apiKey, setApiKey] = useState(llmApiKey);
     const [selectedModel, setSelectedModel] = useState(llmModel);
@@ -35,27 +38,41 @@ export function Settings() {
 
     // 当 store 变化时同步
     useEffect(() => {
+        setProvider(llmProvider);
         setEndpoint(llmEndpoint);
         setApiKey(llmApiKey);
         setSelectedModel(llmModel);
-    }, [llmEndpoint, llmApiKey, llmModel]);
+    }, [llmProvider, llmEndpoint, llmApiKey, llmModel]);
 
     // 自动保存：每次本地编辑态变化后 1.5 秒自动同步到 store
     const scheduleAutoSave = useCallback(() => {
         if (autoSaveRef.current) clearTimeout(autoSaveRef.current);
         autoSaveRef.current = setTimeout(() => {
+            setLlmProvider(provider);
             setLlmEndpoint(endpoint);
             setLlmApiKey(apiKey);
             setLlmModel(selectedModel);
             setAutoSaved(true);
             setTimeout(() => setAutoSaved(false), 2500);
         }, 1500);
-    }, [endpoint, apiKey, selectedModel, setLlmEndpoint, setLlmApiKey, setLlmModel]);
+    }, [provider, endpoint, apiKey, selectedModel, setLlmProvider, setLlmEndpoint, setLlmApiKey, setLlmModel]);
 
     useEffect(() => {
         scheduleAutoSave();
         return () => { if (autoSaveRef.current) clearTimeout(autoSaveRef.current); };
-    }, [endpoint, apiKey, selectedModel, scheduleAutoSave]);
+    }, [provider, endpoint, apiKey, selectedModel, scheduleAutoSave]);
+
+    const handleProviderChange = (nextProvider: LlmProvider) => {
+        const preset = getProviderPreset(nextProvider);
+        setProvider(nextProvider);
+        setModels([]);
+        if (nextProvider !== 'custom') {
+            setEndpoint(preset.endpoint);
+            if (!selectedModel || provider !== nextProvider) {
+                setSelectedModel(preset.defaultModel);
+            }
+        }
+    };
 
     const themes = [
         { id: 'blue', label: '默认蓝', colorClass: 'bg-blue-500' },
@@ -130,6 +147,29 @@ export function Settings() {
                 </h3>
 
                 <div className="space-y-6 relative z-10">
+                    <div className="space-y-3">
+                        <label className="text-sm font-medium text-muted-foreground">供应商协议</label>
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                            {Object.values(LLM_PROVIDER_PRESETS).map((preset) => (
+                                <button
+                                    key={preset.id}
+                                    onClick={() => handleProviderChange(preset.id)}
+                                    className={cn(
+                                        "text-left rounded-xl border px-4 py-3 transition-colors",
+                                        provider === preset.id
+                                            ? "border-primary bg-primary/10 text-foreground"
+                                            : "border-border/50 bg-background/40 hover:border-primary/40"
+                                    )}
+                                >
+                                    <div className="font-medium text-sm">{preset.label}</div>
+                                    <div className="text-xs text-muted-foreground mt-1 leading-relaxed">
+                                        {preset.description}
+                                    </div>
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                         <div className="space-y-2">
                             <label className="text-sm font-medium text-muted-foreground">API Endpoint</label>
@@ -137,7 +177,7 @@ export function Settings() {
                                 type="text"
                                 value={endpoint}
                                 onChange={(e) => setEndpoint(e.target.value)}
-                                placeholder="https://api.openai.com/v1"
+                                placeholder={getProviderPreset(provider).endpoint || 'https://your-openai-compatible-host'}
                                 className="w-full bg-background border border-border/50 rounded-lg px-4 py-2.5 focus:outline-none focus:ring-2 focus:ring-primary/50 transition-shadow"
                             />
                         </div>
@@ -163,6 +203,18 @@ export function Settings() {
                             </div>
                         </div>
                     </div>
+
+                    {provider === 'deepseek' && (
+                        <div className="rounded-lg border border-blue-500/20 bg-blue-500/10 px-4 py-3 text-sm text-blue-200">
+                            DeepSeek 官方 OpenAI-compatible endpoint 建议填写 https://api.deepseek.com，程序会自动补齐 /chat/completions 与 /models。
+                        </div>
+                    )}
+
+                    {provider === 'custom' && (
+                        <div className="rounded-lg border border-amber-500/20 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+                            自定义兼容端需要支持 OpenAI Chat Completions 协议、Bearer Key、/models 与 SSE 流式响应。
+                        </div>
+                    )}
 
                     <div className="space-y-2">
                         <div className="flex justify-between items-end">

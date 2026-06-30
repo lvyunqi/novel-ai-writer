@@ -8,6 +8,16 @@ use super::chapter::{list_chapters, read_chapter};
 use super::summaries::{list_summaries, read_summary};
 use super::character_state::{read_all_character_states, get_latest_character_state};
 
+/// OpenAI-compatible 服务端点的规范化结果。
+///
+/// 当前只支持 OpenAI Chat Completions 兼容协议；Anthropic native Messages API
+/// 的鉴权、路径和流式事件都不同，后续应作为独立 provider 适配器接入。
+#[derive(Debug, Clone)]
+pub struct OpenAiCompatibleEndpoint {
+    pub chat_url: String,
+    pub models_url: String,
+}
+
 /// 解析 API 错误响应并通过 `llm-error` 事件推送给前端展示
 pub fn emit_llm_error(app: &tauri::AppHandle, raw_error: &str) {
     // 尝试从错误文本中提取 JSON error.message
@@ -43,27 +53,54 @@ pub struct StreamRoundResult {
     pub tool_calls: Vec<ToolCallTracker>,
 }
 
-/// 规范化端点 URL，确保以 `/chat/completions` 结尾
-pub fn normalize_chat_url(endpoint: &str) -> String {
-    let url = endpoint.trim_end_matches('/').to_string();
-    if url.ends_with("/chat/completions") {
-        url
+/// 规范化 OpenAI-compatible 端点。
+///
+/// 支持用户填写 base URL、`/v1`、`/chat` 或完整 `/chat/completions`。
+/// DeepSeek 官方 base URL 为 `https://api.deepseek.com`，其 `/models` 与
+/// `/chat/completions` 都挂在根路径下，因此这里不会强行追加 `/v1`。
+pub fn normalize_openai_compatible_endpoint(endpoint: &str) -> OpenAiCompatibleEndpoint {
+    let raw = endpoint.trim().trim_end_matches('/').to_string();
+    let base_url = if raw.ends_with("/chat/completions") {
+        raw.trim_end_matches("/chat/completions").to_string()
+    } else if raw.ends_with("/chat") {
+        raw.trim_end_matches("/chat").to_string()
     } else {
-        let base = url.strip_suffix("/chat").unwrap_or(&url);
-        format!("{}/chat/completions", base)
+        raw
+    };
+
+    OpenAiCompatibleEndpoint {
+        chat_url: format!("{}/chat/completions", base_url),
+        models_url: format!("{}/models", base_url),
     }
 }
 
-/// 规范化端点 URL 为基础地址（去除 `/chat/completions` 或 `/chat` 后缀）
-pub fn normalize_base_url(endpoint: &str) -> String {
-    let url = endpoint.trim_end_matches('/').to_string();
-    if url.ends_with("/chat/completions") {
-        url.replace("/chat/completions", "")
-    } else if url.ends_with("/chat") {
-        url.replace("/chat", "")
-    } else {
-        url
+/// 规范化端点 URL，确保以 `/chat/completions` 结尾
+pub fn normalize_chat_url(endpoint: &str) -> String {
+    normalize_openai_compatible_endpoint(endpoint).chat_url
+}
+
+/// 构建 OpenAI-compatible 请求体，并按供应商能力决定是否附加 JSON 输出约束。
+pub fn build_chat_completion_body(
+    model: String,
+    messages: serde_json::Value,
+    temperature: f64,
+    max_tokens: u32,
+    stream: bool,
+    response_format: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": stream,
+    });
+
+    if let Some(format) = response_format {
+        body["response_format"] = format;
     }
+
+    body
 }
 
 /// 创建流式请求 HTTP 客户端（无全局超时，仅靠连接超时保护）
@@ -207,7 +244,7 @@ pub async fn send_streaming_request(
 /// 构建包含 tool_calls 数组的 assistant 消息 JSON
 pub fn build_assistant_tool_message(
     content: &str,
-    reasoning_content: &str,
+    _reasoning_content: &str,
     tool_calls: &[ToolCallTracker],
 ) -> serde_json::Value {
     let mapped: Vec<serde_json::Value> = tool_calls.iter().map(|t| {
@@ -221,15 +258,20 @@ pub fn build_assistant_tool_message(
         })
     }).collect();
 
-    let mut msg = serde_json::json!({
+    serde_json::json!({
         "role": "assistant",
         "content": if content.is_empty() { serde_json::json!("") } else { serde_json::json!(content) },
         "tool_calls": mapped
-    });
-    if !reasoning_content.is_empty() {
-        msg["reasoning_content"] = serde_json::json!(reasoning_content);
-    }
-    msg
+    })
+}
+
+/// 构建标准 tool 响应消息；严格兼容端只需要 tool_call_id 与 content。
+pub fn build_tool_result_message(tool_call_id: &str, content: String) -> serde_json::Value {
+    serde_json::json!({
+        "role": "tool",
+        "tool_call_id": tool_call_id,
+        "content": content
+    })
 }
 
 /// 构建标准 7 工具定义 JSON，通过 `think_desc` 参数化 think_out_loud 的描述

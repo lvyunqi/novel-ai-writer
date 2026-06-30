@@ -9,6 +9,7 @@ import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
+import { getFallbackEndpoint, getFallbackModel } from '../lib/llmProviders';
 import {
     listSkills, getSkill, createSkill, deleteSkill,
     importNovelToSkill, startSkillAnalysis, getAnalysisProgress, cancelSkillAnalysis,
@@ -36,7 +37,10 @@ DIMENSIONS.forEach(d => { dimNameMap[d.id] = d.name; });
 type SkillView = 'list' | 'detail' | 'import' | 'analysis';
 
 export function Skills() {
-    const { llmEndpoint, llmApiKey, llmModel } = useAppStore();
+    const { llmProvider, llmEndpoint, llmApiKey, llmModel } = useAppStore();
+    const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
+    const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
+    const effectiveModel = llmModel || fallbackModel;
 
     const [view, setView] = useState<SkillView>('list');
     const [skills, setSkills] = useState<SkillMeta[]>([]);
@@ -190,13 +194,13 @@ export function Skills() {
     // Handle start analysis
     const handleStartAnalysis = async () => {
         if (!selectedSkillId || !importResult) return;
-        if (!llmEndpoint || !llmApiKey || !llmModel) {
+        if (!fallbackEndpoint || !llmApiKey || !effectiveModel) {
             showToast('请先在设置中配置LLM API', 'error');
             return;
         }
         const result = await startSkillAnalysis(
             selectedSkillId, importResult.novel_id,
-            llmEndpoint, llmApiKey, llmModel,
+            fallbackEndpoint, llmApiKey, effectiveModel,
             importBatchSize, importWorkers, importDimensions,
             modelContext?.context
         );
@@ -217,13 +221,13 @@ export function Skills() {
 
     // Handle reanalyze from detail view
     const handleReanalyze = async (novelId: string) => {
-        if (!selectedSkillId || !llmEndpoint || !llmApiKey || !llmModel) {
+        if (!selectedSkillId || !fallbackEndpoint || !llmApiKey || !effectiveModel) {
             showToast('请先在设置中配置LLM API', 'error');
             return;
         }
         const result = await startSkillAnalysis(
             selectedSkillId, novelId,
-            llmEndpoint, llmApiKey, llmModel
+            fallbackEndpoint, llmApiKey, effectiveModel
         );
         if (result.success) {
             setView('analysis');
@@ -257,14 +261,14 @@ export function Skills() {
 
     // Auto-query model context when entering analysis config step
     useEffect(() => {
-        if (importStep === 2 && llmModel && !modelContext) {
+        if (importStep === 2 && effectiveModel && !modelContext) {
             setModelContextLoading(true);
-            queryModelContext(llmModel).then(info => {
+            queryModelContext(effectiveModel).then(info => {
                 setModelContext(info);
                 setModelContextLoading(false);
             }).catch(() => setModelContextLoading(false));
         }
-    }, [importStep, llmModel, modelContext]);
+    }, [importStep, effectiveModel, modelContext]);
 
     // Helper: calculate batch char budget from context tokens
     const calcBatchCharBudget = (contextTokens: number) => {

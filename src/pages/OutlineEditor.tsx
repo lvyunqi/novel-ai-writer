@@ -6,6 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
+import { getFallbackEndpoint, getFallbackModel } from '../lib/llmProviders';
 
 /**
  * 健壮的 JSON 数组解析器：多策略容错
@@ -90,7 +91,9 @@ interface OutlineData {
 }
 
 export function OutlineEditor() {
-    const { projectPath, llmEndpoint, llmApiKey, llmModel, setActivePanel, setPendingChapterId } = useAppStore();
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, setActivePanel, setPendingChapterId } = useAppStore();
+    const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
+    const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const [outline, setOutline] = useState<OutlineNode[]>([]);
     const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
@@ -213,9 +216,9 @@ export function OutlineEditor() {
             });
 
             const res = await invoke<any>('chat_stream', {
-                endpoint: llmEndpoint || 'https://api.openai.com/v1/chat/completions',
+                endpoint: fallbackEndpoint,
                 apiKey: llmApiKey,
-                model: llmModel || 'gpt-3.5-turbo',
+                model: llmModel || fallbackModel,
                 messages: [{ role: 'user', content: prompt }],
                 temperature: 0.7,
                 maxTokens: 2048,
@@ -270,9 +273,9 @@ export function OutlineEditor() {
             });
 
             invoke<any>('chat_stream', {
-                endpoint: llmEndpoint || 'https://api.openai.com/v1/chat/completions',
+                endpoint: fallbackEndpoint,
                 apiKey: llmApiKey,
-                model: llmModel || 'gpt-3.5-turbo',
+                model: llmModel || fallbackModel,
                 messages: [{ role: 'user', content: prompt }],
                 temperature: 0.7,
                 maxTokens: 3000,
@@ -423,9 +426,9 @@ ${previousSummariesContext ? `前序章节回顾：\n${previousSummariesContext}
                     });
 
                     invoke<any>('chat_stream', {
-                        endpoint: llmEndpoint || 'https://api.openai.com/v1/chat/completions',
+                        endpoint: fallbackEndpoint,
                         apiKey: llmApiKey,
-                        model: llmModel || 'gpt-3.5-turbo',
+                        model: llmModel || fallbackModel,
                         messages: [
                             { role: 'system', content: '你是一个小说策划助手。你必须直接输出合法的原始 JSON 数组，禁止使用 Markdown 格式、代码围栏或任何非 JSON 文字。' },
                             { role: 'user', content: prompt }
@@ -532,9 +535,9 @@ ${chapterList}
                     });
 
                     invoke<any>('chat_stream', {
-                        endpoint: llmEndpoint || 'https://api.openai.com/v1/chat/completions',
+                        endpoint: fallbackEndpoint,
                         apiKey: llmApiKey,
-                        model: llmModel || 'gpt-3.5-turbo',
+                        model: llmModel || fallbackModel,
                         messages: [
                             { role: 'system', content: '你是一个小说命名助手。你必须直接输出合法的原始 JSON 数组，禁止使用 Markdown 格式、代码围栏或任何非 JSON 文字。' },
                             { role: 'user', content: prompt }

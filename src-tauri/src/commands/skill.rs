@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use tauri::Manager;
 
 use super::common::GenericResult;
-use super::llm_shared::normalize_chat_url;
+use super::llm_shared::{build_chat_completion_body, normalize_chat_url};
 
 // ============================================================
 // Data Models
@@ -1616,17 +1616,17 @@ pub async fn start_skill_analysis(
                     }
 
                     // Streaming LLM call for ALL dimensions
-                    let body = serde_json::json!({
-                        "model": model,
-                        "messages": [
+                    let body = build_chat_completion_body(
+                        model.clone(),
+                        serde_json::json!([
                             {"role": "system", "content": unified_prompt},
                             {"role": "user", "content": format!("请分析以下章节内容（第{}章 到 第{}章，共{}章），以json格式输出：\n{}", start_ch, end_ch, ch_count, chapters_text)}
-                        ],
-                        "temperature": 0.3,
-                        "max_tokens": 8192,
-                        "stream": true,
-                        "response_format": {"type": "json_object"}
-                    });
+                        ]),
+                        0.3,
+                        8192,
+                        true,
+                        Some(serde_json::json!({"type": "json_object"})),
+                    );
 
                     // Call LLM with retry + streaming
                     let mut accumulated_content = String::new();
@@ -1953,16 +1953,17 @@ pub async fn start_skill_analysis(
                 let patterns_json = serde_json::to_string(&all_patterns).unwrap_or_default();
                 let synthesis_prompt = PROMPT_SYNTHESIS.replace("{dimension}", &dim_name);
 
-                let body = serde_json::json!({
-                    "model": model,
-                    "messages": [
+                let body = build_chat_completion_body(
+                    model.clone(),
+                    serde_json::json!([
                         {"role": "system", "content": synthesis_prompt},
                         {"role": "user", "content": format!("请合并以下写作模式分析结果，以json格式输出：\n{}", patterns_json)}
-                    ],
-                    "temperature": 0.3,
-                    "max_tokens": 4096,
-                    "response_format": {"type": "json_object"}
-                });
+                    ]),
+                    0.3,
+                    4096,
+                    false,
+                    Some(serde_json::json!({"type": "json_object"})),
+                );
 
                 let resp = tokio::time::timeout(
                     std::time::Duration::from_secs(120),
@@ -2063,16 +2064,17 @@ pub async fn start_skill_analysis(
             .collect();
 
         let summary_text = all_entries_summary.join("\n");
-        let summary_body = serde_json::json!({
-            "model": model,
-            "messages": [
+        let summary_body = build_chat_completion_body(
+            model,
+            serde_json::json!([
                 {"role": "system", "content": PROMPT_STYLE_SUMMARY},
                 {"role": "user", "content": format!("请根据以下分析数据生成整体风格概述，以json格式输出：\n{}", summary_text)}
-            ],
-            "temperature": 0.3,
-            "max_tokens": 2048,
-            "response_format": {"type": "json_object"}
-        });
+            ]),
+            0.3,
+            2048,
+            false,
+            Some(serde_json::json!({"type": "json_object"})),
+        );
 
         let style_summary = match tokio::time::timeout(
             std::time::Duration::from_secs(120),

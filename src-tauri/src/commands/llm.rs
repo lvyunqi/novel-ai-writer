@@ -2,7 +2,10 @@ use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 
 use super::common::GenericResult;
-use super::llm_shared::{normalize_chat_url, normalize_base_url, build_streaming_client, send_streaming_request};
+use super::llm_shared::{
+    build_chat_completion_body, build_streaming_client, normalize_chat_url,
+    normalize_openai_compatible_endpoint, send_streaming_request,
+};
 
 /// 获取可用模型列表的结果
 #[derive(Serialize, Deserialize, Debug)]
@@ -22,12 +25,11 @@ pub struct ChatMessage {
 /// 获取可用模型列表
 #[tauri::command]
 pub async fn fetch_models(endpoint: String, api_key: String) -> Result<FetchModelsResult, String> {
-    let base = normalize_base_url(&endpoint);
-    let url = format!("{}/models", base);
+    let endpoint = normalize_openai_compatible_endpoint(&endpoint);
     let client = reqwest::Client::new();
 
     match client
-        .get(&url)
+        .get(&endpoint.models_url)
         .header("Authorization", format!("Bearer {}", api_key))
         .send()
         .await
@@ -82,13 +84,14 @@ pub async fn chat_stream(
     let api_url = normalize_chat_url(&endpoint);
     eprintln!("[chat_stream] URL={}, model={}", api_url, model);
 
-    let body = serde_json::json!({
-        "model": model,
-        "messages": messages,
-        "temperature": temperature.unwrap_or(0.7),
-        "max_tokens": max_tokens.unwrap_or(4096),
-        "stream": true
-    });
+    let body = build_chat_completion_body(
+        model,
+        serde_json::json!(messages),
+        temperature.unwrap_or(0.7),
+        max_tokens.unwrap_or(4096),
+        true,
+        None,
+    );
 
     let client = build_streaming_client()?;
 

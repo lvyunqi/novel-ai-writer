@@ -16,6 +16,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { useAppStore } from '../store'
 import { cn } from '../lib/utils'
+import { getFallbackEndpoint, getFallbackModel } from '../lib/llmProviders'
 
 interface TieredSummary {
     id: string
@@ -37,7 +38,9 @@ interface OutlineNode {
 }
 
 export default function Summaries() {
-    const { projectPath, llmEndpoint, llmApiKey, llmModel } = useAppStore()
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel } = useAppStore()
+    const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint)
+    const fallbackModel = getFallbackModel(llmProvider, llmEndpoint)
     const [summaries, setSummaries] = useState<TieredSummary[]>([])
     const [outline, setOutline] = useState<OutlineNode[]>([])
     const [loading, setLoading] = useState(true)
@@ -156,9 +159,9 @@ export default function Summaries() {
                         startChapter: start,
                         endChapter: end,
                         subSummaryIds: [],
-                        endpoint: llmEndpoint,
+                        endpoint: fallbackEndpoint,
                         apiKey: llmApiKey,
-                        model: llmModel
+                        model: llmModel || fallbackModel
                     })
                     // 重新加载并更新局部数据缓存
                     const updated = await invoke<TieredSummary[]>('list_summaries', { projectPath })
@@ -183,9 +186,9 @@ export default function Summaries() {
                         startChapter: 1,
                         endChapter: chapters.length,
                         subSummaryIds: t1Ids,
-                        endpoint: llmEndpoint,
+                        endpoint: fallbackEndpoint,
                         apiKey: llmApiKey,
-                        model: llmModel
+                        model: llmModel || fallbackModel
                     })
                     const updated = await invoke<TieredSummary[]>('list_summaries', { projectPath })
                     currentSummaries = updated
@@ -209,9 +212,9 @@ export default function Summaries() {
                         startChapter: 1,
                         endChapter: chapters.length,
                         subSummaryIds: t2Ids,
-                        endpoint: llmEndpoint,
+                        endpoint: fallbackEndpoint,
                         apiKey: llmApiKey,
-                        model: llmModel
+                        model: llmModel || fallbackModel
                     })
                     const updated = await invoke<TieredSummary[]>('list_summaries', { projectPath })
                     currentSummaries = updated
