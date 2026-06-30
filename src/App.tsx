@@ -13,6 +13,7 @@ import { WritingProgress } from './pages/WritingProgress'
 import Summaries from './pages/Summaries'
 import { Inspiration } from './pages/Inspiration'
 import { About } from './pages/About'
+import { Skills } from './pages/Skills'
 import { message } from '@tauri-apps/plugin-dialog'
 import { exit } from '@tauri-apps/plugin-process'
 
@@ -81,6 +82,7 @@ function App() {
           {activePanel === 'summaries' && <Summaries />}
           {activePanel === 'inspiration' && <Inspiration />}
           {activePanel === 'settings' && <Settings />}
+          {activePanel === 'skills' && <Skills />}
           {activePanel === 'about' && <About />}
         </motion.div>
       </AnimatePresence>

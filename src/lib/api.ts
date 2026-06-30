@@ -198,3 +198,307 @@ export async function saveCharacterState(projectPath: string, stateJson: string)
         return { success: false, error: String(error) };
     }
 }
+
+// ---- 写作技能相关接口 ----
+
+export interface SourceNovel {
+    id: string;
+    title: string;
+    author: string;
+    total_chapters: number;
+    imported_at: string;
+}
+
+export interface AnalysisDimension {
+    id: string;
+    name: string;
+    prompt_template: string;
+    weight: number;
+}
+
+export interface AnalysisConfig {
+    batch_size: number;
+    max_parallel_workers: number;
+    analysis_dimensions: AnalysisDimension[];
+}
+
+export interface SkillMeta {
+    id: string;
+    name: string;
+    description: string;
+    source_novels: SourceNovel[];
+    created_at: string;
+    updated_at: string;
+    status: string;
+    analysis_config: AnalysisConfig;
+    dimensions: string[];
+    tags: string[];
+    capability_scores: Record<string, number>;
+}
+
+export interface ExemplaryPassage {
+    text: string;
+    chapter: number;
+    context: string;
+    technique_notes: string;
+}
+
+export interface SkillKBEntry {
+    id: string;
+    category: string;
+    name: string;
+    description: string;
+    exemplary_passages: ExemplaryPassage[];
+    source_novel_id: string;
+    source_chapters: number[];
+    dimension: string;
+    tags: string[];
+    quality_score: number;
+    created_at: string;
+}
+
+export interface SkillIndex {
+    id: string;
+    name: string;
+    description: string;
+    entry_ids: string[];
+    auto_tags: string[];
+}
+
+export interface ImportResult {
+    success: boolean;
+    novel_id: string;
+    total_chapters: number;
+    first_chapter_title: string;
+    last_chapter_title: string;
+    error?: string;
+}
+
+export interface AnalysisProgress {
+    total_tasks: number;
+    completed_tasks: number;
+    failed_tasks: number;
+    current_workers: { id: number; dimension: string; batch_range: string; status: string; generated_chars: number; retry_count: number; error_message: string }[];
+    discovered_techniques: number;
+    latest_technique: string;
+    phase: string;
+    phase_detail: string;
+}
+
+/** 列出所有技能 */
+export async function listSkills(): Promise<SkillMeta[]> {
+    try {
+        return await invoke<SkillMeta[]>('list_skills');
+    } catch (error) {
+        console.error('List skills error:', error);
+        return [];
+    }
+}
+
+/** 获取单个技能 */
+export async function getSkill(skillId: string): Promise<SkillMeta | null> {
+    try {
+        return await invoke<SkillMeta>('get_skill', { skillId });
+    } catch (error) {
+        console.error('Get skill error:', error);
+        return null;
+    }
+}
+
+/** 创建新技能 */
+export async function createSkill(name: string, description: string, tags?: string[]): Promise<SkillMeta | null> {
+    try {
+        return await invoke<SkillMeta>('create_skill', { name, description, tags });
+    } catch (error) {
+        console.error('Create skill error:', error);
+        return null;
+    }
+}
+
+/** 更新技能元数据 */
+export async function updateSkill(skillId: string, name?: string, description?: string, tags?: string[]): Promise<SkillMeta | null> {
+    try {
+        return await invoke<SkillMeta>('update_skill', { skillId, name, description, tags });
+    } catch (error) {
+        console.error('Update skill error:', error);
+        return null;
+    }
+}
+
+/** 删除技能 */
+export async function deleteSkill(skillId: string): Promise<GenericResult> {
+    try {
+        return await invoke<GenericResult>('delete_skill', { skillId });
+    } catch (error) {
+        return { success: false, error: String(error) };
+    }
+}
+
+/** 预览小说章节解析 */
+export async function previewNovelChapters(filePath: string, chapterPattern?: string): Promise<Record<string, unknown> | null> {
+    try {
+        return await invoke<Record<string, unknown>>('preview_novel_chapters', { filePath, chapterPattern });
+    } catch (error) {
+        console.error('Preview novel chapters error:', error);
+        return null;
+    }
+}
+
+/** 导入小说到技能 */
+export async function importNovelToSkill(
+    skillId: string,
+    filePath: string,
+    title: string,
+    author: string,
+    chapterPattern?: string
+): Promise<ImportResult> {
+    try {
+        return await invoke<ImportResult>('import_novel_to_skill', { skillId, filePath, title, author, chapterPattern });
+    } catch (error) {
+        return { success: false, novel_id: '', total_chapters: 0, first_chapter_title: '', last_chapter_title: '', error: String(error) };
+    }
+}
+
+/** 启动技能分析 */
+export async function startSkillAnalysis(
+    skillId: string,
+    novelId: string,
+    endpoint: string,
+    apiKey: string,
+    model: string,
+    batchSize?: number,
+    maxWorkers?: number,
+    dimensions?: string[],
+    contextLength?: number
+): Promise<GenericResult> {
+    try {
+        return await invoke<GenericResult>('start_skill_analysis', { skillId, novelId, batchSize, maxWorkers, dimensions, endpoint, apiKey, model, contextLength });
+    } catch (error) {
+        return { success: false, error: String(error) };
+    }
+}
+
+export interface ModelContextInfo {
+    context: number;
+    output: number;
+    model_name: string;
+    model_id: string;
+    provider: string;
+}
+
+/** 查询模型上下文窗口信息 (from models.dev) */
+export async function queryModelContext(model: string): Promise<ModelContextInfo | null> {
+    try {
+        return await invoke<ModelContextInfo>('query_model_context', { model });
+    } catch (error) {
+        console.error('Query model context error:', error);
+        return null;
+    }
+}
+
+/** 获取分析进度 */
+export async function getAnalysisProgress(skillId: string): Promise<AnalysisProgress> {
+    try {
+        return await invoke<AnalysisProgress>('get_analysis_progress', { skillId });
+    } catch (error) {
+        return { total_tasks: 0, completed_tasks: 0, failed_tasks: 0, current_workers: [], discovered_techniques: 0, latest_technique: '', phase: 'idle', phase_detail: '' };
+    }
+}
+
+/** 取消分析 */
+export async function cancelSkillAnalysis(skillId: string): Promise<GenericResult> {
+    try {
+        return await invoke<GenericResult>('cancel_skill_analysis', { skillId });
+    } catch (error) {
+        return { success: false, error: String(error) };
+    }
+}
+
+/** 列出技能KB条目 */
+export async function listSkillKBEntries(skillId: string, category?: string): Promise<SkillKBEntry[]> {
+    try {
+        return await invoke<SkillKBEntry[]>('list_skill_kb_entries', { skillId, category });
+    } catch (error) {
+        console.error('List skill KB entries error:', error);
+        return [];
+    }
+}
+
+/** 搜索技能KB */
+export async function searchSkillKB(skillId: string, query: string, category?: string): Promise<SkillKBEntry[]> {
+    try {
+        return await invoke<SkillKBEntry[]>('search_skill_kb', { skillId, query, category });
+    } catch (error) {
+        console.error('Search skill KB error:', error);
+        return [];
+    }
+}
+
+/** 新增技能KB条目 */
+export async function addSkillKBEntry(
+    skillId: string,
+    category: string,
+    name: string,
+    description: string,
+    dimension: string,
+    tags?: string[]
+): Promise<SkillKBEntry | null> {
+    try {
+        return await invoke<SkillKBEntry>('add_skill_kb_entry', { skillId, category, name, description, dimension, tags });
+    } catch (error) {
+        console.error('Add skill KB entry error:', error);
+        return null;
+    }
+}
+
+/** 更新技能KB条目 */
+export async function updateSkillKBEntry(
+    skillId: string,
+    entryId: string,
+    category: string,
+    name?: string,
+    description?: string,
+    tags?: string[],
+    qualityScore?: number
+): Promise<GenericResult> {
+    try {
+        return await invoke<GenericResult>('update_skill_kb_entry', { skillId, entryId, category, name, description, tags, qualityScore });
+    } catch (error) {
+        return { success: false, error: String(error) };
+    }
+}
+
+/** 删除技能KB条目 */
+export async function deleteSkillKBEntry(skillId: string, entryId: string, category: string): Promise<GenericResult> {
+    try {
+        return await invoke<GenericResult>('delete_skill_kb_entry', { skillId, entryId, category });
+    } catch (error) {
+        return { success: false, error: String(error) };
+    }
+}
+
+/** 列出技能索引 */
+export async function listSkillIndexes(skillId: string): Promise<SkillIndex[]> {
+    try {
+        return await invoke<SkillIndex[]>('list_skill_indexes', { skillId });
+    } catch (error) {
+        console.error('List skill indexes error:', error);
+        return [];
+    }
+}
+
+/** 创建技能索引 */
+export async function createSkillIndex(
+    skillId: string,
+    name: string,
+    description: string,
+    entryIds: string[],
+    autoTags?: string[]
+): Promise<SkillIndex | null> {
+    try {
+        return await invoke<SkillIndex>('create_skill_index', { skillId, name, description, entryIds, autoTags });
+    } catch (error) {
+        console.error('Create skill index error:', error);
+        return null;
+    }
+}

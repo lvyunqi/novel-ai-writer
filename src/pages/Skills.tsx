@@ -1,0 +1,1166 @@
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { motion, AnimatePresence } from 'framer-motion';
+import {
+    Brain, Plus, Search, Trash2, Upload, Play, Square, ChevronLeft,
+    ChevronRight, BookOpen, FileText, Loader2,
+    RefreshCw, Check, AlertCircle
+} from 'lucide-react';
+import { listen } from '@tauri-apps/api/event';
+import { open } from '@tauri-apps/plugin-dialog';
+import { useAppStore } from '../store';
+import { showToast } from '../components/ui/ToastContainer';
+import {
+    listSkills, getSkill, createSkill, deleteSkill,
+    importNovelToSkill, startSkillAnalysis, getAnalysisProgress, cancelSkillAnalysis,
+    listSkillKBEntries, deleteSkillKBEntry, previewNovelChapters, queryModelContext,
+    type SkillMeta, type SkillKBEntry, type AnalysisProgress, type ImportResult, type ModelContextInfo
+} from '../lib/api';
+
+// Dimension metadata
+const DIMENSIONS = [
+    { id: 'narrative_voice', name: '叙事语气', color: 'text-blue-400' },
+    { id: 'character_description', name: '角色刻画', color: 'text-pink-400' },
+    { id: 'dialogue_style', name: '对话风格', color: 'text-green-400' },
+    { id: 'scene_setting', name: '场景构建', color: 'text-emerald-400' },
+    { id: 'pacing_rhythm', name: '节奏把控', color: 'text-yellow-400' },
+    { id: 'emotional_rendering', name: '情感渲染', color: 'text-rose-400' },
+    { id: 'action_combat', name: '动作/战斗', color: 'text-orange-400' },
+    { id: 'foreshadowing', name: '伏笔技巧', color: 'text-purple-400' },
+    { id: 'transition_technique', name: '转场手法', color: 'text-cyan-400' },
+    { id: 'thematic_expression', name: '主题表达', color: 'text-indigo-400' },
+];
+
+const dimNameMap: Record<string, string> = {};
+DIMENSIONS.forEach(d => { dimNameMap[d.id] = d.name; });
+
+type SkillView = 'list' | 'detail' | 'import' | 'analysis';
+
+export function Skills() {
+    const { llmEndpoint, llmApiKey, llmModel } = useAppStore();
+
+    const [view, setView] = useState<SkillView>('list');
+    const [skills, setSkills] = useState<SkillMeta[]>([]);
+    const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
+    const [selectedSkill, setSelectedSkill] = useState<SkillMeta | null>(null);
+    const [loading, setLoading] = useState(false);
+    const [searchQuery, setSearchQuery] = useState('');
+
+    // KB browsing state
+    const [kbEntries, setKbEntries] = useState<SkillKBEntry[]>([]);
+    const [kbCategory, setKbCategory] = useState<string | null>(null);
+    const [expandedEntryId, setExpandedEntryId] = useState<string | null>(null);
+
+    // Import wizard state
+    const [importStep, setImportStep] = useState(0);
+    const [importFilePath, setImportFilePath] = useState('');
+    const [importTitle, setImportTitle] = useState('');
+    const [importAuthor, setImportAuthor] = useState('');
+    const [importPattern, setImportPattern] = useState('');
+    const [importResult, setImportResult] = useState<ImportResult | null>(null);
+    const [importBatchSize, setImportBatchSize] = useState(15);
+    const [importWorkers, setImportWorkers] = useState(3);
+    const [importDimensions, setImportDimensions] = useState<string[]>(DIMENSIONS.map(d => d.id));
+    const [importing, setImporting] = useState(false);
+    const [previewData, setPreviewData] = useState<Record<string, unknown> | null>(null);
+    const [previewing, setPreviewing] = useState(false);
+
+    // Model context info (from models.dev)
+    const [modelContext, setModelContext] = useState<ModelContextInfo | null>(null);
+    const [modelContextLoading, setModelContextLoading] = useState(false);
+
+    // Analysis state
+    const [analysisProgress, setAnalysisProgress] = useState<AnalysisProgress | null>(null);
+    const progressTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+    // Create dialog
+    const [showCreateDialog, setShowCreateDialog] = useState(false);
+    const [newName, setNewName] = useState('');
+    const [newDesc, setNewDesc] = useState('');
+    const [newTags, setNewTags] = useState('');
+
+    // Load skills list
+    const loadSkills = useCallback(async () => {
+        setLoading(true);
+        const result = await listSkills();
+        setSkills(result);
+        setLoading(false);
+    }, []);
+
+    useEffect(() => { loadSkills(); }, [loadSkills]);
+
+    // Load skill details
+    const loadSkillDetail = useCallback(async (skillId: string) => {
+        const skill = await getSkill(skillId);
+        if (skill) {
+            setSelectedSkill(skill);
+            setSelectedSkillId(skillId);
+            const entries = await listSkillKBEntries(skillId);
+            setKbEntries(entries);
+        }
+    }, []);
+
+    // Listen to analysis progress events
+    useEffect(() => {
+        let unlisten: (() => void) | null = null;
+        (async () => {
+            unlisten = await listen<string>('skill-analysis-progress', (event) => {
+                try {
+                    const progress = JSON.parse(event.payload) as AnalysisProgress;
+                    setAnalysisProgress(progress);
+                } catch { /* ignore */ }
+            });
+        })();
+        return () => { if (unlisten) unlisten(); };
+    }, []);
+
+    // Listen to analysis done event
+    useEffect(() => {
+        let unlisten: (() => void) | null = null;
+        (async () => {
+            unlisten = await listen<string>('skill-analysis-done', () => {
+                showToast('分析完成！', 'success');
+                if (selectedSkillId) loadSkillDetail(selectedSkillId);
+                loadSkills();
+            });
+        })();
+        return () => { if (unlisten) unlisten(); };
+    }, [selectedSkillId, loadSkillDetail, loadSkills]);
+
+    // Handle create
+    const handleCreate = async () => {
+        if (!newName.trim()) return;
+        const tags = newTags.split(/[,，]/).map(t => t.trim()).filter(Boolean);
+        const skill = await createSkill(newName.trim(), newDesc.trim(), tags);
+        if (skill) {
+            showToast('技能创建成功', 'success');
+            setShowCreateDialog(false);
+            setNewName(''); setNewDesc(''); setNewTags('');
+            await loadSkills();
+            setSelectedSkillId(skill.id);
+            setSelectedSkill(skill);
+            setView('detail');
+        }
+    };
+
+    // Handle delete
+    const handleDelete = async (skillId: string) => {
+        if (!confirm('确定要删除这个技能吗？所有数据将丢失。')) return;
+        const result = await deleteSkill(skillId);
+        if (result.success) {
+            showToast('技能已删除', 'success');
+            setView('list');
+            setSelectedSkillId(null);
+            setSelectedSkill(null);
+            loadSkills();
+        }
+    };
+
+    // Handle import file selection
+    const handleSelectFile = async () => {
+        const path = await open({
+            filters: [{ name: '文本文件', extensions: ['txt'] }],
+            multiple: false,
+        });
+        if (path && typeof path === 'string') {
+            setImportFilePath(path);
+            // Try to extract title from filename
+            const fname = path.split(/[/\\]/).pop()?.replace('.txt', '') || '';
+            if (!importTitle) setImportTitle(fname);
+        }
+    };
+
+    // Handle import
+    const handleImport = async () => {
+        if (!selectedSkillId || !importFilePath) return;
+        setImporting(true);
+        const result = await importNovelToSkill(
+            selectedSkillId, importFilePath, importTitle, importAuthor, importPattern || undefined
+        );
+        setImporting(false);
+        if (result.success) {
+            setImportResult(result);
+            setImportStep(2);
+            showToast(`导入成功！共 ${result.total_chapters} 章`, 'success');
+            loadSkillDetail(selectedSkillId);
+        } else {
+            showToast(`导入失败: ${result.error}`, 'error');
+        }
+    };
+
+    // Handle start analysis
+    const handleStartAnalysis = async () => {
+        if (!selectedSkillId || !importResult) return;
+        if (!llmEndpoint || !llmApiKey || !llmModel) {
+            showToast('请先在设置中配置LLM API', 'error');
+            return;
+        }
+        const result = await startSkillAnalysis(
+            selectedSkillId, importResult.novel_id,
+            llmEndpoint, llmApiKey, llmModel,
+            importBatchSize, importWorkers, importDimensions,
+            modelContext?.context
+        );
+        if (result.success) {
+            setView('analysis');
+            showToast('分析已启动', 'success');
+        } else {
+            showToast(`启动失败: ${result.error}`, 'error');
+        }
+    };
+
+    // Handle cancel analysis
+    const handleCancelAnalysis = async () => {
+        if (!selectedSkillId) return;
+        await cancelSkillAnalysis(selectedSkillId);
+        showToast('正在取消分析...', 'info');
+    };
+
+    // Handle reanalyze from detail view
+    const handleReanalyze = async (novelId: string) => {
+        if (!selectedSkillId || !llmEndpoint || !llmApiKey || !llmModel) {
+            showToast('请先在设置中配置LLM API', 'error');
+            return;
+        }
+        const result = await startSkillAnalysis(
+            selectedSkillId, novelId,
+            llmEndpoint, llmApiKey, llmModel
+        );
+        if (result.success) {
+            setView('analysis');
+            showToast('重新分析已启动', 'success');
+        }
+    };
+
+    // Poll progress when in analysis view
+    useEffect(() => {
+        if (view === 'analysis' && selectedSkillId) {
+            const poll = async () => {
+                const p = await getAnalysisProgress(selectedSkillId);
+                setAnalysisProgress(p);
+                if (p.phase === 'done' || p.phase === 'error' || p.phase === 'cancelled') {
+                    if (progressTimerRef.current) {
+                        clearInterval(progressTimerRef.current);
+                        progressTimerRef.current = null;
+                    }
+                }
+            };
+            poll();
+            progressTimerRef.current = setInterval(poll, 3000);
+            return () => {
+                if (progressTimerRef.current) {
+                    clearInterval(progressTimerRef.current);
+                    progressTimerRef.current = null;
+                }
+            };
+        }
+    }, [view, selectedSkillId]);
+
+    // Auto-query model context when entering analysis config step
+    useEffect(() => {
+        if (importStep === 2 && llmModel && !modelContext) {
+            setModelContextLoading(true);
+            queryModelContext(llmModel).then(info => {
+                setModelContext(info);
+                setModelContextLoading(false);
+            }).catch(() => setModelContextLoading(false));
+        }
+    }, [importStep, llmModel, modelContext]);
+
+    // Helper: calculate batch char budget from context tokens
+    const calcBatchCharBudget = (contextTokens: number) => {
+        const tokensForText = contextTokens / 2;
+        const chars = Math.floor(tokensForText / 1.5);
+        return Math.max(10000, Math.min(200000, chars));
+    };
+
+    // Helper: estimate batch count based on model context
+    const estimateBatchCount = () => {
+        if (!importResult) return 0;
+        if (!previewData) return Math.ceil(importResult.total_chapters / importBatchSize);
+        const totalChars = (previewData as Record<string, unknown>).total_chars as number || 0;
+        const avgCharsPerChapter = importResult.total_chapters > 0 ? totalChars / importResult.total_chapters : 3000;
+        const budget = modelContext ? calcBatchCharBudget(modelContext.context) : 60000;
+        // Estimate how many chapters fit per batch
+        const chaptersPerBatch = Math.max(1, Math.min(importBatchSize, Math.floor(budget / avgCharsPerChapter)));
+        return Math.ceil(importResult.total_chapters / chaptersPerBatch);
+    };
+
+    // Filter skills by search
+    const filteredSkills = skills.filter(s =>
+        !searchQuery || s.name.toLowerCase().includes(searchQuery.toLowerCase())
+        || s.tags.some(t => t.toLowerCase().includes(searchQuery.toLowerCase()))
+    );
+
+    // Status badge
+    const StatusBadge = ({ status }: { status: string }) => {
+        const config: Record<string, { color: string; label: string }> = {
+            draft: { color: 'bg-gray-500/20 text-gray-400', label: '草稿' },
+            analyzing: { color: 'bg-yellow-500/20 text-yellow-400', label: '分析中' },
+            ready: { color: 'bg-green-500/20 text-green-400', label: '就绪' },
+            error: { color: 'bg-red-500/20 text-red-400', label: '错误' },
+        };
+        const c = config[status] || config.draft;
+        return <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${c.color}`}>{c.label}</span>;
+    };
+
+    // ===================== VIEWS =====================
+
+    // === List View ===
+    const renderListView = () => (
+        <div className="h-full flex flex-col">
+            {/* Header */}
+            <div className="flex items-center justify-between p-6 pb-4">
+                <div>
+                    <h1 className="text-2xl font-bold">写作技能</h1>
+                    <p className="text-sm text-muted-foreground mt-1">导入优秀小说 → AI分析写作风格 → 生成可复用的写作技巧</p>
+                </div>
+                <button
+                    onClick={() => setShowCreateDialog(true)}
+                    className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
+                >
+                    <Plus className="w-4 h-4" /> 创建技能
+                </button>
+            </div>
+
+            {/* Search */}
+            <div className="px-6 pb-4">
+                <div className="relative">
+                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+                    <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={e => setSearchQuery(e.target.value)}
+                        placeholder="搜索技能..."
+                        className="w-full pl-10 pr-4 py-2 bg-muted/50 border border-border/50 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                    />
+                </div>
+            </div>
+
+            {/* Grid */}
+            <div className="flex-1 overflow-y-auto px-6 pb-6">
+                {loading ? (
+                    <div className="flex items-center justify-center h-40">
+                        <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
+                    </div>
+                ) : filteredSkills.length === 0 ? (
+                    <div className="flex flex-col items-center justify-center h-40 text-muted-foreground">
+                        <Brain className="w-12 h-12 mb-3 opacity-30" />
+                        <p>暂无技能，点击"创建技能"开始</p>
+                    </div>
+                ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                        {filteredSkills.map(skill => (
+                            <motion.div
+                                key={skill.id}
+                                initial={{ opacity: 0, y: 10 }}
+                                animate={{ opacity: 1, y: 0 }}
+                                className="glass-panel border border-border/50 rounded-xl p-5 cursor-pointer hover:border-primary/30 transition-all group"
+                                onClick={() => {
+                                    loadSkillDetail(skill.id);
+                                    setView('detail');
+                                }}
+                            >
+                                <div className="flex items-start justify-between mb-3">
+                                    <div className="flex items-center gap-2">
+                                        <Brain className="w-5 h-5 text-primary" />
+                                        <h3 className="font-semibold truncate">{skill.name}</h3>
+                                    </div>
+                                    <StatusBadge status={skill.status} />
+                                </div>
+                                <p className="text-sm text-muted-foreground line-clamp-2 mb-3">{skill.description || '暂无描述'}</p>
+                                <div className="flex items-center gap-3 text-xs text-muted-foreground">
+                                    <span className="flex items-center gap-1">
+                                        <BookOpen className="w-3 h-3" />
+                                        {skill.source_novels.length} 部小说
+                                    </span>
+                                    <span className="flex items-center gap-1">
+                                        <FileText className="w-3 h-3" />
+                                        {skill.dimensions.length} 维度
+                                    </span>
+                                </div>
+                                {skill.tags.length > 0 && (
+                                    <div className="flex flex-wrap gap-1 mt-3">
+                                        {skill.tags.slice(0, 3).map(tag => (
+                                            <span key={tag} className="px-2 py-0.5 bg-primary/10 text-primary rounded text-xs">{tag}</span>
+                                        ))}
+                                    </div>
+                                )}
+                                {/* Mini capability bars */}
+                                {Object.keys(skill.capability_scores).length > 0 && (
+                                    <div className="mt-3 flex gap-0.5">
+                                        {DIMENSIONS.map(dim => {
+                                            const score = skill.capability_scores[dim.id] || 0;
+                                            return (
+                                                <div key={dim.id} className="flex-1 h-1.5 bg-muted/30 rounded-full overflow-hidden" title={`${dim.name}: ${Math.round(score * 100)}%`}>
+                                                    <div className="h-full bg-primary/60 rounded-full" style={{ width: `${score * 100}%` }} />
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                )}
+                            </motion.div>
+                        ))}
+                    </div>
+                )}
+            </div>
+
+            {/* Create Dialog */}
+            <AnimatePresence>
+                {showCreateDialog && (
+                    <motion.div
+                        initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+                        className="fixed inset-0 bg-black/50 flex items-center justify-center z-50"
+                        onClick={() => setShowCreateDialog(false)}
+                    >
+                        <motion.div
+                            initial={{ scale: 0.95, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.95, opacity: 0 }}
+                            className="glass-panel border border-border/50 rounded-2xl p-6 w-full max-w-md"
+                            onClick={e => e.stopPropagation()}
+                        >
+                            <h2 className="text-lg font-semibold mb-4">创建新技能</h2>
+                            <div className="space-y-4">
+                                <div>
+                                    <label className="text-sm text-muted-foreground mb-1 block">名称 *</label>
+                                    <input
+                                        type="text" value={newName} onChange={e => setNewName(e.target.value)}
+                                        placeholder="如：金庸武侠风格"
+                                        className="w-full px-3 py-2 bg-muted/50 border border-border/50 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="text-sm text-muted-foreground mb-1 block">描述</label>
+                                    <textarea
+                                        value={newDesc} onChange={e => setNewDesc(e.target.value)}
+                                        placeholder="描述这个技能的目标风格..."
+                                        rows={3}
+                                        className="w-full px-3 py-2 bg-muted/50 border border-border/50 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="text-sm text-muted-foreground mb-1 block">标签（逗号分隔）</label>
+                                    <input
+                                        type="text" value={newTags} onChange={e => setNewTags(e.target.value)}
+                                        placeholder="武侠, 古风, 动作"
+                                        className="w-full px-3 py-2 bg-muted/50 border border-border/50 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                                    />
+                                </div>
+                            </div>
+                            <div className="flex justify-end gap-3 mt-6">
+                                <button onClick={() => setShowCreateDialog(false)} className="px-4 py-2 text-sm text-muted-foreground hover:text-foreground transition-colors">取消</button>
+                                <button onClick={handleCreate} disabled={!newName.trim()} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90 transition-colors disabled:opacity-50">创建</button>
+                            </div>
+                        </motion.div>
+                    </motion.div>
+                )}
+            </AnimatePresence>
+        </div>
+    );
+
+    // === Detail View ===
+    const renderDetailView = () => {
+        if (!selectedSkill) return null;
+        const filteredEntries = kbCategory
+            ? kbEntries.filter(e => e.category === kbCategory)
+            : kbEntries;
+
+        return (
+            <div className="h-full flex flex-col">
+                {/* Header */}
+                <div className="flex items-center gap-3 p-6 pb-4 border-b border-border/30">
+                    <button
+                        onClick={() => { setView('list'); setSelectedSkillId(null); setSelectedSkill(null); }}
+                        className="p-1.5 hover:bg-muted/50 rounded-lg transition-colors"
+                    >
+                        <ChevronLeft className="w-5 h-5" />
+                    </button>
+                    <div className="flex-1">
+                        <div className="flex items-center gap-3">
+                            <h1 className="text-xl font-bold">{selectedSkill.name}</h1>
+                            <StatusBadge status={selectedSkill.status} />
+                        </div>
+                        <p className="text-sm text-muted-foreground mt-0.5">{selectedSkill.description}</p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                        <button
+                            onClick={() => {
+                                setImportStep(0); setImportFilePath(''); setImportTitle(''); setImportAuthor(''); setImportResult(null);
+                                setView('import');
+                            }}
+                            className="flex items-center gap-1.5 px-3 py-1.5 text-sm bg-primary/10 text-primary rounded-lg hover:bg-primary/20 transition-colors"
+                        >
+                            <Upload className="w-4 h-4" /> 导入小说
+                        </button>
+                        <button
+                            onClick={() => handleDelete(selectedSkill.id)}
+                            className="p-1.5 text-muted-foreground hover:text-red-400 transition-colors"
+                        >
+                            <Trash2 className="w-4 h-4" />
+                        </button>
+                    </div>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-6">
+                    {/* Source novels */}
+                    {selectedSkill.source_novels.length > 0 && (
+                        <div className="mb-6">
+                            <h3 className="text-sm font-medium text-muted-foreground mb-3">来源小说</h3>
+                            <div className="space-y-2">
+                                {selectedSkill.source_novels.map(novel => (
+                                    <div key={novel.id} className="flex items-center justify-between glass-panel border border-border/30 rounded-lg px-4 py-3">
+                                        <div>
+                                            <span className="font-medium">{novel.title}</span>
+                                            <span className="text-sm text-muted-foreground ml-2">{novel.author}</span>
+                                            <span className="text-xs text-muted-foreground ml-2">({novel.total_chapters} 章)</span>
+                                        </div>
+                                        <button
+                                            onClick={() => handleReanalyze(novel.id)}
+                                            className="flex items-center gap-1 px-2 py-1 text-xs text-primary hover:bg-primary/10 rounded transition-colors"
+                                        >
+                                            <RefreshCw className="w-3 h-3" /> 重新分析
+                                        </button>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Capability scores */}
+                    {Object.keys(selectedSkill.capability_scores).length > 0 && (
+                        <div className="mb-6">
+                            <h3 className="text-sm font-medium text-muted-foreground mb-3">能力图谱</h3>
+                            <div className="grid grid-cols-2 gap-3">
+                                {DIMENSIONS.map(dim => {
+                                    const score = selectedSkill.capability_scores[dim.id] || 0;
+                                    return (
+                                        <div key={dim.id} className="flex items-center gap-3">
+                                            <span className={`text-xs w-20 ${dim.color}`}>{dim.name}</span>
+                                            <div className="flex-1 h-2 bg-muted/30 rounded-full overflow-hidden">
+                                                <motion.div
+                                                    className="h-full bg-primary rounded-full"
+                                                    initial={{ width: 0 }}
+                                                    animate={{ width: `${score * 100}%` }}
+                                                    transition={{ duration: 0.5, delay: 0.1 }}
+                                                />
+                                            </div>
+                                            <span className="text-xs text-muted-foreground w-8 text-right">{Math.round(score * 100)}%</span>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        </div>
+                    )}
+
+                    {/* KB Browser */}
+                    <div>
+                        <h3 className="text-sm font-medium text-muted-foreground mb-3">技巧知识库 ({kbEntries.length} 条)</h3>
+                        {/* Category tabs */}
+                        <div className="flex flex-wrap gap-2 mb-4">
+                            <button
+                                onClick={() => setKbCategory(null)}
+                                className={`px-3 py-1 rounded-lg text-xs transition-colors ${!kbCategory ? 'bg-primary text-primary-foreground' : 'bg-muted/50 text-muted-foreground hover:text-foreground'}`}
+                            >
+                                全部
+                            </button>
+                            {DIMENSIONS.map(dim => {
+                                const count = kbEntries.filter(e => e.category === dim.id).length;
+                                if (count === 0) return null;
+                                return (
+                                    <button
+                                        key={dim.id}
+                                        onClick={() => setKbCategory(dim.id)}
+                                        className={`px-3 py-1 rounded-lg text-xs transition-colors ${kbCategory === dim.id ? 'bg-primary text-primary-foreground' : 'bg-muted/50 text-muted-foreground hover:text-foreground'}`}
+                                    >
+                                        {dim.name} ({count})
+                                    </button>
+                                );
+                            })}
+                        </div>
+
+                        {/* Entry list */}
+                        <div className="space-y-2">
+                            {filteredEntries.length === 0 ? (
+                                <p className="text-sm text-muted-foreground py-8 text-center">暂无技巧条目</p>
+                            ) : filteredEntries.map(entry => (
+                                <div key={entry.id} className="glass-panel border border-border/30 rounded-lg overflow-hidden">
+                                    <div
+                                        className="flex items-center justify-between px-4 py-3 cursor-pointer hover:bg-muted/30 transition-colors"
+                                        onClick={() => setExpandedEntryId(expandedEntryId === entry.id ? null : entry.id)}
+                                    >
+                                        <div className="flex items-center gap-3 flex-1 min-w-0">
+                                            <span className={`text-xs px-2 py-0.5 rounded ${DIMENSIONS.find(d => d.id === entry.category)?.color || ''} bg-current/10`}>
+                                                {dimNameMap[entry.category] || entry.category}
+                                            </span>
+                                            <span className="font-medium text-sm truncate">{entry.name}</span>
+                                            <div className="flex items-center gap-1">
+                                                {[1,2,3,4,5].map(i => (
+                                                    <div key={i} className={`w-1.5 h-1.5 rounded-full ${i <= Math.round(entry.quality_score * 5) ? 'bg-primary' : 'bg-muted/30'}`} />
+                                                ))}
+                                            </div>
+                                        </div>
+                                        <ChevronRight className={`w-4 h-4 text-muted-foreground transition-transform ${expandedEntryId === entry.id ? 'rotate-90' : ''}`} />
+                                    </div>
+                                    <AnimatePresence>
+                                        {expandedEntryId === entry.id && (
+                                            <motion.div
+                                                initial={{ height: 0, opacity: 0 }}
+                                                animate={{ height: 'auto', opacity: 1 }}
+                                                exit={{ height: 0, opacity: 0 }}
+                                                className="overflow-hidden"
+                                            >
+                                                <div className="px-4 pb-4 pt-1 border-t border-border/20">
+                                                    <p className="text-sm text-muted-foreground mb-3">{entry.description}</p>
+                                                    {entry.exemplary_passages.length > 0 && (
+                                                        <div className="space-y-3">
+                                                            <h4 className="text-xs font-medium text-muted-foreground">范文摘录：</h4>
+                                                            {entry.exemplary_passages.map((p, i) => (
+                                                                <div key={i} className="bg-muted/20 rounded-lg p-3">
+                                                                    <p className="text-sm italic text-foreground/80 leading-relaxed">"{p.text}"</p>
+                                                                    {p.technique_notes && (
+                                                                        <p className="text-xs text-primary mt-2">{p.technique_notes}</p>
+                                                                    )}
+                                                                    <p className="text-xs text-muted-foreground mt-1">— 第{p.chapter}章{p.context ? ` · ${p.context}` : ''}</p>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                                    {entry.tags.length > 0 && (
+                                                        <div className="flex flex-wrap gap-1 mt-3">
+                                                            {entry.tags.map(tag => (
+                                                                <span key={tag} className="px-2 py-0.5 bg-muted/50 rounded text-xs text-muted-foreground">{tag}</span>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                                    <div className="flex justify-end mt-3">
+                                                        <button
+                                                            onClick={async (e) => {
+                                                                e.stopPropagation();
+                                                                const res = await deleteSkillKBEntry(selectedSkill!.id, entry.id, entry.category);
+                                                                if (res.success) {
+                                                                    setKbEntries(prev => prev.filter(e2 => e2.id !== entry.id));
+                                                                    showToast('条目已删除', 'success');
+                                                                }
+                                                            }}
+                                                            className="text-xs text-muted-foreground hover:text-red-400 transition-colors"
+                                                        >
+                                                            <Trash2 className="w-3 h-3" />
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            </motion.div>
+                                        )}
+                                    </AnimatePresence>
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                </div>
+            </div>
+        );
+    };
+
+    // === Import Wizard ===
+    // Handle preview
+    const handlePreview = async () => {
+        if (!importFilePath) return;
+        setPreviewing(true);
+        const data = await previewNovelChapters(importFilePath, importPattern || undefined);
+        setPreviewing(false);
+        if (data) {
+            setPreviewData(data);
+            setImportStep(1);
+        } else {
+            showToast('预览失败', 'error');
+        }
+    };
+
+    const renderImportView = () => {
+        const patternResults = (previewData?.pattern_results as Array<{name: string; matches: number; first_5: string[]}>) || [];
+
+        return (
+        <div className="h-full flex flex-col">
+            <div className="flex items-center gap-3 p-6 pb-4 border-b border-border/30">
+                <button
+                    onClick={() => { if (importStep > 0) setImportStep(importStep - 1); else setView('detail'); }}
+                    className="p-1.5 hover:bg-muted/50 rounded-lg transition-colors"
+                >
+                    <ChevronLeft className="w-5 h-5" />
+                </button>
+                <h1 className="text-xl font-bold">导入小说</h1>
+                <div className="flex-1" />
+                {/* Step indicator */}
+                <div className="flex items-center gap-2">
+                    {['选择文件', '预览解析', '配置分析'].map((label, i) => (
+                        <div key={i} className="flex items-center gap-1">
+                            <div className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-medium ${i <= importStep ? 'bg-primary text-primary-foreground' : 'bg-muted/50 text-muted-foreground'}`}>
+                                {i < importStep ? <Check className="w-3 h-3" /> : i + 1}
+                            </div>
+                            <span className={`text-xs ${i <= importStep ? 'text-foreground' : 'text-muted-foreground'}`}>{label}</span>
+                            {i < 2 && <ChevronRight className="w-3 h-3 text-muted-foreground mx-1" />}
+                        </div>
+                    ))}
+                </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-6">
+                {/* Step 0: File selection */}
+                {importStep === 0 && (
+                    <div className="max-w-lg mx-auto space-y-6">
+                        <div>
+                            <label className="text-sm text-muted-foreground mb-2 block">选择小说文件 (.txt)</label>
+                            <div className="flex gap-2">
+                                <input
+                                    type="text" value={importFilePath} readOnly
+                                    placeholder="点击右侧按钮选择文件..."
+                                    className="flex-1 px-3 py-2 bg-muted/50 border border-border/50 rounded-lg text-sm"
+                                />
+                                <button onClick={handleSelectFile} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90">
+                                    浏览...
+                                </button>
+                            </div>
+                        </div>
+                        <div>
+                            <label className="text-sm text-muted-foreground mb-1 block">书名</label>
+                            <input
+                                type="text" value={importTitle} onChange={e => setImportTitle(e.target.value)}
+                                placeholder="如：射雕英雄传"
+                                className="w-full px-3 py-2 bg-muted/50 border border-border/50 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                            />
+                        </div>
+                        <div>
+                            <label className="text-sm text-muted-foreground mb-1 block">作者</label>
+                            <input
+                                type="text" value={importAuthor} onChange={e => setImportAuthor(e.target.value)}
+                                placeholder="如：金庸"
+                                className="w-full px-3 py-2 bg-muted/50 border border-border/50 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                            />
+                        </div>
+                        <div>
+                            <label className="text-sm text-muted-foreground mb-1 block">章节分割正则（留空自动检测）</label>
+                            <input
+                                type="text" value={importPattern} onChange={e => setImportPattern(e.target.value)}
+                                placeholder="留空=自动检测，或输入自定义正则"
+                                className="w-full px-3 py-2 bg-muted/50 border border-border/50 rounded-lg text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary/50"
+                            />
+                            <p className="text-xs text-muted-foreground mt-1">留空将自动尝试多种格式（第X章/节/回/篇/卷/部/集/话、数字章节等）</p>
+                        </div>
+                        <div className="flex justify-end">
+                            <button
+                                onClick={handlePreview}
+                                disabled={!importFilePath || previewing}
+                                className="flex items-center gap-2 px-6 py-2 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90 disabled:opacity-50 transition-colors"
+                            >
+                                {previewing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
+                                预览解析
+                            </button>
+                        </div>
+                    </div>
+                )}
+
+                {/* Step 1: Preview results */}
+                {importStep === 1 && previewData && (
+                    <div className="max-w-2xl mx-auto space-y-6">
+                        {/* File info */}
+                        <div className="glass-panel border border-border/30 rounded-lg p-4">
+                            <h3 className="text-sm font-medium mb-2">文件信息</h3>
+                            <div className="grid grid-cols-2 gap-2 text-xs text-muted-foreground">
+                                <span>总字符数: <strong className="text-foreground">{(previewData.total_chars as number)?.toLocaleString()}</strong></span>
+                                <span>行数: <strong className="text-foreground">{(previewData.line_count as number)?.toLocaleString()}</strong></span>
+                                <span>换行格式: <strong className="text-foreground">{previewData.line_ending as string}</strong></span>
+                                <span>自动检测: <strong className="text-foreground">{previewData.auto_detected_chapters as number} 章</strong></span>
+                            </div>
+                        </div>
+
+                        {/* Pattern match results */}
+                        <div className="glass-panel border border-border/30 rounded-lg p-4">
+                            <h3 className="text-sm font-medium mb-3">各模式匹配结果</h3>
+                            <div className="space-y-2 max-h-64 overflow-y-auto">
+                                {patternResults.map((p, i) => (
+                                    <div key={i} className={`flex items-center gap-3 px-3 py-2 rounded-lg text-xs ${p.matches > 0 ? 'bg-green-500/10 border border-green-500/20' : 'bg-muted/20'}`}>
+                                        <span className="font-medium w-24 flex-shrink-0">{p.name}</span>
+                                        <span className={`font-mono w-16 ${p.matches > 0 ? 'text-green-400 font-bold' : 'text-muted-foreground'}`}>
+                                            {p.matches} 匹配
+                                        </span>
+                                        <span className="text-muted-foreground truncate flex-1">
+                                            {p.first_5?.length > 0 ? p.first_5.slice(0, 3).join(' | ') : '无匹配'}
+                                        </span>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+
+                        {/* Auto-detected titles preview */}
+                        {(previewData.auto_first_5_titles as string[])?.length > 0 && (
+                            <div className="glass-panel border border-primary/20 rounded-lg p-4">
+                                <h3 className="text-sm font-medium mb-2 text-primary">自动检测到的章节标题预览</h3>
+                                <div className="space-y-1">
+                                    {(previewData.auto_first_5_titles as string[]).map((t, i) => (
+                                        <div key={i} className="text-xs text-foreground font-mono px-2 py-1 bg-muted/30 rounded">{t}</div>
+                                    ))}
+                                    {(previewData.auto_detected_chapters as number) > 5 && (
+                                        <p className="text-xs text-muted-foreground">...还有 {(previewData.auto_detected_chapters as number) - 5} 章</p>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+
+                        {/* Text preview */}
+                        <details className="glass-panel border border-border/30 rounded-lg">
+                            <summary className="px-4 py-3 text-sm font-medium cursor-pointer hover:bg-muted/30 transition-colors">
+                                文件内容预览（前2000字）
+                            </summary>
+                            <pre className="px-4 pb-4 text-xs text-muted-foreground whitespace-pre-wrap break-all max-h-64 overflow-y-auto font-mono leading-relaxed">
+                                {previewData.preview_first_2000 as string}
+                            </pre>
+                        </details>
+
+                        {/* Warning if no chapters detected */}
+                        {(previewData.auto_detected_chapters as number) <= 1 && (
+                            <div className="glass-panel border border-yellow-500/30 rounded-lg p-4">
+                                <div className="flex items-start gap-2 text-yellow-400">
+                                    <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+                                    <div>
+                                        <p className="text-sm font-medium">未能自动识别章节</p>
+                                        <p className="text-xs text-muted-foreground mt-1">
+                                            请查看上方文件预览确认章节标题格式，然后返回上一步手动输入正则表达式。
+                                            例如：如果章节格式为"第1章"可输入 <code className="bg-muted/50 px-1 rounded">第\d+章</code>
+                                        </p>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
+                        <div className="flex justify-between">
+                            <button
+                                onClick={() => setImportStep(0)}
+                                className="px-4 py-2 text-sm text-muted-foreground hover:text-foreground transition-colors"
+                            >
+                                返回修改正则
+                            </button>
+                            <button
+                                onClick={handleImport}
+                                disabled={!importFilePath || !importTitle || importing}
+                                className="flex items-center gap-2 px-6 py-2 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90 disabled:opacity-50 transition-colors"
+                            >
+                                {importing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+                                确认导入 ({previewData.auto_detected_chapters as number} 章)
+                            </button>
+                        </div>
+                    </div>
+                )}
+
+                {/* Step 2: Analysis config */}
+                {importStep === 2 && importResult && (
+                    <div className="max-w-lg mx-auto space-y-6">
+                        <div className="glass-panel border border-green-500/30 rounded-lg p-4">
+                            <div className="flex items-center gap-2 text-green-400 mb-2">
+                                <Check className="w-5 h-5" />
+                                <span className="font-medium">导入成功</span>
+                            </div>
+                            <p className="text-sm text-muted-foreground">
+                                共解析 <strong className="text-foreground">{importResult.total_chapters}</strong> 章
+                                {importResult.first_chapter_title && <> · 首章: {importResult.first_chapter_title}</>}
+                                {importResult.last_chapter_title && <> · 末章: {importResult.last_chapter_title}</>}
+                            </p>
+                        </div>
+
+                        <div>
+                            <label className="text-sm text-muted-foreground mb-2 block">每批章节数</label>
+                            <div className="flex items-center gap-3">
+                                <input
+                                    type="range" min={5} max={30} value={importBatchSize}
+                                    onChange={e => setImportBatchSize(Number(e.target.value))}
+                                    className="flex-1"
+                                />
+                                <span className="text-sm font-mono w-8 text-right">{importBatchSize}</span>
+                            </div>
+                        </div>
+
+                        <div>
+                            <label className="text-sm text-muted-foreground mb-2 block">并行Worker数</label>
+                            <div className="flex items-center gap-3">
+                                <input
+                                    type="range" min={1} max={5} value={importWorkers}
+                                    onChange={e => setImportWorkers(Number(e.target.value))}
+                                    className="flex-1"
+                                />
+                                <span className="text-sm font-mono w-8 text-right">{importWorkers}</span>
+                            </div>
+                        </div>
+
+                        <div>
+                            <label className="text-sm text-muted-foreground mb-2 block">分析维度</label>
+                            <div className="grid grid-cols-2 gap-2">
+                                {DIMENSIONS.map(dim => (
+                                    <label key={dim.id} className="flex items-center gap-2 text-sm cursor-pointer">
+                                        <input
+                                            type="checkbox"
+                                            checked={importDimensions.includes(dim.id)}
+                                            onChange={e => {
+                                                if (e.target.checked) {
+                                                    setImportDimensions(prev => [...prev, dim.id]);
+                                                } else {
+                                                    setImportDimensions(prev => prev.filter(d => d !== dim.id));
+                                                }
+                                            }}
+                                            className="rounded border-border"
+                                        />
+                                        <span className={dim.color}>{dim.name}</span>
+                                    </label>
+                                ))}
+                            </div>
+                        </div>
+
+                        {/* Model context info */}
+                        <div className="glass-panel border border-blue-500/20 rounded-lg p-4">
+                            <div className="flex items-center gap-2 text-blue-400 mb-2">
+                                <Brain className="w-4 h-4" />
+                                <span className="text-sm font-medium">模型上下文</span>
+                            </div>
+                            {modelContextLoading ? (
+                                <p className="text-xs text-muted-foreground flex items-center gap-1.5">
+                                    <Loader2 className="w-3 h-3 animate-spin" /> 正在查询模型信息...
+                                </p>
+                            ) : modelContext ? (
+                                <div className="space-y-1">
+                                    <p className="text-xs text-muted-foreground">
+                                        <strong className="text-foreground">{modelContext.model_name}</strong>
+                                        <span className="ml-2 text-muted-foreground/60">({modelContext.provider})</span>
+                                    </p>
+                                    <p className="text-xs text-muted-foreground">
+                                        上下文窗口: <strong className="text-foreground">{(modelContext.context / 1000).toFixed(0)}K</strong> tokens
+                                        {modelContext.output > 0 && <> · 最大输出: <strong className="text-foreground">{(modelContext.output / 1000).toFixed(0)}K</strong> tokens</>}
+                                    </p>
+                                    <p className="text-xs text-muted-foreground">
+                                        每批文本预算: ~<strong className="text-foreground">{(calcBatchCharBudget(modelContext.context) / 10000).toFixed(1)}万</strong>字符
+                                        （使用50%上下文窗口）
+                                    </p>
+                                </div>
+                            ) : (
+                                <p className="text-xs text-muted-foreground">
+                                    未查询到模型信息，将使用默认预算（~6万字符/批）
+                                </p>
+                            )}
+                        </div>
+
+                        {/* Cost estimate */}
+                        <div className="glass-panel border border-yellow-500/20 rounded-lg p-4">
+                            <div className="flex items-center gap-2 text-yellow-400 mb-2">
+                                <AlertCircle className="w-4 h-4" />
+                                <span className="text-sm font-medium">预估API调用</span>
+                            </div>
+                            <p className="text-xs text-muted-foreground">
+                                ~<strong className="text-foreground">{estimateBatchCount()}</strong> 次全维度分析
+                                （每次覆盖 {importDimensions.length} 个维度）
+                                + {importDimensions.length} 次合成 + 1 次总结
+                                = 共 ~<strong className="text-foreground">{estimateBatchCount() + importDimensions.length + 1}</strong> 次LLM调用
+                            </p>
+                            {modelContext && (
+                                <p className="text-xs text-muted-foreground mt-1">
+                                    批次数根据模型上下文窗口（{(modelContext.context / 1000).toFixed(0)}K tokens）动态计算
+                                </p>
+                            )}
+                        </div>
+
+                        <div className="flex justify-end">
+                            <button
+                                onClick={handleStartAnalysis}
+                                disabled={importDimensions.length === 0}
+                                className="flex items-center gap-2 px-6 py-2 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90 disabled:opacity-50 transition-colors"
+                            >
+                                <Play className="w-4 h-4" /> 开始分析
+                            </button>
+                        </div>
+                    </div>
+                )}
+            </div>
+        </div>
+        );
+    };
+
+    // === Analysis Dashboard ===
+    const renderAnalysisView = () => {
+        const p = analysisProgress;
+        const pct = p && p.total_tasks > 0 ? Math.round((p.completed_tasks / p.total_tasks) * 100) : 0;
+        const isDone = p?.phase === 'done';
+        const isError = p?.phase === 'error';
+        const isCancelled = p?.phase === 'cancelled';
+
+        return (
+            <div className="h-full flex flex-col">
+                <div className="flex items-center gap-3 p-6 pb-4 border-b border-border/30">
+                    <button
+                        onClick={() => {
+                            setView('detail');
+                            if (selectedSkillId) loadSkillDetail(selectedSkillId);
+                        }}
+                        className="p-1.5 hover:bg-muted/50 rounded-lg transition-colors"
+                    >
+                        <ChevronLeft className="w-5 h-5" />
+                    </button>
+                    <h1 className="text-xl font-bold">分析进度</h1>
+                    <div className="flex-1" />
+                    {p?.phase === 'analyzing' && (
+                        <span className="flex items-center gap-1.5 text-sm text-yellow-400">
+                            <Loader2 className="w-4 h-4 animate-spin" /> 分析中...
+                        </span>
+                    )}
+                    {p?.phase === 'synthesizing' && (
+                        <span className="flex items-center gap-1.5 text-sm text-blue-400">
+                            <Loader2 className="w-4 h-4 animate-spin" /> 合成中...
+                        </span>
+                    )}
+                    {p?.phase === 'summarizing' && (
+                        <span className="flex items-center gap-1.5 text-sm text-purple-400">
+                            <Loader2 className="w-4 h-4 animate-spin" /> 生成总结...
+                        </span>
+                    )}
+                    {isDone && <span className="flex items-center gap-1.5 text-sm text-green-400"><Check className="w-4 h-4" /> 完成</span>}
+                    {isError && <span className="flex items-center gap-1.5 text-sm text-red-400"><AlertCircle className="w-4 h-4" /> 出错</span>}
+                    {isCancelled && <span className="text-sm text-muted-foreground">已取消</span>}
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-6">
+                    <div className="max-w-2xl mx-auto space-y-6">
+                        {/* Phase detail */}
+                        {p?.phase_detail && (
+                            <div className={`text-sm px-3 py-2 rounded-lg ${
+                                isError ? 'bg-red-500/10 text-red-400' :
+                                isCancelled ? 'bg-muted/30 text-muted-foreground' :
+                                isDone ? 'bg-green-500/10 text-green-400' :
+                                'bg-blue-500/10 text-blue-400'
+                            }`}>
+                                {p.phase_detail}
+                            </div>
+                        )}
+
+                        {/* Progress bar */}
+                        <div>
+                            <div className="flex justify-between text-sm mb-2">
+                                <span>进度</span>
+                                <span>
+                                    {pct}% ({p?.completed_tasks || 0}/{p?.total_tasks || 0} 轮)
+                                    {(p?.failed_tasks || 0) > 0 && (
+                                        <span className="text-red-400 ml-1">({p?.failed_tasks} 失败)</span>
+                                    )}
+                                </span>
+                            </div>
+                            <div className="h-4 bg-muted/30 rounded-full overflow-hidden">
+                                <motion.div
+                                    className={`h-full rounded-full ${(p?.failed_tasks || 0) > 0 ? 'bg-yellow-500' : 'bg-primary'}`}
+                                    animate={{ width: `${pct}%` }}
+                                    transition={{ duration: 0.5 }}
+                                />
+                            </div>
+                        </div>
+
+                        {/* Worker status */}
+                        {p?.current_workers && p.current_workers.length > 0 && (
+                            <div className="space-y-2">
+                                <h3 className="text-sm font-medium text-muted-foreground">Agent 状态</h3>
+                                {p.current_workers.map(w => (
+                                    <div key={w.id} className={`glass-panel border rounded-lg px-4 py-3 ${
+                                        w.status === 'error' ? 'border-red-500/30' :
+                                        w.status === 'retrying' ? 'border-yellow-500/30' :
+                                        'border-border/30'
+                                    }`}>
+                                        <div className="flex items-center gap-3">
+                                            <span className="text-xs font-mono text-muted-foreground w-16">Agent {w.id + 1}</span>
+                                            {w.batch_range && <span className="text-xs font-medium text-foreground">{w.batch_range}</span>}
+                                            {w.dimension && <span className="text-xs px-2 py-0.5 bg-primary/10 text-primary rounded">{w.dimension}</span>}
+                                            <div className="flex-1" />
+                                            {w.status === 'analyzing' && (
+                                                <span className="flex items-center gap-1 text-xs text-yellow-400">
+                                                    <Loader2 className="w-3 h-3 animate-spin" /> 分析中...
+                                                </span>
+                                            )}
+                                            {w.status === 'retrying' && (
+                                                <span className="flex items-center gap-1 text-xs text-orange-400">
+                                                    <RefreshCw className="w-3 h-3 animate-spin" /> 重试 {w.retry_count}/3
+                                                </span>
+                                            )}
+                                            {w.status === 'error' && (
+                                                <span className="flex items-center gap-1 text-xs text-red-400">
+                                                    <AlertCircle className="w-3 h-3" /> 失败
+                                                </span>
+                                            )}
+                                            {w.status === 'done' && <span className="text-xs text-green-400">完成</span>}
+                                            {w.status === 'idle' && <span className="text-xs text-muted-foreground">等待中</span>}
+                                        </div>
+                                        {/* Streaming progress bar */}
+                                        {w.status === 'analyzing' && w.generated_chars > 0 && (
+                                            <div className="mt-2">
+                                                <div className="flex items-center gap-2">
+                                                    <div className="flex-1 h-1.5 bg-muted/30 rounded-full overflow-hidden">
+                                                        <div
+                                                            className="h-full bg-yellow-400/60 rounded-full transition-all duration-500"
+                                                            style={{ width: `${Math.min(100, (w.generated_chars / 8000) * 100)}%` }}
+                                                        />
+                                                    </div>
+                                                    <span className="text-xs text-muted-foreground font-mono">
+                                                        {w.generated_chars > 1000 ? `${(w.generated_chars / 1000).toFixed(1)}K` : w.generated_chars} 字
+                                                    </span>
+                                                </div>
+                                            </div>
+                                        )}
+                                        {/* Error / retry message */}
+                                        {w.error_message && (w.status === 'retrying' || w.status === 'error') && (
+                                            <p className={`mt-2 text-xs truncate ${w.status === 'error' ? 'text-red-400/80' : 'text-orange-400/80'}`}>
+                                                {w.error_message}
+                                            </p>
+                                        )}
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+
+                        {/* Stats */}
+                        <div className="flex gap-4">
+                            <div className="glass-panel border border-border/30 rounded-lg p-4 flex-1">
+                                <div className="text-2xl font-bold text-primary">{p?.discovered_techniques || 0}</div>
+                                <div className="text-xs text-muted-foreground">已发现技巧</div>
+                            </div>
+                            {p?.latest_technique && (
+                                <div className="glass-panel border border-border/30 rounded-lg p-4 flex-[2]">
+                                    <div className="text-sm font-medium truncate">{p.latest_technique}</div>
+                                    <div className="text-xs text-muted-foreground">最新发现</div>
+                                </div>
+                            )}
+                        </div>
+
+                        {/* Cancel / Back */}
+                        <div className="flex justify-center gap-3">
+                            {!isDone && !isCancelled && !isError && (
+                                <button
+                                    onClick={handleCancelAnalysis}
+                                    className="flex items-center gap-2 px-4 py-2 text-sm text-red-400 hover:bg-red-500/10 rounded-lg transition-colors"
+                                >
+                                    <Square className="w-4 h-4" /> 取消分析
+                                </button>
+                            )}
+                            {(isDone || isCancelled || isError) && (
+                                <button
+                                    onClick={() => {
+                                        setView('detail');
+                                        if (selectedSkillId) loadSkillDetail(selectedSkillId);
+                                    }}
+                                    className="flex items-center gap-2 px-4 py-2 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
+                                >
+                                    查看结果
+                                </button>
+                            )}
+                        </div>
+                    </div>
+                </div>
+            </div>
+        );
+    };
+
+    return (
+        <div className="h-full">
+            {view === 'list' && renderListView()}
+            {view === 'detail' && renderDetailView()}
+            {view === 'import' && renderImportView()}
+            {view === 'analysis' && renderAnalysisView()}
+        </div>
+    );
+}

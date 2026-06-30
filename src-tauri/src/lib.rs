@@ -51,7 +51,27 @@ pub fn run() {
             commands::character_state::list_character_states,
             commands::character_state::get_latest_character_state,
             commands::character_state::save_character_state,
-            commands::character_state::batch_save_character_states
+            commands::character_state::batch_save_character_states,
+            // Skill commands
+            commands::skill::list_skills,
+            commands::skill::get_skill,
+            commands::skill::create_skill,
+            commands::skill::update_skill,
+            commands::skill::delete_skill,
+            commands::skill::import_novel_to_skill,
+            commands::skill::start_skill_analysis,
+            commands::skill::get_analysis_progress,
+            commands::skill::cancel_skill_analysis,
+            commands::skill::list_skill_kb_entries,
+            commands::skill::search_skill_kb,
+            commands::skill::add_skill_kb_entry,
+            commands::skill::update_skill_kb_entry,
+            commands::skill::delete_skill_kb_entry,
+            commands::skill::list_skill_indexes,
+            commands::skill::create_skill_index,
+            commands::skill::query_skill_index,
+            commands::skill::preview_novel_chapters,
+            commands::skill::query_model_context
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

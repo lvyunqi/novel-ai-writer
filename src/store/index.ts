@@ -35,6 +35,7 @@ export type ActivePanel =
     | 'progress'
     | 'summaries'
     | 'inspiration'
+    | 'skills'
     | 'about'
 
 interface AppState {
@@ -65,6 +66,9 @@ interface AppState {
     /** 从大纲编辑器跳转到写作页时，待自动选中的章节 ID */
     pendingChapterId: string | null
 
+    /** 写作时激活的技能ID列表 */
+    activeSkillIds: string[]
+
     // Actions
     setProjectPath: (path: string | null) => void
     setBookTitle: (title: string | null) => void
@@ -77,6 +81,7 @@ interface AppState {
     setLlmApiKey: (key: string) => void
     setLlmModel: (model: string) => void
     addRecentProject: (path: string) => void
+    setActiveSkillIds: (ids: string[]) => void
 }
 
 /**
@@ -99,6 +104,7 @@ export const useAppStore = create<AppState>()(
 
             recentProjects: [],
             pendingChapterId: null,
+            activeSkillIds: [],
 
             setProjectPath: (path) => set({ projectPath: path }),
             setPendingChapterId: (id) => set({ pendingChapterId: id }),
@@ -110,6 +116,7 @@ export const useAppStore = create<AppState>()(
             setLlmEndpoint: (endpoint) => set({ llmEndpoint: endpoint }),
             setLlmApiKey: (key) => set({ llmApiKey: key }),
             setLlmModel: (model) => set({ llmModel: model }),
+            setActiveSkillIds: (ids) => set({ activeSkillIds: ids }),
             addRecentProject: (path) => set((state) => {
                 const filtered = state.recentProjects.filter(p => p !== path)
                 return { recentProjects: [path, ...filtered].slice(0, 5) }
@@ -128,6 +135,7 @@ export const useAppStore = create<AppState>()(
                 llmApiKey: state.llmApiKey,
                 llmModel: state.llmModel,
                 recentProjects: state.recentProjects,
+                activeSkillIds: state.activeSkillIds,
             }),
         }
     )

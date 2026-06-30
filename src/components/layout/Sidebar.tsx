@@ -13,7 +13,8 @@ import {
     BarChart3,
     ScrollText,
     Lightbulb,
-    Info
+    Info,
+    Brain
 } from 'lucide-react'
 import { cn } from '../../lib/utils'
 
@@ -38,6 +39,7 @@ const menuGroups: MenuGroup[] = [
         items: [
             { id: 'knowledge', label: '知识图谱', icon: LibraryBig },
             { id: 'inspiration', label: '灵感辅助', icon: Lightbulb },
+            { id: 'skills', label: '写作技能', icon: Brain },
         ]
     },
     {
@@ -52,7 +54,7 @@ const menuGroups: MenuGroup[] = [
 // 快捷键对应的面板顺序 (Ctrl+1~9)
 const shortcutPanels: ActivePanel[] = [
     'dashboard', 'outline', 'write', 'progress', 'summaries',
-    'knowledge', 'inspiration', 'settings', 'about'
+    'knowledge', 'inspiration', 'skills', 'settings', 'about'
 ]
 
 export function Sidebar() {

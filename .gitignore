@@ -12,6 +12,10 @@ dist
 dist-ssr
 *.local
 
+# AI/local assistant files
+.claude/
+AGENTS.md
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

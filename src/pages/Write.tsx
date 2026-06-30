@@ -1,10 +1,11 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, FileText, StopCircle } from 'lucide-react';
+import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, FileText, StopCircle, Brain, X } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
+import { listSkills, type SkillMeta } from '../lib/api';
 
 // 借用大纲页面的类型定义，也可将其抽取为公共类型
 interface OutlineNode {
@@ -27,7 +28,7 @@ interface OutlineData {
 }
 
 export function Write() {
-    const { projectPath, llmEndpoint, llmApiKey, llmModel, pendingChapterId, setPendingChapterId } = useAppStore();
+    const { projectPath, llmEndpoint, llmApiKey, llmModel, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds } = useAppStore();
 
     // 状态管理
     const [content, setContent] = useState('');
@@ -44,6 +45,10 @@ export function Write() {
     const [isExtracting, setIsExtracting] = useState(false);
     const [kbExtractProgress, setKbExtractProgress] = useState('');
     const [kbExtractActions, setKbExtractActions] = useState<string[]>([]);
+
+    // 写作技能
+    const [availableSkills, setAvailableSkills] = useState<SkillMeta[]>([]);
+    const [showSkillPicker, setShowSkillPicker] = useState(false);
 
     // 自动保存 + dirty 标记
     const [isDirty, setIsDirty] = useState(false);
@@ -144,6 +149,15 @@ export function Write() {
         };
         loadData();
     }, [projectPath]);
+
+    // 加载可用技能列表
+    useEffect(() => {
+        const loadAvailableSkills = async () => {
+            const skills = await listSkills();
+            setAvailableSkills(skills.filter(s => s.status === 'ready'));
+        };
+        loadAvailableSkills();
+    }, []);
 
     // 选择章节并尝试从本地读取已有内容
     const handleSelectChapter = async (vol: OutlineNode, chap: OutlineNode) => {
@@ -368,22 +382,28 @@ export function Write() {
 关键事件：${localKeyEvents.trim() ? localKeyEvents.replace(/\n/g, '，') : '无特定限制'}
 涉及人物：${involvedChars.join('、') || '未指定'}
 
-${localCustomReqs.trim() ? `## ⚠️ 本章特别要求（最高优先级，必须严格遵守）\n${localCustomReqs.trim()}\n` : ''}## 写作前准备（必须执行）
-你**必须**在动笔前通过工具查阅资料，禁止凭空编写。请按以下流程操作：
-1. 先调用 \`think_out_loud\` 制定查阅计划
+${localCustomReqs.trim() ? `## ⚠️ 本章特别要求（最高优先级，必须严格遵守）\n${localCustomReqs.trim()}\n` : ''}## 写作前准备（必须执行，不可省略任何步骤）
+你**必须**在动笔前通过工具全面查阅资料，**禁止凭空编写**。请严格按以下流程操作：
+1. 先调用 \`think_out_loud\` 制定详细查阅计划
 2. 调用 \`get_outline\` 了解全局剧情走向和本章在整卷中的位置
 3. 对本章涉及的每个角色，调用 \`get_character_profile\` 获取完整档案（外貌、性格、说话风格等）
 4. 调用 \`get_character_relationships\` 获取关键角色的关系网
 5. 调用 \`get_active_plot_threads\` 检查需要推进或呼应的伏笔
-6. 调用 \`list_arc_summaries\` + \`read_arc_summary\`（或 \`list_chapters\` + \`read_chapter\`）回顾前文确保衔接
+6. **【强制回顾前文】** 先用 \`list_chapters\` 查看章节列表获取文件名，然后**必须**用 \`read_chapter\` **至少阅读上一章的完整正文**${chapIndex > 2 ? '，建议再多读 1-2 章以充分把握近期情节走向和语气节奏' : ''}。注意：\`list_chapters\` 只返回文件名，你**必须再调用 \`read_chapter\` 才能读到实际内容**。同时用 \`read_arc_summary\` 阅读弧摘要掌握更远的剧情脉络。你必须精读前文末尾段落，确保本章开头与之**无缝衔接**。**没有调用 \`read_chapter\` 就写正文将被视为违规。**
 7. 如遇不确定的专有名词，用 \`search_knowledge\` 核实
-8. 最后再次 \`think_out_loud\` 整理写作大纲，然后开始写正文
+8. 最后再次 \`think_out_loud\` 整理本章详细写作提纲，确认所有素材已到位，然后开始写正文
 
-## 最终输出与格式要求
-1. 内容必须翔实生动、细节丰满，带有足够的感官描写。
-2. **重要：请务必将小说正文内容用 <story> 和 </story> 标签包裹。** 标签之外的内容（如分析、致谢、解释）将被系统自动过滤，不会存入章节。
-3. 直接输出正文，无需输出章节号。保证这是第${chapIndex}章（全卷共${totalChapsInVol}章）应有的节奏。${chapIndex === 1 ? '注意本卷开篇氛围。' : ''}${chapIndex === totalChapsInVol ? '作为章尾，推向高潮并收束。' : ''}
-4. 严禁在正文中混入你的思考过程，思考请务必使用 think_out_loud 工具。`;
+## 写作风格要求
+1. **开头衔接**：本章开头必须与上一章结尾自然衔接，读者应感受到章节间是连贯一体的，不得出现断裂感。
+2. **结尾处理**：章节结尾随情节自然收束即可，无需刻意铺垫悬念或总结。可以在任意合适的情节点断章——下一章开篇会负责衔接。
+3. **描写克制**：不要刻意堆砌环境描写、心理独白或气氛渲染。一切描写服务于情节推进，点到即止。
+4. **内容翔实**：在描写克制的前提下，情节推进要充实，对话和动作要生动具体，角色行为逻辑清晰。
+5. **章节一体性**：每章都是长篇小说的一个片段，应像连续阅读一样流畅，而非独立的短篇。
+
+## 最终输出格式
+1. **重要：请务必将小说正文内容用 <story> 和 </story> 标签包裹。** 标签之外的内容将被系统自动过滤。
+2. 直接输出正文，无需输出章节号。保证这是第${chapIndex}章（全卷共${totalChapsInVol}章）应有的节奏。${chapIndex === 1 ? '注意本卷开篇氛围。' : ''}${chapIndex === totalChapsInVol ? '作为本卷末章，推向高潮并收束。' : ''}
+3. 严禁在正文中混入你的思考过程，思考请务必使用 think_out_loud 工具。`;
 
             // 注册监听器
             // 注册监听器
@@ -397,21 +417,27 @@ ${localCustomReqs.trim() ? `## ⚠️ 本章特别要求（最高优先级，必
                 // 简单的流式标签检测
                 if (!isInStory && fullText.includes('<story>')) {
                     isInStory = true;
-                    // 如果 token 中包含了标签起始，只取标签后的部分
-                    const parts = fullText.split('<story>');
-                    const initialContent = parts[parts.length - 1];
-                    // 只有当这是第一次转换状态时才执行，后续交给 else if
-                    if (initialContent.length > 0 && !initialContent.includes('</story>')) {
-                        setContent(initialContent);
+                    // 取 <story> 之后的内容
+                    const afterTag = fullText.split('<story>').pop() || '';
+                    // 检查是否同时包含 </story>
+                    if (afterTag.includes('</story>')) {
+                        isInStory = false;
+                        const storyContent = afterTag.split('</story>')[0];
+                        setContent(storyContent);
+                    } else {
+                        setContent(afterTag);
                     }
                     return;
                 }
 
                 if (isInStory) {
-                    if (token.includes('</story>')) {
+                    // 检查累积文本中是否出现了 </story>（可能跨 token 拆分）
+                    if (fullText.includes('</story>')) {
                         isInStory = false;
-                        const cleanToken = token.split('</story>')[0];
-                        setContent(prev => prev + cleanToken);
+                        // 从完整文本中提取 <story>...</story> 之间的内容
+                        const afterOpen = fullText.split('<story>').pop() || '';
+                        const storyContent = afterOpen.split('</story>')[0];
+                        setContent(storyContent);
                     } else {
                         setContent(prev => prev + token);
                     }
@@ -465,19 +491,35 @@ ${localCustomReqs.trim() ? `## ⚠️ 本章特别要求（最高优先级，必
 • get_character_relationships — 获取角色的所有人物关系及关系动态
 • get_active_plot_threads — 获取当前活跃的伏笔/剧情线列表，帮你在写作时推进或呼应
 • get_timeline — 获取故事时间线事件，确保时间和地点连续性
+${activeSkillIds.length > 0 ? `• query_writing_skill — 查询写作技能知识库，获取写作技巧和范文示例，用于了解'如何写'
+• get_writing_style_guide — 获取写作技能的整体风格概述和核心特征` : ''}
 
-【行为准则（严格遵守）】
-1. 🛑 【前置思考】在开始写正文之前，你**必须**首先调用 \`think_out_loud\` 工具，陈述你需要核实哪些前置设定、需要阅读哪些前文。
-2. 🔄 【分步查阅】基于你的思考，逐次调用 \`get_outline\`、\`get_character_profile\`、\`get_active_plot_threads\`、\`read_arc_summary\` 等工具收集所需素材。
-3. 📖 【精准核实】如果遇到不确定的人名、地名、门派名、功法名，必须用 \`search_knowledge\` 核实，绝不编造。回顾前文优先用弧摘要。
-4. 👤 【人物一致性】写作前务必用 \`get_character_profile\` 查阅涉及角色的完整档案，确保外貌描写、说话风格、性格表现与设定一致。
-5. 🧩 【伏笔推进】用 \`get_active_plot_threads\` 检查是否有伏笔需要在本章推进或呼应，避免遗忘。
-6. ✍️ 【最终输出】当你通过工具确信已经掌握了所有必须的上下文后，**再开始输出小说正文**。
-7. ⚠️ 【纯净正文】除了最后一步写小说正文外，你的思考必须全部放在 \`think_out_loud\` 的参数里，绝对不能直接将带有分析或计划的文字渲染出来！输出正文时，只需写小说内容，不要加任何元信息或解释。`,
+${activeSkillIds.length > 0 ? `【写作技能（已激活）】
+${availableSkills.filter(s => activeSkillIds.includes(s.id)).map(s => `- **${s.name}**(skill_id=${s.id}): ${s.description}`).join('\n')}
+
+` : ''}【行为准则（严格遵守，每一步都不可跳过）】
+1. 🛑 【前置思考】在开始写正文之前，你**必须**首先调用 \`think_out_loud\` 工具，制定详细的查阅计划：需要核实哪些设定、需要阅读哪些前文章节。${activeSkillIds.length > 0 ? '同时明确列出需参考的写作技巧。' : ''}
+2. 🔄 【查阅设定】基于你的思考，逐次调用 \`get_outline\`、\`get_character_profile\`、\`get_character_relationships\`、\`get_active_plot_threads\` 等工具收集大纲、角色和伏笔素材。
+3. 📖 【强制精读前文】**这是最重要的步骤，禁止跳过！** 先用 \`list_chapters\` 获取章节文件名列表，然后**必须**在下一轮用 \`read_chapter\` 逐章阅读**至少上一章的完整正文**（注意：\`list_chapters\` 只返回文件名，你必须再调用 \`read_chapter\` 才能读到内容）。仔细研读末尾段落的场景、对话、情绪和节奏。如有需要，多读 2-3 章前文以充分把握近期情节走势。同时用 \`read_arc_summary\` 掌握更远的剧情脉络。**如果你没有调用过 \`read_chapter\` 就开始写正文，视为严重违规，生成的内容将被丢弃。**
+4. 🔍 【精准核实】如果遇到不确定的人名、地名、门派名、功法名，必须用 \`search_knowledge\` 核实，绝不编造。
+5. 👤 【人物一致性】写作前务必用 \`get_character_profile\` 查阅涉及角色的完整档案，确保外貌描写、说话风格、性格表现与设定一致。
+6. 🧩 【伏笔推进】用 \`get_active_plot_threads\` 检查是否有伏笔需要在本章推进或呼应，避免遗忘。
+${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】**禁止跳过此步骤！** 在输出正文之前，你**必须**先调用 \`get_writing_style_guide\`（传入 skill_id）获取整体风格基调，再调用 \`query_writing_skill\` 至少 2 次查询不同场景的写作技巧和范文（如"紧张氛围描写"、"角色出场刻画"、"对话风格"等）。如果你没有调用这两个工具就直接写正文，视为严重违规。
+8. 🧠 【写前提纲】再次调用 \`think_out_loud\` 整理本章详细写作提纲，确认所有素材已到位、前文衔接点已明确。
+9. ✍️ 【最终输出】确认一切信息完全掌控后，开始输出小说正文。` : `7. 🧠 【写前提纲】再次调用 \`think_out_loud\` 整理本章详细写作提纲，确认所有素材已到位、前文衔接点已明确。
+8. ✍️ 【最终输出】确认一切信息完全掌控后，开始输出小说正文。`}
+
+【写作风格准则】
+• **开头无缝衔接**：本章开头必须与上一章结尾自然衔接，如同连续阅读同一篇文章，禁止出现突兀的场景跳转或重复交代。
+• **结尾自然断章**：章节结尾在合适的情节点自然收束即可。无需刻意铺垫悬念、总结回顾或渲染环境。可以在任意叙事节点中断——下一章开篇会负责衔接。
+• **描写克制**：不要堆砌环境描写、心理独白或气氛渲染。一切描写服务于情节推进，点到即止。
+• **章节一体性**：每章都是长篇小说的一个片段，应像连续阅读一样流畅自然，而非独立的短篇。
+• ⚠️ 除了最后一步写小说正文外，你的思考必须全部放在 \`think_out_loud\` 的参数里，绝对不能直接将带有分析或计划的文字渲染出来！输出正文时，只需写小说内容，不要加任何元信息或解释。`,
                 userPrompt: prompt,
                 temperature: 0.8,
                 maxTokens: 4096,
-                maxToolRounds: null
+                maxToolRounds: null,
+                skillIds: activeSkillIds.length > 0 ? activeSkillIds : null
             });
 
         } catch (err) {
@@ -802,6 +844,61 @@ ${localCustomReqs.trim() ? `## ⚠️ 本章特别要求（最高优先级，必
                                 <div className="space-y-2">
                                     <h4 className="font-bold text-foreground">生成选项</h4>
                                     <p className="text-xs text-muted-foreground">Agent 模式：AI 会自主调用工具查阅知识库、大纲、前文等资料后再写作</p>
+                                </div>
+
+                                {/* 写作技能选择器 */}
+                                <div className="space-y-2">
+                                    <h4 className="font-bold text-foreground flex items-center">
+                                        <Brain className="w-3.5 h-3.5 mr-1.5 text-purple-400" />
+                                        写作技能
+                                    </h4>
+                                    {activeSkillIds.length > 0 && (
+                                        <div className="space-y-1">
+                                            {availableSkills.filter(s => activeSkillIds.includes(s.id)).map(skill => (
+                                                <div key={skill.id} className="flex items-center justify-between px-3 py-1.5 bg-purple-500/10 border border-purple-500/20 rounded-lg">
+                                                    <span className="text-xs font-medium text-purple-300">{skill.name}</span>
+                                                    <button
+                                                        onClick={() => setActiveSkillIds(activeSkillIds.filter(id => id !== skill.id))}
+                                                        className="text-muted-foreground hover:text-red-400 transition-colors"
+                                                    >
+                                                        <X className="w-3 h-3" />
+                                                    </button>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    )}
+                                    {availableSkills.length > 0 ? (
+                                        <div className="relative">
+                                            <button
+                                                onClick={() => setShowSkillPicker(!showSkillPicker)}
+                                                className="text-xs text-primary hover:text-primary/80 transition-colors"
+                                            >
+                                                + 选择技能...
+                                            </button>
+                                            {showSkillPicker && (
+                                                <div className="absolute left-0 top-6 z-10 w-64 bg-background border border-border/50 rounded-lg shadow-xl p-2 space-y-1">
+                                                    {availableSkills.filter(s => !activeSkillIds.includes(s.id)).map(skill => (
+                                                        <button
+                                                            key={skill.id}
+                                                            onClick={() => {
+                                                                setActiveSkillIds([...activeSkillIds, skill.id]);
+                                                                setShowSkillPicker(false);
+                                                            }}
+                                                            className="w-full text-left px-3 py-2 text-xs hover:bg-muted/50 rounded transition-colors"
+                                                        >
+                                                            <div className="font-medium">{skill.name}</div>
+                                                            <div className="text-muted-foreground truncate">{skill.description}</div>
+                                                        </button>
+                                                    ))}
+                                                    {availableSkills.filter(s => !activeSkillIds.includes(s.id)).length === 0 && (
+                                                        <p className="text-xs text-muted-foreground px-3 py-2">所有技能已选中</p>
+                                                    )}
+                                                </div>
+                                            )}
+                                        </div>
+                                    ) : (
+                                        <p className="text-xs text-muted-foreground">暂无可用技能，请先在"写作技能"页面创建并分析</p>
+                                    )}
                                 </div>
 
                                 {/* 弧摘要生成区域 */}

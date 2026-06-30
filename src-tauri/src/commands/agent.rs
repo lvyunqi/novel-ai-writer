@@ -11,6 +11,7 @@ use super::llm_shared::{
     build_standard_tools, build_assistant_tool_message, execute_tool,
     emit_llm_error,
 };
+use super::skill::{query_writing_skill_internal, get_writing_style_guide_internal};
 
 // 内部辅助：调用 LLM 获取 JSON（仅用于 generate_tiered_summary 的非流式请求）
 async fn call_llm_json(endpoint: &str, api_key: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -292,6 +293,7 @@ pub async fn agent_write(
     temperature: Option<f64>,
     max_tokens: Option<u32>,
     _max_tool_rounds: Option<u32>,
+    skill_ids: Option<Vec<String>>,
 ) -> Result<GenericResult, String> {
     let mut messages = vec![
         serde_json::json!({"role": "system", "content": system_prompt}),
@@ -299,9 +301,45 @@ pub async fn agent_write(
     ];
     let safety_cap: u32 = 50; // 防死循环安全上限
 
-    let tools = build_standard_tools(
+    let mut tools = build_standard_tools(
         "【写作前必用】在动笔写小说正文之前，请务必先调用此工具进行深度思考。内容应包括：1. 对已有大纲和前文设定的核心梳理；2. 本章要解决的伏笔或新引入冲突的分析；3. 详细的写作大纲规划。严禁在生成最终小说正文时混入这些推演文字。"
     );
+
+    // If skills are active, append skill-related tools
+    let active_skill_ids = skill_ids.unwrap_or_default();
+    if !active_skill_ids.is_empty() {
+        if let Some(arr) = tools.as_array_mut() {
+            arr.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "query_writing_skill",
+                    "description": "查询写作技能知识库，获取写作技巧和范文。用于了解'如何写'——获取特定场景的写作手法、范文摘录和技巧点评。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "description": "查询内容，如'如何描写武打场景'、'紧张氛围营造'" },
+                            "category": { "type": "string", "description": "限定类别（可选：narrative_voice, character_description, dialogue_style, scene_setting, pacing_rhythm, emotional_rendering, action_combat, foreshadowing, transition_technique, thematic_expression）" }
+                        },
+                        "required": ["query"]
+                    }
+                }
+            }));
+            arr.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "get_writing_style_guide",
+                    "description": "获取写作技能的整体风格概述和核心特征，包括该风格的核心手法、长处和适用类型。用于在写作前了解目标风格基调。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "skill_id": { "type": "string", "description": "技能ID（从已激活技能中选取）" }
+                        },
+                        "required": ["skill_id"]
+                    }
+                }
+            }));
+        }
+    }
 
     let api_url = normalize_chat_url(&endpoint);
     eprintln!("[agent_write] 开始，URL={}, model={}, safety_cap={}", api_url, model, safety_cap);
@@ -373,7 +411,24 @@ pub async fn agent_write(
         messages.push(build_assistant_tool_message(&result.content, &result.reasoning_content, &result.tool_calls));
 
         for t in &result.tool_calls {
-            let args: serde_json::Value = serde_json::from_str(&t.arguments).unwrap_or(serde_json::json!({}));
+            let args: serde_json::Value = match serde_json::from_str(&t.arguments) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err_msg = format!(
+                        "工具参数 JSON 格式错误：{}。你传入的参数为：{}。请修正 JSON 格式后重新调用 {} 工具。",
+                        e, t.arguments, t.name
+                    );
+                    eprintln!("[agent_write] Tool {} args parse error: {}, raw: {}", t.name, e, t.arguments);
+                    let _ = app.emit("agent-action", format!("⚠️ [第{}轮] {} 参数格式错误，已提示模型修正", round, t.name));
+                    messages.push(serde_json::json!({
+                        "tool_call_id": t.id,
+                        "role": "tool",
+                        "name": t.name,
+                        "content": err_msg
+                    }));
+                    continue;
+                }
+            };
 
             let friendly_msg = match t.name.as_str() {
                 "search_knowledge" => {
@@ -422,11 +477,59 @@ pub async fn agent_write(
                 },
                 "get_active_plot_threads" => format!("🧩 [第{}轮] 检索活跃伏笔与剧情线...", round),
                 "get_timeline" => format!("⏱️ [第{}轮] 调阅故事时间线...", round),
+                "query_writing_skill" => {
+                    let q = args.get("query").and_then(|q| q.as_str()).unwrap_or("未知");
+                    format!("🎨 [第{}轮] 查询写作技巧: {}", round, q)
+                },
+                "get_writing_style_guide" => format!("🎨 [第{}轮] 获取风格概述...", round),
                 _ => format!("[第{}轮] 正在执行: {}", round, t.name)
             };
             let _ = app.emit("agent-action", friendly_msg);
 
-            let tool_result = execute_tool(&t.name, &args, &project_path).await;
+            let tool_result = match t.name.as_str() {
+                "query_writing_skill" => {
+                    let query = args.get("query").and_then(|q| q.as_str()).unwrap_or("").to_string();
+                    if query.trim().is_empty() {
+                        "错误：缺少 query 参数。请提供具体查询关键词，如 {\"query\": \"战斗场景描写\"}。可选 category 参数限定维度。".to_string()
+                    } else {
+                        let category = args.get("category").and_then(|c| c.as_str());
+                        match query_writing_skill_internal(&app, &active_skill_ids, &query, category) {
+                            Ok(entries) if entries.is_empty() => {
+                                format!("未找到与「{}」相关的写作技巧。建议：1) 尝试更短或更通用的关键词（如用'对话'代替'师徒对话中警告与隐瞒并存的台词写法'）；2) 不指定 category 搜索全部维度；3) 尝试相关同义词。可用维度: narrative_voice, character_description, dialogue_style, scene_setting, pacing_rhythm, emotional_rendering, action_combat, foreshadowing, transition_technique, thematic_expression", query)
+                            },
+                            Ok(entries) => serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".to_string()),
+                            Err(e) => format!("错误：{}。请检查参数后重试。", e),
+                        }
+                    }
+                },
+                "get_writing_style_guide" => {
+                    let sid = args.get("skill_id").and_then(|s| s.as_str()).unwrap_or("");
+                    if sid.is_empty() {
+                        // Auto-fallback: use first active skill
+                        if let Some(first_id) = active_skill_ids.first() {
+                            match get_writing_style_guide_internal(&app, first_id) {
+                                Ok(guide) => guide,
+                                Err(e) => format!("错误：{}。", e),
+                            }
+                        } else {
+                            "错误：没有激活的写作技能，且 skill_id 为空。请在写作页面先选择技能。".to_string()
+                        }
+                    } else {
+                        match get_writing_style_guide_internal(&app, sid) {
+                            Ok(guide) => guide,
+                            Err(e) => {
+                                // If skill_id is wrong, try to find it in active skills
+                                let hint = active_skill_ids.iter()
+                                    .map(|id| id.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                format!("错误：{}。当前激活的技能ID为: [{}]，请使用正确的 skill_id 重试。", e, hint)
+                            },
+                        }
+                    }
+                },
+                _ => execute_tool(&t.name, &args, &project_path).await,
+            };
 
             messages.push(serde_json::json!({
                 "tool_call_id": t.id,

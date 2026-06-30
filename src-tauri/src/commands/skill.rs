@@ -1,0 +1,2486 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use serde::{Deserialize, Serialize};
+use tauri::Emitter;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+use chrono::Local;
+use futures_util::StreamExt;
+
+use tauri::Manager;
+
+use super::common::GenericResult;
+use super::llm_shared::normalize_chat_url;
+
+// ============================================================
+// Data Models
+// ============================================================
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SkillMeta {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub source_novels: Vec<SourceNovel>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub status: String, // "draft" | "analyzing" | "ready" | "error"
+    pub analysis_config: AnalysisConfig,
+    pub dimensions: Vec<String>,
+    pub tags: Vec<String>,
+    pub capability_scores: HashMap<String, f64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SourceNovel {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub total_chapters: usize,
+    pub imported_at: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AnalysisConfig {
+    pub batch_size: usize,
+    pub max_parallel_workers: usize,
+    pub analysis_dimensions: Vec<AnalysisDimension>,
+}
+
+impl Default for AnalysisConfig {
+    fn default() -> Self {
+        Self {
+            batch_size: 15,
+            max_parallel_workers: 3,
+            analysis_dimensions: default_dimensions(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AnalysisDimension {
+    pub id: String,
+    pub name: String,
+    pub prompt_template: String,
+    pub weight: f64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SkillKBEntry {
+    pub id: String,
+    pub category: String,
+    pub name: String,
+    pub description: String,
+    pub exemplary_passages: Vec<ExemplaryPassage>,
+    pub source_novel_id: String,
+    pub source_chapters: Vec<usize>,
+    pub dimension: String,
+    pub tags: Vec<String>,
+    pub quality_score: f64,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ExemplaryPassage {
+    pub text: String,
+    pub chapter: usize,
+    pub context: String,
+    pub technique_notes: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SkillIndex {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub entry_ids: Vec<String>,
+    pub auto_tags: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SkillSummary {
+    pub overall_style: String,
+    pub core_characteristics: Vec<String>,
+    pub strengths: Vec<String>,
+    pub suitable_genres: Vec<String>,
+}
+
+impl Default for SkillSummary {
+    fn default() -> Self {
+        Self {
+            overall_style: String::new(),
+            core_characteristics: Vec::new(),
+            strengths: Vec::new(),
+            suitable_genres: Vec::new(),
+        }
+    }
+}
+
+// ============================================================
+// Import result
+// ============================================================
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct ImportResult {
+    pub success: bool,
+    pub novel_id: String,
+    pub total_chapters: usize,
+    pub first_chapter_title: String,
+    pub last_chapter_title: String,
+    pub error: Option<String>,
+}
+
+// ============================================================
+// Analysis state (shared between workers)
+// ============================================================
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AnalysisProgress {
+    pub total_tasks: usize,
+    pub completed_tasks: usize,
+    pub failed_tasks: usize,
+    pub current_workers: Vec<WorkerStatus>,
+    pub discovered_techniques: usize,
+    pub latest_technique: String,
+    pub phase: String, // "analyzing" | "synthesizing" | "summarizing" | "done" | "error" | "cancelled"
+    pub phase_detail: String, // extra info about current phase
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct WorkerStatus {
+    pub id: usize,
+    pub dimension: String,
+    pub batch_range: String,
+    pub status: String, // "idle" | "analyzing" | "retrying" | "done" | "error"
+    pub generated_chars: usize, // streaming output char count
+    pub retry_count: usize,     // current retry attempt (0 = first try)
+    pub error_message: String,  // last error message (empty if no error)
+}
+
+struct AnalysisState {
+    progress: AnalysisProgress,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct WorkItem {
+    batch_index: usize,
+    chapter_texts: Vec<(usize, String)>, // (chapter_num, text)
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct BatchAnalysisResult {
+    pub batch_index: usize,
+    pub dimension: String,
+    pub patterns: Vec<ExtractedPattern>,
+}
+
+/// Result from a single unified analysis call (all dimensions at once)
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct UnifiedBatchResult {
+    pub batch_index: usize,
+    pub dimension_results: Vec<BatchAnalysisResult>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct ExtractedPattern {
+    pub name: String,
+    pub description: String,
+    pub exemplary_passages: Vec<ExemplaryPassage>,
+    pub frequency: String,
+    pub applicable_scenes: Vec<String>,
+    pub quality_score: f64,
+}
+
+// ============================================================
+// Storage Helpers
+// ============================================================
+
+fn get_skills_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let data_dir = app.path().app_data_dir()
+        .map_err(|e| format!("无法获取 app data 目录: {}", e))?;
+    let skills_dir = data_dir.join("skills");
+    Ok(skills_dir)
+}
+
+fn get_skill_dir(app: &tauri::AppHandle, skill_id: &str) -> Result<PathBuf, String> {
+    Ok(get_skills_dir(app)?.join(skill_id))
+}
+
+fn read_skill_meta(skill_dir: &Path) -> Result<SkillMeta, String> {
+    let path = skill_dir.join("skill.yaml");
+    let content = std::fs::read_to_string(&path)
+        .map_err(|e| format!("读取技能元数据失败: {}", e))?;
+    serde_yaml::from_str(&content)
+        .map_err(|e| format!("解析技能元数据失败: {}", e))
+}
+
+fn write_skill_meta(skill_dir: &Path, meta: &SkillMeta) -> Result<(), String> {
+    let path = skill_dir.join("skill.yaml");
+    let content = serde_yaml::to_string(meta)
+        .map_err(|e| format!("序列化技能元数据失败: {}", e))?;
+    std::fs::write(&path, content)
+        .map_err(|e| format!("写入技能元数据失败: {}", e))
+}
+
+fn read_skill_kb(skill_dir: &Path, category: &str) -> Vec<SkillKBEntry> {
+    let path = skill_dir.join("knowledge").join(format!("{}.yaml", category));
+    if !path.exists() {
+        return Vec::new();
+    }
+    let content = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    serde_yaml::from_str(&content).unwrap_or_default()
+}
+
+fn write_skill_kb(skill_dir: &Path, category: &str, entries: &[SkillKBEntry]) -> Result<(), String> {
+    let kb_dir = skill_dir.join("knowledge");
+    std::fs::create_dir_all(&kb_dir)
+        .map_err(|e| format!("创建knowledge目录失败: {}", e))?;
+    let path = kb_dir.join(format!("{}.yaml", category));
+    let content = serde_yaml::to_string(entries)
+        .map_err(|e| format!("序列化KB失败: {}", e))?;
+    std::fs::write(&path, content)
+        .map_err(|e| format!("写入KB失败: {}", e))
+}
+
+fn read_skill_indexes(skill_dir: &Path) -> Vec<SkillIndex> {
+    let path = skill_dir.join("indexes.yaml");
+    if !path.exists() {
+        return Vec::new();
+    }
+    let content = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    serde_yaml::from_str(&content).unwrap_or_default()
+}
+
+fn write_skill_indexes(skill_dir: &Path, indexes: &[SkillIndex]) -> Result<(), String> {
+    let path = skill_dir.join("indexes.yaml");
+    let content = serde_yaml::to_string(indexes)
+        .map_err(|e| format!("序列化索引失败: {}", e))?;
+    std::fs::write(&path, content)
+        .map_err(|e| format!("写入索引失败: {}", e))
+}
+
+fn read_skill_summary(skill_dir: &Path) -> SkillSummary {
+    let path = skill_dir.join("summary.yaml");
+    if !path.exists() {
+        return SkillSummary::default();
+    }
+    let content = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(_) => return SkillSummary::default(),
+    };
+    serde_yaml::from_str(&content).unwrap_or_default()
+}
+
+fn write_skill_summary(skill_dir: &Path, summary: &SkillSummary) -> Result<(), String> {
+    let path = skill_dir.join("summary.yaml");
+    let content = serde_yaml::to_string(summary)
+        .map_err(|e| format!("序列化总结失败: {}", e))?;
+    std::fs::write(&path, content)
+        .map_err(|e| format!("写入总结失败: {}", e))
+}
+
+/// Read all KB entries across all dimension categories for a skill
+pub fn read_all_skill_kb_entries(skill_dir: &Path) -> Vec<SkillKBEntry> {
+    let mut all = Vec::new();
+    for dim_id in ALL_DIMENSION_IDS {
+        all.extend(read_skill_kb(skill_dir, dim_id));
+    }
+    all
+}
+
+const ALL_DIMENSION_IDS: &[&str] = &[
+    "narrative_voice",
+    "character_description",
+    "dialogue_style",
+    "scene_setting",
+    "pacing_rhythm",
+    "emotional_rendering",
+    "action_combat",
+    "foreshadowing",
+    "transition_technique",
+    "thematic_expression",
+];
+
+// ============================================================
+// Default Dimensions
+// ============================================================
+
+fn default_dimensions() -> Vec<AnalysisDimension> {
+    vec![
+        AnalysisDimension {
+            id: "narrative_voice".into(),
+            name: "叙事语气".into(),
+            prompt_template: PROMPT_NARRATIVE_VOICE.into(),
+            weight: 1.0,
+        },
+        AnalysisDimension {
+            id: "character_description".into(),
+            name: "角色刻画".into(),
+            prompt_template: PROMPT_CHARACTER_DESCRIPTION.into(),
+            weight: 1.0,
+        },
+        AnalysisDimension {
+            id: "dialogue_style".into(),
+            name: "对话风格".into(),
+            prompt_template: PROMPT_DIALOGUE_STYLE.into(),
+            weight: 1.0,
+        },
+        AnalysisDimension {
+            id: "scene_setting".into(),
+            name: "场景构建".into(),
+            prompt_template: PROMPT_SCENE_SETTING.into(),
+            weight: 1.0,
+        },
+        AnalysisDimension {
+            id: "pacing_rhythm".into(),
+            name: "节奏把控".into(),
+            prompt_template: PROMPT_PACING_RHYTHM.into(),
+            weight: 1.0,
+        },
+        AnalysisDimension {
+            id: "emotional_rendering".into(),
+            name: "情感渲染".into(),
+            prompt_template: PROMPT_EMOTIONAL_RENDERING.into(),
+            weight: 1.0,
+        },
+        AnalysisDimension {
+            id: "action_combat".into(),
+            name: "动作/战斗".into(),
+            prompt_template: PROMPT_ACTION_COMBAT.into(),
+            weight: 0.8,
+        },
+        AnalysisDimension {
+            id: "foreshadowing".into(),
+            name: "伏笔技巧".into(),
+            prompt_template: PROMPT_FORESHADOWING.into(),
+            weight: 0.9,
+        },
+        AnalysisDimension {
+            id: "transition_technique".into(),
+            name: "转场手法".into(),
+            prompt_template: PROMPT_TRANSITION_TECHNIQUE.into(),
+            weight: 0.8,
+        },
+        AnalysisDimension {
+            id: "thematic_expression".into(),
+            name: "主题表达".into(),
+            prompt_template: PROMPT_THEMATIC_EXPRESSION.into(),
+            weight: 0.9,
+        },
+    ]
+}
+
+// ============================================================
+// Prompt Templates
+// ============================================================
+
+const PROMPT_NARRATIVE_VOICE: &str = r#"你是一位专业的文学评论家。请分析以下小说章节的**叙事语气**特征。
+
+重点关注：
+- 叙事视角（第一/第三人称、全知/限知）
+- 语气风格（冷峻、幽默、抒情、口语化等）
+- 视角切换技巧
+- 信息披露策略（如何控制读者知道的信息量）
+- 叙述距离（亲近/疏离）
+
+请输出JSON格式：
+{
+  "patterns": [
+    {
+      "name": "模式名称（如：冷峻旁观者视角）",
+      "description": "详细描述该写作技巧",
+      "exemplary_passages": [
+        {
+          "text": "原文摘录（100-300字）",
+          "chapter": 章节序号,
+          "context": "该段落的上下文说明",
+          "technique_notes": "为什么这段值得学习"
+        }
+      ],
+      "frequency": "高/中/低",
+      "applicable_scenes": ["适用场景1", "适用场景2"],
+      "quality_score": 0.0到1.0的评分
+    }
+  ]
+}"#;
+
+const PROMPT_CHARACTER_DESCRIPTION: &str = r#"你是一位专业的文学评论家。请分析以下小说章节的**角色刻画**技巧。
+
+重点关注：
+- 外貌描写手法（直接/间接、细节选取）
+- 性格展现方式（行为/对话/内心）
+- 出场方式设计
+- Show don't tell 技巧
+- 人物弧光暗示
+
+请输出JSON格式：
+{
+  "patterns": [
+    {
+      "name": "模式名称",
+      "description": "详细描述",
+      "exemplary_passages": [
+        {
+          "text": "原文摘录（100-300字）",
+          "chapter": 章节序号,
+          "context": "上下文说明",
+          "technique_notes": "技巧点评"
+        }
+      ],
+      "frequency": "高/中/低",
+      "applicable_scenes": ["适用场景"],
+      "quality_score": 0.0到1.0
+    }
+  ]
+}"#;
+
+const PROMPT_DIALOGUE_STYLE: &str = r#"你是一位专业的文学评论家。请分析以下小说章节的**对话风格**。
+
+重点关注：
+- 对话节奏（长短交替、停顿运用）
+- 个性化语言（不同角色的语言特征）
+- 潜台词运用
+- 对话的功能性（推动情节/展现性格/传递信息）
+- 对话标签的使用
+
+请输出JSON格式：
+{
+  "patterns": [
+    {
+      "name": "模式名称",
+      "description": "详细描述",
+      "exemplary_passages": [
+        {
+          "text": "原文摘录（100-300字）",
+          "chapter": 章节序号,
+          "context": "上下文说明",
+          "technique_notes": "技巧点评"
+        }
+      ],
+      "frequency": "高/中/低",
+      "applicable_scenes": ["适用场景"],
+      "quality_score": 0.0到1.0
+    }
+  ]
+}"#;
+
+const PROMPT_SCENE_SETTING: &str = r#"你是一位专业的文学评论家。请分析以下小说章节的**场景构建**技巧。
+
+重点关注：
+- 环境描写手法
+- 氛围营造技巧
+- 五感运用（视、听、嗅、味、触）
+- 环境与情节/情感的互动
+- 空间感的建立
+
+请输出JSON格式：
+{
+  "patterns": [
+    {
+      "name": "模式名称",
+      "description": "详细描述",
+      "exemplary_passages": [
+        {
+          "text": "原文摘录（100-300字）",
+          "chapter": 章节序号,
+          "context": "上下文说明",
+          "technique_notes": "技巧点评"
+        }
+      ],
+      "frequency": "高/中/低",
+      "applicable_scenes": ["适用场景"],
+      "quality_score": 0.0到1.0
+    }
+  ]
+}"#;
+
+const PROMPT_PACING_RHYTHM: &str = r#"你是一位专业的文学评论家。请分析以下小说章节的**节奏把控**技巧。
+
+重点关注：
+- 长短句交替节奏
+- 段落结构安排
+- 紧张/舒缓节奏的切换
+- 信息密度控制
+- 高潮与低谷的节奏设计
+
+请输出JSON格式：
+{
+  "patterns": [
+    {
+      "name": "模式名称",
+      "description": "详细描述",
+      "exemplary_passages": [
+        {
+          "text": "原文摘录（100-300字）",
+          "chapter": 章节序号,
+          "context": "上下文说明",
+          "technique_notes": "技巧点评"
+        }
+      ],
+      "frequency": "高/中/低",
+      "applicable_scenes": ["适用场景"],
+      "quality_score": 0.0到1.0
+    }
+  ]
+}"#;
+
+const PROMPT_EMOTIONAL_RENDERING: &str = r#"你是一位专业的文学评论家。请分析以下小说章节的**情感渲染**技巧。
+
+重点关注：
+- 情绪传达方式（直接/间接）
+- 共情手法
+- 情感递进层次
+- 情绪与环境的呼应
+- 克制与爆发的平衡
+
+请输出JSON格式：
+{
+  "patterns": [
+    {
+      "name": "模式名称",
+      "description": "详细描述",
+      "exemplary_passages": [
+        {
+          "text": "原文摘录（100-300字）",
+          "chapter": 章节序号,
+          "context": "上下文说明",
+          "technique_notes": "技巧点评"
+        }
+      ],
+      "frequency": "高/中/低",
+      "applicable_scenes": ["适用场景"],
+      "quality_score": 0.0到1.0
+    }
+  ]
+}"#;
+
+const PROMPT_ACTION_COMBAT: &str = r#"你是一位专业的文学评论家。请分析以下小说章节的**动作/战斗**描写技巧。
+
+重点关注：
+- 打斗场景的节奏控制
+- 动作描写的精确度和画面感
+- 力量对比的呈现
+- 战斗中穿插的心理描写
+- 招式/技能的文学化表达
+
+如果章节中没有明显的动作/战斗场景，请分析其他类型的动态描写。
+
+请输出JSON格式：
+{
+  "patterns": [
+    {
+      "name": "模式名称",
+      "description": "详细描述",
+      "exemplary_passages": [
+        {
+          "text": "原文摘录（100-300字）",
+          "chapter": 章节序号,
+          "context": "上下文说明",
+          "technique_notes": "技巧点评"
+        }
+      ],
+      "frequency": "高/中/低",
+      "applicable_scenes": ["适用场景"],
+      "quality_score": 0.0到1.0
+    }
+  ]
+}"#;
+
+const PROMPT_FORESHADOWING: &str = r#"你是一位专业的文学评论家。请分析以下小说章节的**伏笔技巧**。
+
+重点关注：
+- 伏笔埋设方式（自然融入/刻意暗示）
+- 呼应手法
+- 悬念制造技巧
+- 线索密度控制
+- 读者期待的管理
+
+请输出JSON格式：
+{
+  "patterns": [
+    {
+      "name": "模式名称",
+      "description": "详细描述",
+      "exemplary_passages": [
+        {
+          "text": "原文摘录（100-300字）",
+          "chapter": 章节序号,
+          "context": "上下文说明",
+          "technique_notes": "技巧点评"
+        }
+      ],
+      "frequency": "高/中/低",
+      "applicable_scenes": ["适用场景"],
+      "quality_score": 0.0到1.0
+    }
+  ]
+}"#;
+
+const PROMPT_TRANSITION_TECHNIQUE: &str = r#"你是一位专业的文学评论家。请分析以下小说章节的**转场手法**。
+
+重点关注：
+- 场景转换方式
+- 时间跳跃处理
+- 视角切换的过渡
+- 章节首尾的衔接
+- 平行叙事的编织
+
+请输出JSON格式：
+{
+  "patterns": [
+    {
+      "name": "模式名称",
+      "description": "详细描述",
+      "exemplary_passages": [
+        {
+          "text": "原文摘录（100-300字）",
+          "chapter": 章节序号,
+          "context": "上下文说明",
+          "technique_notes": "技巧点评"
+        }
+      ],
+      "frequency": "高/中/低",
+      "applicable_scenes": ["适用场景"],
+      "quality_score": 0.0到1.0
+    }
+  ]
+}"#;
+
+const PROMPT_THEMATIC_EXPRESSION: &str = r#"你是一位专业的文学评论家。请分析以下小说章节的**主题表达**技巧。
+
+重点关注：
+- 主题融入叙事的方式
+- 象征与隐喻的运用
+- 主题的多层次呈现
+- 避免说教的技巧
+- 主题与情节的有机结合
+
+请输出JSON格式：
+{
+  "patterns": [
+    {
+      "name": "模式名称",
+      "description": "详细描述",
+      "exemplary_passages": [
+        {
+          "text": "原文摘录（100-300字）",
+          "chapter": 章节序号,
+          "context": "上下文说明",
+          "technique_notes": "技巧点评"
+        }
+      ],
+      "frequency": "高/中/低",
+      "applicable_scenes": ["适用场景"],
+      "quality_score": 0.0到1.0
+    }
+  ]
+}"#;
+
+const PROMPT_SYNTHESIS: &str = r#"你是一位专业的文学评论家。以下是从一部小说中按维度「{dimension}」提取的多批次写作模式分析结果。
+
+请合并相似的模式，去除重复，保留最有价值的技巧。为每个保留的模式打出质量评分(0.0-1.0)。
+
+输出JSON格式：
+{
+  "patterns": [
+    {
+      "name": "合并后的模式名称",
+      "description": "综合描述",
+      "exemplary_passages": [选取最佳的2-3段范文],
+      "frequency": "高/中/低",
+      "applicable_scenes": ["场景"],
+      "quality_score": 0.0到1.0
+    }
+  ]
+}
+
+以下是原始分析数据：
+"#;
+
+/// Build a unified prompt that asks the LLM to analyze ALL selected dimensions in one call.
+fn build_unified_analysis_prompt(dimensions: &[AnalysisDimension]) -> String {
+    let dim_descriptions: Vec<String> = dimensions.iter().enumerate().map(|(i, d)| {
+        // Extract the focus points from the original prompt template
+        let focus = d.prompt_template
+            .lines()
+            .skip_while(|l| !l.contains("重点关注"))
+            .skip(1)
+            .take_while(|l| !l.contains("请输出"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("{}. **{}** (id: `{}`)\n{}", i + 1, d.name, d.id, focus)
+    }).collect();
+
+    format!(r#"你是一位专业的文学评论家和写作技巧研究者。请全面分析以下小说章节，同时从以下所有维度提取写作技巧和模式。
+
+## 分析维度
+
+{}
+
+## 输出要求
+
+请输出JSON格式，按维度分组：
+{{
+  "dimensions": {{
+    "<dimension_id>": {{
+      "patterns": [
+        {{
+          "name": "模式名称（简洁、有辨识度）",
+          "description": "详细描述该写作技巧，包括何时使用、效果如何",
+          "exemplary_passages": [
+            {{
+              "text": "原文摘录（100-300字，完整展示该技巧）",
+              "chapter": 章节序号(数字),
+              "context": "该段落的上下文和场景说明",
+              "technique_notes": "为什么这段是该技巧的好范例"
+            }}
+          ],
+          "frequency": "高/中/低（该技巧在这批章节中出现的频率）",
+          "applicable_scenes": ["适用场景1", "适用场景2"],
+          "quality_score": 0.0到1.0（该技巧的精妙程度和可复用价值）
+        }}
+      ]
+    }}
+  }}
+}}
+
+## 分析要求
+- 每个维度提取2-5个最有价值的模式，优先挑选独特、有学习价值的技巧
+- 范文摘录必须是原文中的实际文字，不要编造
+- 不同维度的分析结果应互不重叠
+- 如果某个维度在当前章节中没有明显特征，该维度可以返回空数组
+- 重质量轻数量，宁可少提取也不要凑数"#,
+        dim_descriptions.join("\n\n"))
+}
+
+const PROMPT_STYLE_SUMMARY: &str = r#"你是一位专业的文学评论家。根据以下从一部小说中提取的写作技巧分析，生成一份整体风格概述。
+
+请输出JSON格式：
+{
+  "overall_style": "200字左右的整体风格描述",
+  "core_characteristics": ["核心特征1", "核心特征2", ...],
+  "strengths": ["写作长处1", "写作长处2", ...],
+  "suitable_genres": ["适合的类型1", "适合的类型2", ...]
+}
+
+以下是分析数据：
+"#;
+
+/// Parse patterns array from a JSON value (used for both per-dimension and unified results)
+fn parse_patterns_from_json(dim_data: &serde_json::Value) -> Vec<ExtractedPattern> {
+    let arr = match dim_data.get("patterns").and_then(|v| v.as_array()) {
+        Some(a) => a,
+        None => return Vec::new(),
+    };
+    arr.iter().filter_map(|p| {
+        let name = p["name"].as_str().unwrap_or("").to_string();
+        if name.is_empty() { return None; }
+        let mut exemplary = Vec::new();
+        if let Some(passages) = p["exemplary_passages"].as_array() {
+            for ep in passages {
+                exemplary.push(ExemplaryPassage {
+                    text: ep["text"].as_str().unwrap_or("").to_string(),
+                    chapter: ep["chapter"].as_u64().unwrap_or(0) as usize,
+                    context: ep["context"].as_str().unwrap_or("").to_string(),
+                    technique_notes: ep["technique_notes"].as_str().unwrap_or("").to_string(),
+                });
+            }
+        }
+        Some(ExtractedPattern {
+            name,
+            description: p["description"].as_str().unwrap_or("").to_string(),
+            exemplary_passages: exemplary,
+            frequency: p["frequency"].as_str().unwrap_or("中").to_string(),
+            applicable_scenes: p["applicable_scenes"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
+            quality_score: p["quality_score"].as_f64().unwrap_or(0.5),
+        })
+    }).collect()
+}
+
+// ============================================================
+// Global analysis state store (for progress tracking / cancellation)
+// ============================================================
+
+use std::sync::OnceLock;
+static ANALYSIS_STATES: OnceLock<tokio::sync::Mutex<HashMap<String, Arc<Mutex<AnalysisState>>>>> = OnceLock::new();
+
+fn get_analysis_states() -> &'static tokio::sync::Mutex<HashMap<String, Arc<Mutex<AnalysisState>>>> {
+    ANALYSIS_STATES.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+// ============================================================
+// Phase 1: CRUD Commands
+// ============================================================
+
+#[tauri::command]
+pub async fn list_skills(app: tauri::AppHandle) -> Result<Vec<SkillMeta>, String> {
+    let skills_dir = get_skills_dir(&app)?;
+    if !skills_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut skills = Vec::new();
+    let entries = std::fs::read_dir(&skills_dir)
+        .map_err(|e| format!("读取技能目录失败: {}", e))?;
+    for entry in entries.flatten() {
+        if entry.path().is_dir() {
+            if let Ok(meta) = read_skill_meta(&entry.path()) {
+                skills.push(meta);
+            }
+        }
+    }
+    skills.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Ok(skills)
+}
+
+#[tauri::command]
+pub async fn get_skill(app: tauri::AppHandle, skill_id: String) -> Result<SkillMeta, String> {
+    let skill_dir = get_skill_dir(&app, &skill_id)?;
+    read_skill_meta(&skill_dir)
+}
+
+#[tauri::command]
+pub async fn create_skill(
+    app: tauri::AppHandle,
+    name: String,
+    description: String,
+    tags: Option<Vec<String>>,
+) -> Result<SkillMeta, String> {
+    let id = Uuid::new_v4().to_string();
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let skill_dir = get_skill_dir(&app, &id)?;
+    std::fs::create_dir_all(&skill_dir)
+        .map_err(|e| format!("创建技能目录失败: {}", e))?;
+    std::fs::create_dir_all(skill_dir.join("knowledge"))
+        .map_err(|e| format!("创建知识目录失败: {}", e))?;
+    std::fs::create_dir_all(skill_dir.join("novels"))
+        .map_err(|e| format!("创建小说目录失败: {}", e))?;
+
+    let meta = SkillMeta {
+        id,
+        name,
+        description,
+        source_novels: Vec::new(),
+        created_at: now.clone(),
+        updated_at: now,
+        status: "draft".into(),
+        analysis_config: AnalysisConfig::default(),
+        dimensions: Vec::new(),
+        tags: tags.unwrap_or_default(),
+        capability_scores: HashMap::new(),
+    };
+    write_skill_meta(&skill_dir, &meta)?;
+    Ok(meta)
+}
+
+#[tauri::command]
+pub async fn update_skill(
+    app: tauri::AppHandle,
+    skill_id: String,
+    name: Option<String>,
+    description: Option<String>,
+    tags: Option<Vec<String>>,
+) -> Result<SkillMeta, String> {
+    let skill_dir = get_skill_dir(&app, &skill_id)?;
+    let mut meta = read_skill_meta(&skill_dir)?;
+    if let Some(n) = name { meta.name = n; }
+    if let Some(d) = description { meta.description = d; }
+    if let Some(t) = tags { meta.tags = t; }
+    meta.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    write_skill_meta(&skill_dir, &meta)?;
+    Ok(meta)
+}
+
+#[tauri::command]
+pub async fn delete_skill(app: tauri::AppHandle, skill_id: String) -> Result<GenericResult, String> {
+    let skill_dir = get_skill_dir(&app, &skill_id)?;
+    if skill_dir.exists() {
+        std::fs::remove_dir_all(&skill_dir)
+            .map_err(|e| format!("删除技能失败: {}", e))?;
+    }
+    Ok(GenericResult { success: true, data: None, error: None })
+}
+
+// ============================================================
+// Chapter Splitting Helpers
+// ============================================================
+
+/// All candidate patterns for auto-detection, ordered by specificity
+fn chapter_candidate_patterns() -> Vec<(&'static str, regex::Regex)> {
+    // CN number component shared across patterns
+    // Matches: 零一二三四五六七八九十百千万亿 and Arabic digits, and combos like 一百二十三
+    let cn_num = r"[零一二三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟\d]+";
+
+    let patterns: Vec<(&str, String)> = vec![
+        // ---- "第X章" family (most common) ----
+        ("第X章", format!(r"(?m)^\s*第{cn_num}章[^\n]*")),
+        // ---- "第X节" ----
+        ("第X节", format!(r"(?m)^\s*第{cn_num}节[^\n]*")),
+        // ---- "第X回" (classical novels) ----
+        ("第X回", format!(r"(?m)^\s*第{cn_num}回[^\n]*")),
+        // ---- "第X篇" ----
+        ("第X篇", format!(r"(?m)^\s*第{cn_num}篇[^\n]*")),
+        // ---- "第X卷" (volume-level, less common as chapter) ----
+        ("第X卷", format!(r"(?m)^\s*第{cn_num}卷[^\n]*")),
+        // ---- "第X部" ----
+        ("第X部", format!(r"(?m)^\s*第{cn_num}部[^\n]*")),
+        // ---- "第X集" ----
+        ("第X集", format!(r"(?m)^\s*第{cn_num}集[^\n]*")),
+        // ---- "第X幕" (screenplay/drama style) ----
+        ("第X幕", format!(r"(?m)^\s*第{cn_num}幕[^\n]*")),
+        // ---- "第X番" ----
+        ("第X番", format!(r"(?m)^\s*第{cn_num}番[^\n]*")),
+        // ---- "第X话" ----
+        ("第X话", format!(r"(?m)^\s*第{cn_num}[话話][^\n]*")),
+        // ---- "Chapter N" (English) ----
+        ("Chapter N", r"(?mi)^\s*chapter\s+\d+[^\n]*".to_string()),
+        // ---- Bare numeric: "001.", "1.", "001 ", standalone number lines ----
+        ("数字章节", r"(?m)^\s*\d{1,4}[.、]\s*\S[^\n]*".to_string()),
+        // ---- "卷X 章X" combo ----
+        ("卷X章X", format!(r"(?m)^\s*卷{cn_num}\s+第?{cn_num}章[^\n]*")),
+        // ---- "正文 第X章" (some sites prepend 正文) ----
+        ("正文第X章", format!(r"(?m)^\s*正文\s+第{cn_num}章[^\n]*")),
+        // ---- "引子/楔子/序章/序/尾声/番外" as standalone section headers ----
+        ("特殊章节", r"(?m)^\s*(引子|楔子|序章|序幕|序言|尾声|番外|终章|后记|前言|楔|序)[^\n]*".to_string()),
+    ];
+
+    patterns.into_iter()
+        .filter_map(|(name, pat)| {
+            regex::Regex::new(&pat).ok().map(|re| (name, re))
+        })
+        .collect()
+}
+
+/// Split text using a regex. Captures the whole line containing the match as title.
+fn split_by_regex(text: &str, re: &regex::Regex) -> Vec<(String, String)> {
+    // Find all match positions; for each match, expand to the full line for the title
+    let matches: Vec<(usize, String)> = re.find_iter(text)
+        .map(|m| {
+            let title = m.as_str().trim().to_string();
+            // Use the start of the line (start of match after trimming is fine)
+            (m.start(), title)
+        })
+        .collect();
+
+    if matches.is_empty() {
+        return vec![("全文".into(), text.to_string())];
+    }
+
+    let mut chapters = Vec::new();
+    for (i, (start, title)) in matches.iter().enumerate() {
+        let end = if i + 1 < matches.len() {
+            matches[i + 1].0
+        } else {
+            text.len()
+        };
+        let content = text[*start..end].to_string();
+        // Skip very short "chapters" (< 50 chars of actual content) — likely false positives
+        // But keep them if it's the only match
+        if matches.len() == 1 || content.trim().len() > 50 {
+            chapters.push((title.clone(), content));
+        }
+    }
+
+    if chapters.is_empty() {
+        vec![("全文".into(), text.to_string())]
+    } else {
+        chapters
+    }
+}
+
+/// Auto-detect the best chapter splitting strategy
+fn auto_split_chapters(text: &str) -> Vec<(String, String)> {
+    let candidates = chapter_candidate_patterns();
+    let text_len = text.len();
+
+    // We need a minimum number of matches and reasonable avg chapter size
+    let mut best: Option<(usize, Vec<(String, String)>, &str)> = None; // (score, chapters, pattern_name)
+
+    for (name, re) in &candidates {
+        // Skip "特殊章节" in the primary pass — we'll merge those later
+        if *name == "特殊章节" {
+            continue;
+        }
+
+        let match_count = re.find_iter(text).count();
+        if match_count == 0 {
+            continue;
+        }
+
+        let chapters = split_by_regex(text, re);
+        let ch_count = chapters.len();
+
+        if ch_count < 2 {
+            continue; // Need at least 2 chapters to be a valid split
+        }
+
+        // Calculate avg chapter size
+        let avg_size = text_len / ch_count;
+
+        // Score: prefer patterns that give reasonable chapter sizes (1000-20000 chars)
+        // and a decent number of chapters
+        let size_score = if avg_size >= 500 && avg_size <= 30000 {
+            100
+        } else if avg_size >= 200 && avg_size <= 50000 {
+            50
+        } else {
+            10
+        };
+
+        let count_score = ch_count.min(500); // More chapters = more confidence (capped)
+
+        let total_score = size_score * count_score;
+
+        if best.as_ref().map_or(true, |(s, _, _)| total_score > *s) {
+            best = Some((total_score, chapters, name));
+        }
+    }
+
+    match best {
+        Some((_, chapters, _)) => {
+            chapters
+        }
+        None => {
+            // Last resort: try splitting by blank-line separated blocks if they look like chapters
+            // Or just return the whole text
+            vec![("全文".into(), text.to_string())]
+        }
+    }
+}
+
+// ============================================================
+// Phase 2: Novel Import
+// ============================================================
+
+/// 诊断命令：预览文件内容和章节匹配情况
+#[tauri::command]
+pub async fn preview_novel_chapters(
+    file_path: String,
+    chapter_pattern: Option<String>,
+) -> Result<serde_json::Value, String> {
+    // Read with encoding detection
+    let bytes = std::fs::read(&file_path)
+        .map_err(|e| format!("读取文件失败: {}", e))?;
+
+    let raw = match String::from_utf8(bytes.clone()) {
+        Ok(s) => s,
+        Err(_) => {
+            // Not valid UTF-8; decode as GBK (covers GB2312/GB18030 common subset).
+            // Always use GBK result — falling back to UTF-8 lossy on a GBK file produces garbage.
+            let (decoded, _, _) = encoding_rs::GBK.decode(&bytes);
+            decoded.into_owned()
+        }
+    };
+
+    let total_chars = raw.chars().count();
+    let total_bytes = raw.len();
+
+    // Show first 2000 chars
+    let preview: String = raw.chars().take(2000).collect();
+
+    // Check line endings
+    let has_crlf = raw.contains("\r\n");
+    let has_cr_only = !has_crlf && raw.contains('\r');
+    let has_lf = raw.contains('\n');
+    let line_ending = if has_crlf { "CRLF (\\r\\n)" } else if has_cr_only { "CR only (\\r)" } else if has_lf { "LF (\\n)" } else { "No line breaks found!" };
+
+    let line_count = raw.lines().count();
+
+    // Test all candidate patterns
+    let mut pattern_results = Vec::new();
+
+    if let Some(ref custom) = chapter_pattern {
+        if let Ok(re) = regex::Regex::new(custom) {
+            let matches: Vec<String> = re.find_iter(&raw).take(5).map(|m| m.as_str().trim().to_string()).collect();
+            let count = re.find_iter(&raw).count();
+            pattern_results.push(serde_json::json!({
+                "pattern": custom,
+                "name": "自定义",
+                "matches": count,
+                "first_5": matches,
+            }));
+        }
+    }
+
+    for (name, re) in chapter_candidate_patterns() {
+        let count = re.find_iter(&raw).count();
+        let first_5: Vec<String> = re.find_iter(&raw).take(5).map(|m| m.as_str().trim().to_string()).collect();
+        pattern_results.push(serde_json::json!({
+            "pattern": re.as_str(),
+            "name": name,
+            "matches": count,
+            "first_5": first_5,
+        }));
+    }
+
+    // Auto-detect result
+    let auto_chapters = auto_split_chapters(&raw);
+
+    Ok(serde_json::json!({
+        "total_chars": total_chars,
+        "total_bytes": total_bytes,
+        "line_count": line_count,
+        "line_ending": line_ending,
+        "preview_first_2000": preview,
+        "pattern_results": pattern_results,
+        "auto_detected_chapters": auto_chapters.len(),
+        "auto_first_5_titles": auto_chapters.iter().take(5).map(|(t, _)| t.clone()).collect::<Vec<_>>(),
+    }))
+}
+
+#[tauri::command]
+pub async fn import_novel_to_skill(
+    app: tauri::AppHandle,
+    skill_id: String,
+    file_path: String,
+    title: String,
+    author: String,
+    chapter_pattern: Option<String>,
+) -> Result<ImportResult, String> {
+    let skill_dir = get_skill_dir(&app, &skill_id)?;
+    let novel_id = Uuid::new_v4().to_string();
+    let novel_dir = skill_dir.join("novels").join(&novel_id);
+    let chapters_dir = novel_dir.join("chapters");
+    std::fs::create_dir_all(&chapters_dir)
+        .map_err(|e| format!("创建小说目录失败: {}", e))?;
+
+    // Read the whole txt file, with encoding detection for GBK/GB2312/etc.
+    let raw = {
+        let bytes = std::fs::read(&file_path)
+            .map_err(|e| format!("读取文件失败: {}", e))?;
+        match String::from_utf8(bytes.clone()) {
+            Ok(s) => s,
+            Err(_) => {
+                // Not valid UTF-8; decode as GBK (covers GB2312/GB18030 common subset).
+                // Always use GBK result — falling back to UTF-8 lossy on a GBK file produces garbage.
+                let (decoded, _, _) = encoding_rs::GBK.decode(&bytes);
+                decoded.into_owned()
+            }
+        }
+    };
+
+    // Chapter splitting: use user pattern or auto-detect
+    let chapters: Vec<(String, String)> = if let Some(ref custom) = chapter_pattern {
+        // User-provided custom regex
+        let re = regex::Regex::new(custom)
+            .map_err(|e| format!("章节正则无效: {}", e))?;
+        split_by_regex(&raw, &re)
+    } else {
+        // Auto-detect: try multiple common patterns, pick the one that gives best results
+        auto_split_chapters(&raw)
+    };
+
+    // Write each chapter
+    for (i, (_, content)) in chapters.iter().enumerate() {
+        let filename = format!("{:03}.txt", i + 1);
+        std::fs::write(chapters_dir.join(&filename), content)
+            .map_err(|e| format!("写入章节失败: {}", e))?;
+    }
+
+    let total = chapters.len();
+    let first_title = chapters.first().map(|(t, _)| t.clone()).unwrap_or_default();
+    let last_title = chapters.last().map(|(t, _)| t.clone()).unwrap_or_default();
+
+    // Save novel metadata
+    let novel = SourceNovel {
+        id: novel_id.clone(),
+        title: title.clone(),
+        author: author.clone(),
+        total_chapters: total,
+        imported_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+    };
+    let novel_meta_path = novel_dir.join("meta.yaml");
+    let novel_yaml = serde_yaml::to_string(&novel)
+        .map_err(|e| format!("序列化小说元数据失败: {}", e))?;
+    std::fs::write(&novel_meta_path, novel_yaml)
+        .map_err(|e| format!("写入小说元数据失败: {}", e))?;
+
+    // Update skill meta
+    let mut meta = read_skill_meta(&skill_dir)?;
+    meta.source_novels.push(novel);
+    meta.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    write_skill_meta(&skill_dir, &meta)?;
+
+    Ok(ImportResult {
+        success: true,
+        novel_id,
+        total_chapters: total,
+        first_chapter_title: first_title,
+        last_chapter_title: last_title,
+        error: None,
+    })
+}
+
+// ============================================================
+// Model Context Query (models.dev)
+// ============================================================
+
+/// Cached models.dev data (provider -> model -> context)
+static MODELS_DEV_CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>> = std::sync::OnceLock::new();
+
+fn models_dev_mutex() -> &'static tokio::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>> {
+    MODELS_DEV_CACHE.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+/// Query model context window from models.dev API.
+/// Returns { context: number, output: number, model_name: string, provider: string } or error.
+#[tauri::command]
+pub async fn query_model_context(model: String) -> Result<serde_json::Value, String> {
+    // Fetch with 15-min cache
+    let data = {
+        let mut guard = models_dev_mutex().lock().await;
+        let now = std::time::Instant::now();
+        if let Some((ts, ref cached)) = *guard {
+            if now.duration_since(ts).as_secs() < 900 {
+                cached.clone()
+            } else {
+                let fetched = fetch_models_dev().await?;
+                *guard = Some((now, fetched.clone()));
+                fetched
+            }
+        } else {
+            let fetched = fetch_models_dev().await?;
+            *guard = Some((now, fetched.clone()));
+            fetched
+        }
+    };
+
+    // Search: the model id might be "gpt-4o", "claude-sonnet-4-20250514", "deepseek-chat", etc.
+    // models.dev structure: { provider: { models: { model_id: { limit: { context, output } } } } }
+    let obj = data.as_object().ok_or("models.dev 数据格式异常")?;
+
+    // First try exact match across all providers
+    for (provider_id, provider_val) in obj {
+        if let Some(models) = provider_val.get("models").and_then(|m| m.as_object()) {
+            if let Some(model_data) = models.get(&model) {
+                return Ok(build_model_info(provider_id, &model, model_data));
+            }
+        }
+    }
+
+    // Fuzzy match: model string might be a substring of the full id, or vice versa
+    let model_lower = model.to_lowercase();
+    for (provider_id, provider_val) in obj {
+        if let Some(models) = provider_val.get("models").and_then(|m| m.as_object()) {
+            for (mid, mdata) in models {
+                let mid_lower = mid.to_lowercase();
+                // Match: "gpt-4o" in "openai/gpt-4o", or "claude-sonnet-4-20250514" contains "claude-sonnet-4"
+                if mid_lower.contains(&model_lower)
+                    || model_lower.contains(&mid_lower)
+                    || mid_lower.split('/').last().map_or(false, |s| s == model_lower)
+                    || mid_lower.split('/').last().map_or(false, |s| model_lower.contains(s))
+                {
+                    return Ok(build_model_info(provider_id, mid, mdata));
+                }
+            }
+        }
+    }
+
+    Err(format!("未在 models.dev 中找到模型: {}", model))
+}
+
+fn build_model_info(provider: &str, model_id: &str, data: &serde_json::Value) -> serde_json::Value {
+    let context = data.pointer("/limit/context").and_then(|v| v.as_u64()).unwrap_or(0);
+    let output = data.pointer("/limit/output").and_then(|v| v.as_u64()).unwrap_or(0);
+    let name = data.get("name").and_then(|v| v.as_str()).unwrap_or(model_id);
+    serde_json::json!({
+        "context": context,
+        "output": output,
+        "model_name": name,
+        "model_id": model_id,
+        "provider": provider,
+    })
+}
+
+async fn fetch_models_dev() -> Result<serde_json::Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("创建HTTP客户端失败: {}", e))?;
+    let resp = client.get("https://models.dev/api.json")
+        .send().await
+        .map_err(|e| format!("请求 models.dev 失败: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("models.dev 返回 {}", resp.status()));
+    }
+    resp.json::<serde_json::Value>().await
+        .map_err(|e| format!("解析 models.dev 响应失败: {}", e))
+}
+
+/// Calculate batch char budget from model context window.
+/// Rule: use 50% of context for input text (rest for prompt template + response).
+/// 1 Chinese char ≈ 1.5 tokens on average.
+fn calc_batch_char_budget(context_tokens: usize) -> usize {
+    // Reserve 50% of context for chapter text, rest for prompt + response
+    let tokens_for_text = context_tokens / 2;
+    // 1 Chinese char ≈ 1.5 tokens → chars = tokens / 1.5
+    let chars = (tokens_for_text as f64 / 1.5) as usize;
+    // Clamp to reasonable range: min 10K, max 200K
+    chars.clamp(10_000, 200_000)
+}
+
+// ============================================================
+// Phase 3: Analysis Pipeline
+// ============================================================
+
+#[tauri::command]
+pub async fn start_skill_analysis(
+    app: tauri::AppHandle,
+    skill_id: String,
+    novel_id: String,
+    batch_size: Option<usize>,
+    max_workers: Option<usize>,
+    dimensions: Option<Vec<String>>,
+    endpoint: String,
+    api_key: String,
+    model: String,
+    context_length: Option<usize>,  // model context window in tokens (from models.dev)
+) -> Result<GenericResult, String> {
+    let skill_dir = get_skill_dir(&app, &skill_id)?;
+    let mut meta = read_skill_meta(&skill_dir)?;
+
+    let batch_sz = batch_size.unwrap_or(meta.analysis_config.batch_size);
+    let workers = max_workers.unwrap_or(meta.analysis_config.max_parallel_workers);
+
+    // Get selected dimensions
+    let selected_dims: Vec<AnalysisDimension> = if let Some(dim_ids) = dimensions {
+        meta.analysis_config.analysis_dimensions.iter()
+            .filter(|d| dim_ids.contains(&d.id))
+            .cloned()
+            .collect()
+    } else {
+        meta.analysis_config.analysis_dimensions.clone()
+    };
+
+    if selected_dims.is_empty() {
+        return Ok(GenericResult { success: false, data: None, error: Some("未选择分析维度".into()) });
+    }
+
+    // Read chapter files
+    let chapters_dir = skill_dir.join("novels").join(&novel_id).join("chapters");
+    let mut chapter_files: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&chapters_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().map_or(false, |e| e == "txt") {
+                chapter_files.push(p);
+            }
+        }
+    }
+    chapter_files.sort();
+
+    if chapter_files.is_empty() {
+        return Ok(GenericResult { success: false, data: None, error: Some("未找到章节文件".into()) });
+    }
+
+    // Read all chapter texts (no truncation — full content preserved)
+    let mut chapter_texts: Vec<(usize, String)> = Vec::new();
+    for (i, path) in chapter_files.iter().enumerate() {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        chapter_texts.push((i + 1, text));
+    }
+
+    // Dynamic batching: group chapters so each batch's total char count stays
+    // under a budget. This avoids both truncation and context window overflow.
+    // If context_length is provided (from models.dev), calculate budget dynamically;
+    // otherwise fall back to 60K chars (~40K tokens, safe for most 128K models).
+    // batch_sz is used as the *max* chapters per batch (upper bound).
+    let batch_char_budget = context_length
+        .map(|ctx| calc_batch_char_budget(ctx))
+        .unwrap_or(60_000);
+    let batches: Vec<Vec<(usize, String)>> = {
+        let mut result: Vec<Vec<(usize, String)>> = Vec::new();
+        let mut current_batch: Vec<(usize, String)> = Vec::new();
+        let mut current_chars: usize = 0;
+
+        for (idx, text) in &chapter_texts {
+            let ch_chars = text.chars().count();
+
+            // If adding this chapter would exceed budget AND batch is non-empty, start a new batch
+            if !current_batch.is_empty()
+                && (current_chars + ch_chars > batch_char_budget || current_batch.len() >= batch_sz)
+            {
+                result.push(std::mem::take(&mut current_batch));
+                current_chars = 0;
+            }
+
+            current_chars += ch_chars;
+            current_batch.push((*idx, text.clone()));
+        }
+
+        if !current_batch.is_empty() {
+            result.push(current_batch);
+        }
+        result
+    };
+
+    // Build the unified prompt once (covers all selected dimensions)
+    let unified_prompt = build_unified_analysis_prompt(&selected_dims);
+    let dim_ids: Vec<String> = selected_dims.iter().map(|d| d.id.clone()).collect();
+
+    // ---- Checkpoint/Resume: load existing analysis results from disk ----
+    let analysis_dir = skill_dir.join("novels").join(&novel_id).join("analysis");
+    let _ = std::fs::create_dir_all(&analysis_dir);
+    let mut cached_results: Vec<BatchAnalysisResult> = Vec::new();
+    let mut cached_batch_dims: HashMap<usize, Vec<String>> = HashMap::new(); // batch_index -> completed dim_ids
+
+    if let Ok(entries) = std::fs::read_dir(&analysis_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().map_or(false, |e| e == "yaml" || e == "yml") {
+                if let Ok(content) = std::fs::read_to_string(&path) {
+                    if let Ok(result) = serde_yaml::from_str::<BatchAnalysisResult>(&content) {
+                        // Only count results for dimensions we're analyzing
+                        if dim_ids.contains(&result.dimension) {
+                            cached_batch_dims
+                                .entry(result.batch_index)
+                                .or_default()
+                                .push(result.dimension.clone());
+                            cached_results.push(result);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // A batch is "complete" if it has results for ALL selected dimensions
+    let completed_batches: std::collections::HashSet<usize> = cached_batch_dims.iter()
+        .filter(|(_, dims)| dim_ids.iter().all(|d| dims.contains(d)))
+        .map(|(batch_idx, _)| *batch_idx)
+        .collect();
+
+    let resumed_count = completed_batches.len();
+    let resumed_techniques: usize = cached_results.iter()
+        .filter(|r| completed_batches.contains(&r.batch_index))
+        .map(|r| r.patterns.len())
+        .sum();
+
+    // Build work queue: skip batches that have cached results for all dimensions
+    let mut work_items: VecDeque<WorkItem> = VecDeque::new();
+    for (batch_idx, batch) in batches.iter().enumerate() {
+        if !completed_batches.contains(&batch_idx) {
+            work_items.push_back(WorkItem {
+                batch_index: batch_idx,
+                chapter_texts: batch.clone(),
+            });
+        }
+    }
+
+    let total_tasks = batches.len();  // total = all batches (including cached)
+    let cancelled = Arc::new(AtomicBool::new(false));
+
+    let initial_workers: Vec<WorkerStatus> = (0..workers)
+        .map(|i| WorkerStatus {
+            id: i,
+            dimension: String::new(),
+            batch_range: String::new(),
+            status: "idle".into(),
+            generated_chars: 0,
+            retry_count: 0,
+            error_message: String::new(),
+        })
+        .collect();
+
+    let resume_detail = if resumed_count > 0 {
+        format!("已从缓存恢复 {}/{} 个批次（{}个技巧），继续分析剩余批次...", resumed_count, total_tasks, resumed_techniques)
+    } else {
+        String::new()
+    };
+
+    let state = Arc::new(Mutex::new(AnalysisState {
+        progress: AnalysisProgress {
+            total_tasks,
+            completed_tasks: resumed_count,  // start from cached count
+            failed_tasks: 0,
+            current_workers: initial_workers,
+            discovered_techniques: resumed_techniques,
+            latest_technique: String::new(),
+            phase: "analyzing".into(),
+            phase_detail: resume_detail,
+        },
+        cancelled: cancelled.clone(),
+    }));
+
+    // Store state for progress queries and cancellation
+    {
+        let mut states = get_analysis_states().lock().await;
+        states.insert(skill_id.clone(), state.clone());
+    }
+
+    // Update skill status
+    meta.status = "analyzing".into();
+    meta.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    write_skill_meta(&skill_dir, &meta)?;
+
+    // Launch analysis in background
+    let app_clone = app.clone();
+    let skill_id_clone = skill_id.clone();
+    let novel_id_clone = novel_id.clone();
+    let skill_dir_clone = skill_dir.clone();
+    let work_queue = Arc::new(Mutex::new(work_items));
+    // Pre-populate results with cached analysis (only from completed batches)
+    let cached_for_results: Vec<BatchAnalysisResult> = cached_results.into_iter()
+        .filter(|r| completed_batches.contains(&r.batch_index))
+        .collect();
+    let results: Arc<Mutex<Vec<BatchAnalysisResult>>> = Arc::new(Mutex::new(cached_for_results));
+
+    tokio::spawn(async move {
+        let all_cached = work_queue.lock().await.is_empty();
+
+        // Emit initial progress (shows resume info if applicable)
+        {
+            let s = state.lock().await;
+            let _ = app_clone.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+        }
+
+        let api_url = normalize_chat_url(&endpoint);
+        // Use streaming client (no global timeout — streaming can take a long time)
+        let client = match super::llm_shared::build_streaming_client() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[skill_analysis] Failed to build client: {}", e);
+                return;
+            }
+        };
+
+        if !all_cached {
+
+        // Spawn workers — each worker picks batches from the queue and analyzes ALL dimensions at once
+        let mut handles = Vec::new();
+        for worker_id in 0..workers {
+            let queue = work_queue.clone();
+            let state = state.clone();
+            let results = results.clone();
+            let cancelled = cancelled.clone();
+            let client = client.clone();
+            let api_url = api_url.clone();
+            let api_key = api_key.clone();
+            let model = model.clone();
+            let app = app_clone.clone();
+            let skill_dir = skill_dir_clone.clone();
+            let novel_id = novel_id_clone.clone();
+            let unified_prompt = unified_prompt.clone();
+            let dim_ids = dim_ids.clone();
+
+            handles.push(tokio::spawn(async move {
+                loop {
+                    if cancelled.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    // Get next work item (a batch of chapters)
+                    let item = {
+                        let mut q = queue.lock().await;
+                        q.pop_front()
+                    };
+
+                    let item = match item {
+                        Some(i) => i,
+                        None => break, // Queue empty
+                    };
+
+                    let start_ch = item.chapter_texts.first().map(|(n, _)| *n).unwrap_or(0);
+                    let end_ch = item.chapter_texts.last().map(|(n, _)| *n).unwrap_or(0);
+                    let ch_count = item.chapter_texts.len();
+
+                    // Update worker status
+                    {
+                        let mut s = state.lock().await;
+                        if let Some(w) = s.progress.current_workers.get_mut(worker_id) {
+                            w.dimension = "全维度分析".into();
+                            w.batch_range = format!("Ch {}-{} ({}章)", start_ch, end_ch, ch_count);
+                            w.status = "analyzing".into();
+                            w.generated_chars = 0;
+                            w.retry_count = 0;
+                            w.error_message.clear();
+                        }
+                        let _ = app.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+                    }
+
+                    // Build chapter text
+                    let mut chapters_text = String::new();
+                    for (num, text) in &item.chapter_texts {
+                        chapters_text.push_str(&format!("\n\n--- 第{}章 ---\n{}", num, text));
+                    }
+
+                    // Streaming LLM call for ALL dimensions
+                    let body = serde_json::json!({
+                        "model": model,
+                        "messages": [
+                            {"role": "system", "content": unified_prompt},
+                            {"role": "user", "content": format!("请分析以下章节内容（第{}章 到 第{}章，共{}章），以json格式输出：\n{}", start_ch, end_ch, ch_count, chapters_text)}
+                        ],
+                        "temperature": 0.3,
+                        "max_tokens": 8192,
+                        "stream": true,
+                        "response_format": {"type": "json_object"}
+                    });
+
+                    // Call LLM with retry + streaming
+                    let mut accumulated_content = String::new();
+                    let mut succeeded = false;
+                    let max_retries = 3u32;
+
+                    for attempt in 1..=max_retries {
+                        accumulated_content.clear();
+
+                        // Update retry status if not first attempt
+                        if attempt > 1 {
+                            let mut s = state.lock().await;
+                            if let Some(w) = s.progress.current_workers.get_mut(worker_id) {
+                                w.status = "retrying".into();
+                                w.retry_count = (attempt - 1) as usize;
+                                w.generated_chars = 0;
+                            }
+                            let _ = app.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+                        }
+
+                        let resp = client.post(&api_url)
+                            .header("Authorization", format!("Bearer {}", api_key))
+                            .header("Content-Type", "application/json")
+                            .json(&body)
+                            .send()
+                            .await;
+
+                        match resp {
+                            Ok(r) if r.status().is_success() => {
+                                // Reset error on successful connection
+                                {
+                                    let mut s = state.lock().await;
+                                    if let Some(w) = s.progress.current_workers.get_mut(worker_id) {
+                                        w.status = "analyzing".into();
+                                        w.error_message.clear();
+                                    }
+                                    let _ = app.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+                                }
+
+                                // Stream SSE chunks
+                                let mut stream = r.bytes_stream();
+                                let mut buffer = String::new();
+                                let read_timeout = std::time::Duration::from_secs(120);
+                                let mut last_progress_emit = std::time::Instant::now();
+                                let mut stream_error: Option<String> = None;
+
+                                'stream_loop: loop {
+                                    if cancelled.load(Ordering::Relaxed) { break; }
+
+                                    let chunk_result = match tokio::time::timeout(read_timeout, stream.next()).await {
+                                        Ok(Some(result)) => result,
+                                        Ok(None) => break, // stream ended normally
+                                        Err(_) => {
+                                            // Timeout
+                                            if accumulated_content.is_empty() {
+                                                stream_error = Some("流式响应超时(120s无数据)".into());
+                                            }
+                                            break 'stream_loop;
+                                        }
+                                    };
+
+                                    match chunk_result {
+                                        Ok(chunk) => {
+                                            let text = String::from_utf8_lossy(&chunk);
+                                            buffer.push_str(&text);
+
+                                            while let Some(pos) = buffer.find('\n') {
+                                                let line = buffer[..pos].trim().to_string();
+                                                buffer = buffer[pos + 1..].to_string();
+
+                                                if line.starts_with("data: ") {
+                                                    let data = &line[6..];
+                                                    if data == "[DONE]" { break 'stream_loop; }
+
+                                                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
+                                                        if let Some(c) = json.pointer("/choices/0/delta/content").and_then(|c| c.as_str()) {
+                                                            accumulated_content.push_str(c);
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            // Emit progress update every 500ms
+                                            if last_progress_emit.elapsed().as_millis() > 500 {
+                                                last_progress_emit = std::time::Instant::now();
+                                                let mut s = state.lock().await;
+                                                if let Some(w) = s.progress.current_workers.get_mut(worker_id) {
+                                                    w.generated_chars = accumulated_content.chars().count();
+                                                }
+                                                let _ = app.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+                                            }
+                                        }
+                                        Err(e) => {
+                                            stream_error = Some(format!("流中断: {}", e));
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                if !accumulated_content.is_empty() {
+                                    succeeded = true;
+                                    break; // success — got data
+                                }
+
+                                // Stream failed with no data
+                                let err_msg = stream_error.unwrap_or_else(|| "流式响应无数据".into());
+                                eprintln!("[skill_analysis] Worker {} attempt {} stream failed: {}", worker_id, attempt, err_msg);
+                                let mut s = state.lock().await;
+                                if let Some(w) = s.progress.current_workers.get_mut(worker_id) {
+                                    w.error_message = err_msg;
+                                }
+                                let _ = app.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+                            }
+                            Ok(r) => {
+                                let status = r.status();
+                                let err_text = r.text().await.unwrap_or_default();
+                                let err_msg = format!("HTTP {} - {}", status, if err_text.len() > 200 { &err_text[..200] } else { &err_text });
+                                eprintln!("[skill_analysis] Worker {} attempt {} failed: {}", worker_id, attempt, err_msg);
+                                let mut s = state.lock().await;
+                                if let Some(w) = s.progress.current_workers.get_mut(worker_id) {
+                                    w.error_message = err_msg;
+                                }
+                                let _ = app.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+                            }
+                            Err(e) => {
+                                let err_msg = format!("连接失败: {}", e);
+                                eprintln!("[skill_analysis] Worker {} attempt {} error: {}", worker_id, attempt, err_msg);
+                                let mut s = state.lock().await;
+                                if let Some(w) = s.progress.current_workers.get_mut(worker_id) {
+                                    w.error_message = err_msg;
+                                }
+                                let _ = app.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+                            }
+                        }
+
+                        // Wait before retry (exponential backoff)
+                        if attempt < max_retries {
+                            let wait_secs = attempt as u64 * 5;
+                            {
+                                let mut s = state.lock().await;
+                                if let Some(w) = s.progress.current_workers.get_mut(worker_id) {
+                                    w.status = "retrying".into();
+                                    w.error_message = format!("{}，{}秒后重试({}/{})", w.error_message, wait_secs, attempt, max_retries);
+                                }
+                                let _ = app.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+                        }
+                    }
+
+                    // If all retries exhausted, mark as error and skip to next batch
+                    if !succeeded {
+                        eprintln!("[skill_analysis] Worker {} skipping batch Ch {}-{} after {} failed attempts", worker_id, start_ch, end_ch, max_retries);
+                        let mut s = state.lock().await;
+                        if let Some(w) = s.progress.current_workers.get_mut(worker_id) {
+                            w.status = "error".into();
+                            w.error_message = format!("Ch {}-{} 已跳过（{}次重试均失败）", start_ch, end_ch, max_retries);
+                        }
+                        s.progress.completed_tasks += 1;
+                        s.progress.failed_tasks += 1;
+                        let _ = app.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+                        continue; // skip to next work item
+                    }
+
+                    // Parse unified result — extract per-dimension patterns
+                    let mut total_techniques = 0usize;
+                    let mut latest_name = String::new();
+
+                    if succeeded {
+                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&accumulated_content) {
+                            let dims_obj = parsed.get("dimensions").and_then(|d| d.as_object());
+
+                            for dim_id in &dim_ids {
+                                let patterns = if let Some(dim_data) = dims_obj.and_then(|d| d.get(dim_id.as_str())) {
+                                    parse_patterns_from_json(dim_data)
+                                } else {
+                                    Vec::new()
+                                };
+
+                                total_techniques += patterns.len();
+                                if let Some(first) = patterns.first() {
+                                    latest_name = first.name.clone();
+                                }
+
+                                let batch_result = BatchAnalysisResult {
+                                    batch_index: item.batch_index,
+                                    dimension: dim_id.clone(),
+                                    patterns,
+                                };
+
+                                // Save raw analysis to disk
+                                let analysis_dir = skill_dir.join("novels").join(&novel_id).join("analysis");
+                                let _ = std::fs::create_dir_all(&analysis_dir);
+                                let batch_file = analysis_dir.join(format!("{}_{:03}_{:03}.yaml", dim_id, start_ch, end_ch));
+                                if let Ok(yaml) = serde_yaml::to_string(&batch_result) {
+                                    let _ = std::fs::write(&batch_file, yaml);
+                                }
+
+                                results.lock().await.push(batch_result);
+                            }
+                        }
+                    }
+
+                    // Update progress
+                    {
+                        let mut s = state.lock().await;
+                        s.progress.completed_tasks += 1;
+                        s.progress.discovered_techniques += total_techniques;
+                        if !latest_name.is_empty() {
+                            s.progress.latest_technique = latest_name;
+                        }
+                        if let Some(w) = s.progress.current_workers.get_mut(worker_id) {
+                            w.status = "done".into();
+                        }
+
+                        let _ = app.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+                    }
+                }
+
+                // Mark worker idle
+                {
+                    let mut s = state.lock().await;
+                    if let Some(w) = s.progress.current_workers.get_mut(worker_id) {
+                        w.status = "idle".into();
+                    }
+                }
+            }));
+        }
+
+        // Wait for all workers, detect panics
+        for (i, h) in handles.into_iter().enumerate() {
+            match h.await {
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("[skill_analysis] Worker {} panicked: {:?}", i, e);
+                    let mut s = state.lock().await;
+                    if let Some(w) = s.progress.current_workers.get_mut(i) {
+                        w.status = "error".into();
+                        w.error_message = format!("Worker异常退出: {}", e);
+                    }
+                    s.progress.failed_tasks += 1;
+                    let _ = app_clone.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+                }
+            }
+        }
+
+        // Check cancellation
+        if cancelled.load(Ordering::Relaxed) {
+            let mut s = state.lock().await;
+            s.progress.phase = "cancelled".into();
+            s.progress.phase_detail = "用户取消了分析".into();
+            let _ = app_clone.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+
+            if let Ok(mut meta) = read_skill_meta(&skill_dir_clone) {
+                meta.status = "draft".into();
+                meta.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                let _ = write_skill_meta(&skill_dir_clone, &meta);
+            }
+            return;
+        }
+
+        } // end if !all_cached
+
+        // Synthesis phase
+        {
+            let mut s = state.lock().await;
+            s.progress.phase = "synthesizing".into();
+            s.progress.phase_detail = "正在合并分析结果...".into();
+            let _ = app_clone.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+        }
+
+        let all_results = results.lock().await.clone();
+
+        // If no results at all, mark as error
+        if all_results.is_empty() {
+            let mut s = state.lock().await;
+            s.progress.phase = "error".into();
+            s.progress.phase_detail = "所有分析任务均失败，未获得任何结果".into();
+            let _ = app_clone.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+
+            if let Ok(mut meta) = read_skill_meta(&skill_dir_clone) {
+                meta.status = "error".into();
+                meta.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                let _ = write_skill_meta(&skill_dir_clone, &meta);
+            }
+            return;
+        }
+
+        // Group by dimension
+        let mut by_dimension: HashMap<String, Vec<&BatchAnalysisResult>> = HashMap::new();
+        for r in &all_results {
+            by_dimension.entry(r.dimension.clone()).or_default().push(r);
+        }
+
+        let mut all_kb_entries: Vec<(String, Vec<SkillKBEntry>)> = Vec::new();
+        let mut capability_scores: HashMap<String, f64> = HashMap::new();
+        let total_dims = by_dimension.len();
+
+        for (dim_idx, (dim_id, batch_results)) in by_dimension.iter().enumerate() {
+            let dim_name = selected_dims.iter()
+                .find(|d| d.id == *dim_id)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| dim_id.clone());
+
+            // Update phase detail
+            {
+                let mut s = state.lock().await;
+                s.progress.phase_detail = format!("合成维度: {} ({}/{})", dim_name, dim_idx + 1, total_dims);
+                let _ = app_clone.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+            }
+
+            // Collect all patterns for this dimension
+            let all_patterns: Vec<&ExtractedPattern> = batch_results.iter()
+                .flat_map(|r| r.patterns.iter())
+                .collect();
+
+            if all_patterns.is_empty() {
+                continue;
+            }
+
+            // If there are many patterns, use LLM to synthesize; otherwise use directly
+            let final_patterns: Vec<ExtractedPattern> = if all_patterns.len() > 8 {
+                // Call LLM for synthesis (with 120s timeout)
+                let patterns_json = serde_json::to_string(&all_patterns).unwrap_or_default();
+                let synthesis_prompt = PROMPT_SYNTHESIS.replace("{dimension}", &dim_name);
+
+                let body = serde_json::json!({
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": synthesis_prompt},
+                        {"role": "user", "content": format!("请合并以下写作模式分析结果，以json格式输出：\n{}", patterns_json)}
+                    ],
+                    "temperature": 0.3,
+                    "max_tokens": 4096,
+                    "response_format": {"type": "json_object"}
+                });
+
+                let resp = tokio::time::timeout(
+                    std::time::Duration::from_secs(120),
+                    client.post(&api_url)
+                        .header("Authorization", format!("Bearer {}", api_key))
+                        .header("Content-Type", "application/json")
+                        .json(&body)
+                        .send()
+                ).await;
+
+                match resp {
+                    Ok(Ok(r)) if r.status().is_success() => {
+                        if let Ok(json) = r.json::<serde_json::Value>().await {
+                            if let Some(content) = json["choices"][0]["message"]["content"].as_str() {
+                                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(content) {
+                                    let synthesized = parse_patterns_from_json(&parsed);
+                                    if synthesized.is_empty() {
+                                        all_patterns.into_iter().cloned().collect()
+                                    } else {
+                                        synthesized
+                                    }
+                                } else {
+                                    all_patterns.into_iter().cloned().collect()
+                                }
+                            } else {
+                                all_patterns.into_iter().cloned().collect()
+                            }
+                        } else {
+                            all_patterns.into_iter().cloned().collect()
+                        }
+                    }
+                    Ok(Ok(r)) => {
+                        eprintln!("[skill_analysis] Synthesis LLM error for {}: HTTP {}", dim_id, r.status());
+                        all_patterns.into_iter().cloned().collect()
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("[skill_analysis] Synthesis LLM request error for {}: {}", dim_id, e);
+                        all_patterns.into_iter().cloned().collect()
+                    }
+                    Err(_) => {
+                        eprintln!("[skill_analysis] Synthesis LLM timeout for {} (120s)", dim_id);
+                        all_patterns.into_iter().cloned().collect()
+                    }
+                }
+            } else {
+                all_patterns.into_iter().cloned().collect()
+            };
+
+            // Convert to KB entries
+            let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            let kb_entries: Vec<SkillKBEntry> = final_patterns.iter().map(|p| {
+                SkillKBEntry {
+                    id: Uuid::new_v4().to_string(),
+                    category: dim_id.clone(),
+                    name: p.name.clone(),
+                    description: p.description.clone(),
+                    exemplary_passages: p.exemplary_passages.clone(),
+                    source_novel_id: novel_id_clone.clone(),
+                    source_chapters: p.exemplary_passages.iter().map(|e| e.chapter).collect(),
+                    dimension: dim_id.clone(),
+                    tags: p.applicable_scenes.clone(),
+                    quality_score: p.quality_score,
+                    created_at: now.clone(),
+                }
+            }).collect();
+
+            // Calculate capability score for this dimension
+            let avg_quality = if kb_entries.is_empty() {
+                0.0
+            } else {
+                kb_entries.iter().map(|e| e.quality_score).sum::<f64>() / kb_entries.len() as f64
+            };
+            let count_factor = (kb_entries.len() as f64 / 5.0).min(1.0);
+            capability_scores.insert(dim_id.clone(), avg_quality * 0.7 + count_factor * 0.3);
+
+            all_kb_entries.push((dim_id.clone(), kb_entries));
+        }
+
+        // Write KB entries
+        for (dim_id, entries) in &all_kb_entries {
+            // Merge with existing entries
+            let mut existing = read_skill_kb(&skill_dir_clone, dim_id);
+            existing.extend(entries.clone());
+            let _ = write_skill_kb(&skill_dir_clone, dim_id, &existing);
+        }
+
+        // Generate overall style summary
+        {
+            let mut s = state.lock().await;
+            s.progress.phase = "summarizing".into();
+            s.progress.phase_detail = "正在生成整体风格总结...".into();
+            let _ = app_clone.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+        }
+
+        let all_entries_summary: Vec<String> = all_kb_entries.iter()
+            .flat_map(|(_, entries)| entries.iter().map(|e| format!("[{}] {}: {}", e.dimension, e.name, e.description)))
+            .take(50) // Limit for prompt size
+            .collect();
+
+        let summary_text = all_entries_summary.join("\n");
+        let summary_body = serde_json::json!({
+            "model": model,
+            "messages": [
+                {"role": "system", "content": PROMPT_STYLE_SUMMARY},
+                {"role": "user", "content": format!("请根据以下分析数据生成整体风格概述，以json格式输出：\n{}", summary_text)}
+            ],
+            "temperature": 0.3,
+            "max_tokens": 2048,
+            "response_format": {"type": "json_object"}
+        });
+
+        let style_summary = match tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            client.post(&api_url)
+                .header("Authorization", format!("Bearer {}", api_key))
+                .header("Content-Type", "application/json")
+                .json(&summary_body)
+                .send()
+        ).await
+        {
+            Ok(Ok(r)) if r.status().is_success() => {
+                if let Ok(json) = r.json::<serde_json::Value>().await {
+                    if let Some(content) = json["choices"][0]["message"]["content"].as_str() {
+                        serde_json::from_str::<SkillSummary>(content).unwrap_or_default()
+                    } else {
+                        SkillSummary::default()
+                    }
+                } else {
+                    SkillSummary::default()
+                }
+            }
+            Ok(Ok(r)) => {
+                eprintln!("[skill_analysis] Summary LLM error: HTTP {}", r.status());
+                SkillSummary::default()
+            }
+            Ok(Err(e)) => {
+                eprintln!("[skill_analysis] Summary LLM request error: {}", e);
+                SkillSummary::default()
+            }
+            Err(_) => {
+                eprintln!("[skill_analysis] Summary LLM timeout (120s)");
+                SkillSummary::default()
+            }
+        };
+        let _ = write_skill_summary(&skill_dir_clone, &style_summary);
+
+        // Update skill meta
+        if let Ok(mut meta) = read_skill_meta(&skill_dir_clone) {
+            meta.status = "ready".into();
+            meta.capability_scores = capability_scores;
+            meta.dimensions = selected_dims.iter().map(|d| d.id.clone()).collect();
+            meta.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            let _ = write_skill_meta(&skill_dir_clone, &meta);
+        }
+
+        // Update progress to done
+        {
+            let mut s = state.lock().await;
+            s.progress.phase = "done".into();
+            let failed = s.progress.failed_tasks;
+            s.progress.phase_detail = if failed > 0 {
+                format!("分析完成，{} 个批次失败", failed)
+            } else {
+                "分析完成".into()
+            };
+            let _ = app_clone.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+        }
+        let _ = app_clone.emit("skill-analysis-done", skill_id_clone.clone());
+
+        // Keep state for 60 seconds so UI can show final result, then clean up
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        {
+            let mut states = get_analysis_states().lock().await;
+            states.remove(&skill_id_clone);
+        }
+    });
+
+    Ok(GenericResult { success: true, data: Some("分析已启动".into()), error: None })
+}
+
+#[tauri::command]
+pub async fn get_analysis_progress(
+    skill_id: String,
+) -> Result<AnalysisProgress, String> {
+    let states = get_analysis_states().lock().await;
+    if let Some(state) = states.get(&skill_id) {
+        let s = state.lock().await;
+        Ok(s.progress.clone())
+    } else {
+        Ok(AnalysisProgress {
+            total_tasks: 0,
+            completed_tasks: 0,
+            failed_tasks: 0,
+            current_workers: Vec::new(),
+            discovered_techniques: 0,
+            latest_technique: String::new(),
+            phase: "idle".into(),
+            phase_detail: String::new(),
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn cancel_skill_analysis(
+    skill_id: String,
+) -> Result<GenericResult, String> {
+    let states = get_analysis_states().lock().await;
+    if let Some(state) = states.get(&skill_id) {
+        let s = state.lock().await;
+        s.cancelled.store(true, Ordering::Relaxed);
+        Ok(GenericResult { success: true, data: Some("取消信号已发送".into()), error: None })
+    } else {
+        Ok(GenericResult { success: false, data: None, error: Some("未找到分析任务".into()) })
+    }
+}
+
+// ============================================================
+// Phase 4: Skill KB CRUD & Search
+// ============================================================
+
+#[tauri::command]
+pub async fn list_skill_kb_entries(
+    app: tauri::AppHandle,
+    skill_id: String,
+    category: Option<String>,
+) -> Result<Vec<SkillKBEntry>, String> {
+    let skill_dir = get_skill_dir(&app, &skill_id)?;
+    if let Some(cat) = category {
+        Ok(read_skill_kb(&skill_dir, &cat))
+    } else {
+        Ok(read_all_skill_kb_entries(&skill_dir))
+    }
+}
+
+#[tauri::command]
+pub async fn search_skill_kb(
+    app: tauri::AppHandle,
+    skill_id: String,
+    query: String,
+    category: Option<String>,
+) -> Result<Vec<SkillKBEntry>, String> {
+    let skill_dir = get_skill_dir(&app, &skill_id)?;
+    let entries = if let Some(cat) = category {
+        read_skill_kb(&skill_dir, &cat)
+    } else {
+        read_all_skill_kb_entries(&skill_dir)
+    };
+
+    let query_lower = query.to_lowercase();
+    let mut scored: Vec<(i32, SkillKBEntry)> = entries.into_iter()
+        .filter_map(|e| {
+            let name_lower = e.name.to_lowercase();
+            let desc_lower = e.description.to_lowercase();
+            let tags_str = e.tags.join(" ").to_lowercase();
+
+            if name_lower == query_lower {
+                Some((0, e))
+            } else if name_lower.contains(&query_lower) {
+                Some((1, e))
+            } else if desc_lower.contains(&query_lower) {
+                Some((2, e))
+            } else if tags_str.contains(&query_lower) {
+                Some((3, e))
+            } else {
+                // Check exemplary passages
+                let has_passage_match = e.exemplary_passages.iter()
+                    .any(|p| p.text.to_lowercase().contains(&query_lower)
+                        || p.technique_notes.to_lowercase().contains(&query_lower));
+                if has_passage_match { Some((4, e)) } else { None }
+            }
+        })
+        .collect();
+
+    scored.sort_by_key(|(score, _)| *score);
+    Ok(scored.into_iter().map(|(_, e)| e).collect())
+}
+
+#[tauri::command]
+pub async fn add_skill_kb_entry(
+    app: tauri::AppHandle,
+    skill_id: String,
+    category: String,
+    name: String,
+    description: String,
+    dimension: String,
+    tags: Option<Vec<String>>,
+) -> Result<SkillKBEntry, String> {
+    let skill_dir = get_skill_dir(&app, &skill_id)?;
+    let entry = SkillKBEntry {
+        id: Uuid::new_v4().to_string(),
+        category: category.clone(),
+        name,
+        description,
+        exemplary_passages: Vec::new(),
+        source_novel_id: String::new(),
+        source_chapters: Vec::new(),
+        dimension,
+        tags: tags.unwrap_or_default(),
+        quality_score: 0.5,
+        created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+    };
+
+    let mut entries = read_skill_kb(&skill_dir, &category);
+    entries.push(entry.clone());
+    write_skill_kb(&skill_dir, &category, &entries)?;
+    Ok(entry)
+}
+
+#[tauri::command]
+pub async fn update_skill_kb_entry(
+    app: tauri::AppHandle,
+    skill_id: String,
+    entry_id: String,
+    category: String,
+    name: Option<String>,
+    description: Option<String>,
+    tags: Option<Vec<String>>,
+    quality_score: Option<f64>,
+) -> Result<GenericResult, String> {
+    let skill_dir = get_skill_dir(&app, &skill_id)?;
+    let mut entries = read_skill_kb(&skill_dir, &category);
+    if let Some(entry) = entries.iter_mut().find(|e| e.id == entry_id) {
+        if let Some(n) = name { entry.name = n; }
+        if let Some(d) = description { entry.description = d; }
+        if let Some(t) = tags { entry.tags = t; }
+        if let Some(q) = quality_score { entry.quality_score = q; }
+        write_skill_kb(&skill_dir, &category, &entries)?;
+        Ok(GenericResult { success: true, data: None, error: None })
+    } else {
+        Ok(GenericResult { success: false, data: None, error: Some("未找到条目".into()) })
+    }
+}
+
+#[tauri::command]
+pub async fn delete_skill_kb_entry(
+    app: tauri::AppHandle,
+    skill_id: String,
+    entry_id: String,
+    category: String,
+) -> Result<GenericResult, String> {
+    let skill_dir = get_skill_dir(&app, &skill_id)?;
+    let mut entries = read_skill_kb(&skill_dir, &category);
+    let orig_len = entries.len();
+    entries.retain(|e| e.id != entry_id);
+    if entries.len() < orig_len {
+        write_skill_kb(&skill_dir, &category, &entries)?;
+        Ok(GenericResult { success: true, data: None, error: None })
+    } else {
+        Ok(GenericResult { success: false, data: None, error: Some("未找到条目".into()) })
+    }
+}
+
+// ============================================================
+// Phase 4: Skill Index CRUD
+// ============================================================
+
+#[tauri::command]
+pub async fn list_skill_indexes(
+    app: tauri::AppHandle,
+    skill_id: String,
+) -> Result<Vec<SkillIndex>, String> {
+    let skill_dir = get_skill_dir(&app, &skill_id)?;
+    Ok(read_skill_indexes(&skill_dir))
+}
+
+#[tauri::command]
+pub async fn create_skill_index(
+    app: tauri::AppHandle,
+    skill_id: String,
+    name: String,
+    description: String,
+    entry_ids: Vec<String>,
+    auto_tags: Option<Vec<String>>,
+) -> Result<SkillIndex, String> {
+    let skill_dir = get_skill_dir(&app, &skill_id)?;
+    let index = SkillIndex {
+        id: Uuid::new_v4().to_string(),
+        name,
+        description,
+        entry_ids,
+        auto_tags: auto_tags.unwrap_or_default(),
+    };
+    let mut indexes = read_skill_indexes(&skill_dir);
+    indexes.push(index.clone());
+    write_skill_indexes(&skill_dir, &indexes)?;
+    Ok(index)
+}
+
+#[tauri::command]
+pub async fn query_skill_index(
+    app: tauri::AppHandle,
+    skill_id: String,
+    index_id: String,
+) -> Result<Vec<SkillKBEntry>, String> {
+    let skill_dir = get_skill_dir(&app, &skill_id)?;
+    let indexes = read_skill_indexes(&skill_dir);
+    let index = indexes.iter().find(|i| i.id == index_id)
+        .ok_or_else(|| "未找到索引".to_string())?;
+
+    let all_entries = read_all_skill_kb_entries(&skill_dir);
+
+    let mut results: Vec<SkillKBEntry> = all_entries.into_iter()
+        .filter(|e| {
+            // Match by explicit entry IDs
+            if index.entry_ids.contains(&e.id) {
+                return true;
+            }
+            // Match by auto_tags
+            if !index.auto_tags.is_empty() {
+                return e.tags.iter().any(|t| index.auto_tags.contains(t));
+            }
+            false
+        })
+        .collect();
+
+    results.sort_by(|a, b| b.quality_score.partial_cmp(&a.quality_score).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(results)
+}
+
+// ============================================================
+// Phase 6: Internal query functions for agent tools
+// ============================================================
+
+/// Query skill KB entries matching a query across multiple skills
+pub fn query_writing_skill_internal(
+    app: &tauri::AppHandle,
+    skill_ids: &[String],
+    query: &str,
+    category: Option<&str>,
+) -> Result<Vec<SkillKBEntry>, String> {
+    if skill_ids.is_empty() {
+        return Err("没有激活的写作技能。请先在写作页面选择技能。".into());
+    }
+    if query.trim().is_empty() {
+        return Err("查询内容为空。请提供具体的查询关键词，如'战斗场景描写'、'对话节奏'等。".into());
+    }
+
+    let query_lower = query.to_lowercase();
+    // Split query into individual keywords for fuzzy matching
+    let keywords: Vec<&str> = query_lower.split(|c: char| c.is_whitespace() || c == '，' || c == '、' || c == ',')
+        .filter(|s| s.len() >= 2) // skip single chars
+        .collect();
+
+    let mut scored_results: Vec<(usize, SkillKBEntry)> = Vec::new();
+
+    for skill_id in skill_ids {
+        let skill_dir = get_skill_dir(app, skill_id)?;
+        let entries = if let Some(cat) = category {
+            read_skill_kb(&skill_dir, cat)
+        } else {
+            read_all_skill_kb_entries(&skill_dir)
+        };
+
+        for e in entries {
+            let name_lower = e.name.to_lowercase();
+            let desc_lower = e.description.to_lowercase();
+            let tags_str = e.tags.join(" ").to_lowercase();
+            let dim_name = e.dimension.to_lowercase();
+            let passages_text: String = e.exemplary_passages.iter()
+                .map(|p| format!("{} {}", p.technique_notes, p.context))
+                .collect::<Vec<_>>().join(" ").to_lowercase();
+
+            // Exact full-query match (highest priority)
+            let full_match = name_lower.contains(&query_lower)
+                || desc_lower.contains(&query_lower)
+                || tags_str.contains(&query_lower)
+                || passages_text.contains(&query_lower);
+
+            if full_match {
+                scored_results.push((0, e));
+                continue;
+            }
+
+            // Keyword fuzzy match: count how many keywords hit
+            if !keywords.is_empty() {
+                let searchable = format!("{} {} {} {} {}", name_lower, desc_lower, tags_str, dim_name, passages_text);
+                let hit_count = keywords.iter().filter(|kw| searchable.contains(**kw)).count();
+                if hit_count > 0 {
+                    // More keyword hits = higher priority (lower score number)
+                    scored_results.push((keywords.len() - hit_count + 1, e));
+                }
+            }
+        }
+    }
+
+    scored_results.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(b.1.quality_score.partial_cmp(&a.1.quality_score).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    let results: Vec<SkillKBEntry> = scored_results.into_iter().map(|(_, e)| e).take(10).collect();
+    Ok(results)
+}
+
+/// Get style guide summary for a skill
+/// If skill_id is empty, uses the first available skill from skill_ids
+pub fn get_writing_style_guide_internal(
+    app: &tauri::AppHandle,
+    skill_id: &str,
+) -> Result<String, String> {
+    if skill_id.is_empty() {
+        return Err("skill_id 为空。请传入正确的技能ID。可用的技能ID已在系统提示中列出（skill_id=xxx格式）。".into());
+    }
+    let skill_dir = get_skill_dir(app, skill_id)?;
+    let meta = read_skill_meta(&skill_dir)?;
+    let summary = read_skill_summary(&skill_dir);
+
+    let result = serde_json::json!({
+        "skill_name": meta.name,
+        "description": meta.description,
+        "overall_style": summary.overall_style,
+        "core_characteristics": summary.core_characteristics,
+        "strengths": summary.strengths,
+        "suitable_genres": summary.suitable_genres,
+        "capability_scores": meta.capability_scores,
+    });
+
+    serde_json::to_string_pretty(&result)
+        .map_err(|e| format!("序列化失败: {}", e))
+}
+
