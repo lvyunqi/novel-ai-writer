@@ -7,6 +7,49 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { useAppStore } from '../store';
 import { getFallbackEndpoint, getFallbackModel } from '../lib/llmProviders';
 
+type ThemeEntity = Record<string, any> & {
+    name: string;
+    description: string;
+};
+
+type ThemeChapter = {
+    title: string;
+    summary: string;
+    key_events: string[];
+    characters_involved: string[];
+};
+
+type ThemeVolume = {
+    title: string;
+    summary: string;
+    chapter_count: number;
+    chapters: ThemeChapter[];
+};
+
+type ProjectThemeData = {
+    title: string;
+    folder_name: string;
+    genre: string;
+    core_conflict: string;
+    plot_outline: string;
+    target_chapters: number;
+    volumes: ThemeVolume[];
+    main_characters: ThemeEntity[];
+    main_relationships: ThemeEntity[];
+    main_factions: ThemeEntity[];
+    system_rules: ThemeEntity[];
+    key_locations: ThemeEntity[];
+    important_items: ThemeEntity[];
+    historical_events: ThemeEntity[];
+    worldview_elements: ThemeEntity[];
+};
+
+type ThemeEntityArrayKey =
+    | 'main_characters'
+    | 'main_factions'
+    | 'system_rules'
+    | 'key_locations';
+
 const THEME_GENERATION_PROMPT = `你是一位专业的小说策划师。请根据用户的想法，首先用富有感染力的自然语言（可使用 Markdown 排版）详细推演并描绘一个完整的小说题材方案。
 
 用户想法：
@@ -19,7 +62,7 @@ const THEME_GENERATION_PROMPT = `你是一位专业的小说策划师。请根�
 4. 构思的主要出场人物、势力组织、力量体系、关键地点等设定
 5. 卷结构规划与预计总章节数
 
-推演描绘完成后，**必须在最后输出一段 JSON 数据块**。
+推演描绘完成后，**必须在最后输出一段 JSON 数据块**。JSON 是系统初始化项目的唯一数据来源，不能省略。
 
 ⚠️ JSON 输出的严格规范（违反任何一条都会导致系统解析失败）：
 1. JSON 必须被 \`\`\`json 和 \`\`\` 独占一行包裹
@@ -27,6 +70,8 @@ const THEME_GENERATION_PROMPT = `你是一位专业的小说策划师。请根�
 3. JSON 中所有字符串值内的双引号必须用 \\" 转义，换行必须用 \\n 转义
 4. 确保 JSON 是完整闭合的，所有括号和花括号必须正确配对
 5. \`\`\`json 代码块在整个回复中只允许出现一次，且必须位于回复末尾
+6. 所有数组字段即使为空也必须输出 []，所有字符串字段即使未知也必须输出 ""
+7. volumes 至少输出 1 卷；每卷 chapters 至少输出 3 章，避免初始化校对页空白
 
 JSON 结构如下（请严格遵循此结构，不要增减顶层字段）：
 \`\`\`json
@@ -63,6 +108,254 @@ JSON 结构如下（请严格遵循此结构，不要增减顶层字段）：
 }
 \`\`\``;
 
+const REQUIRED_ARRAY_KEYS = [
+    'volumes',
+    'main_characters',
+    'main_relationships',
+    'main_factions',
+    'system_rules',
+    'key_locations',
+    'important_items',
+    'historical_events',
+    'worldview_elements',
+] as const;
+
+const ENTITY_KEY_ALIASES: Record<string, string[]> = {
+    main_characters: ['main_characters', 'mainCharacters', 'characters', '主要角色', '核心角色'],
+    main_relationships: ['main_relationships', 'mainRelationships', 'relationships', '人物关系', '主要关系'],
+    main_factions: ['main_factions', 'mainFactions', 'factions', '势力组织', '主要势力'],
+    system_rules: ['system_rules', 'systemRules', 'power_systems', 'powerSystem', '力量体系', '体系规则'],
+    key_locations: ['key_locations', 'keyLocations', 'locations', '主要地点', '关键地点'],
+    important_items: ['important_items', 'importantItems', 'items', '重要物品', '关键物品'],
+    historical_events: ['historical_events', 'historicalEvents', 'history', 'events', '历史事件'],
+    worldview_elements: ['worldview_elements', 'worldviewElements', 'worldview', 'world_building', '世界观设定'],
+};
+
+function firstValue(source: any, keys: string[], fallback: any = '') {
+    for (const key of keys) {
+        const value = source?.[key];
+        if (value !== undefined && value !== null && value !== '') return value;
+    }
+    return fallback;
+}
+
+function asString(value: any, fallback = ''): string {
+    if (typeof value === 'string') return value.trim();
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+    return fallback;
+}
+
+function asStringArray(value: any): string[] {
+    if (Array.isArray(value)) {
+        return value
+            .map(item => typeof item === 'string' ? item : asString(item?.name || item?.title || item?.description))
+            .map(item => item.trim())
+            .filter(Boolean);
+    }
+    if (typeof value === 'string') {
+        return value
+            .split(/[，,、\n]/)
+            .map(item => item.trim())
+            .filter(Boolean);
+    }
+    return [];
+}
+
+function makeSlug(input: string): string {
+    const ascii = input
+        .toLowerCase()
+        .replace(/['"]/g, '')
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+    if (ascii) return ascii.slice(0, 48);
+    return `novel-${Date.now().toString(36)}`;
+}
+
+function normalizeEntity(item: any): ThemeEntity {
+    if (typeof item === 'string') {
+        return { name: item.trim() || '未命名', description: '' };
+    }
+    const name = asString(firstValue(item, ['name', 'title', '角色名', '名称']), '未命名');
+    const description = asString(firstValue(item, ['description', 'summary', 'desc', '简介', '描述']));
+    return { ...item, name: name || '未命名', description };
+}
+
+function normalizeChapter(item: any, index: number): ThemeChapter {
+    if (typeof item === 'string') {
+        return {
+            title: item.trim() || `第${index + 1}章`,
+            summary: '',
+            key_events: [],
+            characters_involved: [],
+        };
+    }
+    return {
+        title: asString(firstValue(item, ['title', 'name', '章节标题']), `第${index + 1}章`),
+        summary: asString(firstValue(item, ['summary', 'description', '事件概要', '本章概要'])),
+        key_events: asStringArray(firstValue(item, ['key_events', 'keyEvents', 'events', '关键事件'], [])),
+        characters_involved: asStringArray(firstValue(item, ['characters_involved', 'charactersInvolved', 'characters', '出场人物'], [])),
+    };
+}
+
+function normalizeVolume(item: any, index: number): ThemeVolume {
+    const chaptersRaw = firstValue(item, ['chapters', 'children', '章节'], []);
+    const chapters = Array.isArray(chaptersRaw)
+        ? chaptersRaw.map((chapter, chapterIndex) => normalizeChapter(chapter, chapterIndex))
+        : [];
+    const chapterCount = Number(firstValue(item, ['chapter_count', 'chapterCount', 'chapters_count', '预计章节数'], chapters.length || 10));
+
+    return {
+        title: asString(firstValue(item, ['title', 'name', '卷名']), `第${index + 1}卷`),
+        summary: asString(firstValue(item, ['summary', 'description', '卷概述'])),
+        chapter_count: Number.isFinite(chapterCount) && chapterCount > 0 ? Math.max(chapterCount, chapters.length) : Math.max(chapters.length, 10),
+        chapters,
+    };
+}
+
+function stripJsonComments(input: string): string {
+    return input
+        .replace(/^\s*\/\/.*$/gm, '')
+        .replace(/\/\*[\s\S]*?\*\//g, '');
+}
+
+function repairJsonCandidate(input: string): string {
+    return stripJsonComments(input)
+        .replace(/^\uFEFF/, '')
+        .replace(/```(?:json|JSON)?/g, '')
+        .replace(/```/g, '')
+        .replace(/[“”]/g, '"')
+        .replace(/[‘’]/g, "'")
+        .replace(/,\s*([}\]])/g, '$1')
+        .trim();
+}
+
+function extractFencedJsonBlocks(text: string): string[] {
+    const blocks: string[] = [];
+    const regex = /```(?:json|JSON)?\s*\n?([\s\S]*?)\n?\s*```/g;
+    let match;
+    while ((match = regex.exec(text)) !== null) {
+        blocks.push(match[1].trim());
+    }
+    return blocks;
+}
+
+function extractBalancedJsonCandidates(text: string): string[] {
+    const candidates: string[] = [];
+    const stack: { char: string; index: number }[] = [];
+    let inString = false;
+    let escape = false;
+
+    for (let i = 0; i < text.length; i++) {
+        const char = text[i];
+        if (inString) {
+            if (escape) {
+                escape = false;
+            } else if (char === '\\') {
+                escape = true;
+            } else if (char === '"') {
+                inString = false;
+            }
+            continue;
+        }
+
+        if (char === '"') {
+            inString = true;
+            continue;
+        }
+        if (char === '{' || char === '[') {
+            stack.push({ char, index: i });
+            continue;
+        }
+        if ((char === '}' || char === ']') && stack.length > 0) {
+            const opener = stack[stack.length - 1];
+            const matched = (opener.char === '{' && char === '}') || (opener.char === '[' && char === ']');
+            if (!matched) {
+                stack.length = 0;
+                continue;
+            }
+            stack.pop();
+            if (stack.length === 0) {
+                candidates.push(text.slice(opener.index, i + 1));
+            }
+        }
+    }
+
+    return candidates;
+}
+
+function parseJsonCandidate(candidate: string): any | null {
+    const repaired = repairJsonCandidate(candidate);
+    if (!repaired) return null;
+    try {
+        return JSON.parse(repaired);
+    } catch {
+        return null;
+    }
+}
+
+function normalizeProjectThemeData(input: any): ProjectThemeData {
+    const source = input?.project || input?.theme || input?.data || input;
+    const title = asString(firstValue(source, ['title', 'book_title', 'bookTitle', 'name', '小说标题']), '未命名小说');
+    const volumesRaw = firstValue(source, ['volumes', 'volume_structure', 'volumeStructure', '卷结构'], []);
+    const volumes = Array.isArray(volumesRaw)
+        ? volumesRaw.map((volume, index) => normalizeVolume(volume, index))
+        : [];
+    const normalizedVolumes = volumes.length > 0
+        ? volumes
+        : [{
+            title: '第一卷',
+            summary: asString(firstValue(source, ['plot_outline', 'outline', 'synopsis', '剧情大纲概述'])),
+            chapter_count: 10,
+            chapters: [],
+        }];
+    const targetChapters = Number(firstValue(source, ['target_chapters', 'targetChapters', 'total_chapters', 'chapter_count', '预计总章节数'], 0));
+
+    const normalized: ProjectThemeData = {
+        title,
+        folder_name: makeSlug(asString(firstValue(source, ['folder_name', 'folderName', 'project_slug', 'short_name', '项目英文名']), title)),
+        genre: asString(firstValue(source, ['genre', 'type', 'category', '类型分类'])),
+        core_conflict: asString(firstValue(source, ['core_conflict', 'coreConflict', 'conflict', '核心冲突'])),
+        plot_outline: asString(firstValue(source, ['plot_outline', 'plotOutline', 'outline', 'synopsis', '剧情大纲概述'])),
+        target_chapters: Number.isFinite(targetChapters) && targetChapters > 0
+            ? targetChapters
+            : normalizedVolumes.reduce((sum, volume) => sum + (volume.chapter_count || volume.chapters.length || 0), 0),
+        volumes: normalizedVolumes,
+        main_characters: [],
+        main_relationships: [],
+        main_factions: [],
+        system_rules: [],
+        key_locations: [],
+        important_items: [],
+        historical_events: [],
+        worldview_elements: [],
+    };
+
+    for (const key of REQUIRED_ARRAY_KEYS) {
+        if (key === 'volumes') continue;
+        const raw = firstValue(source, ENTITY_KEY_ALIASES[key] || [key], []);
+        normalized[key] = Array.isArray(raw) ? raw.map(normalizeEntity) : [];
+    }
+
+    return normalized;
+}
+
+function parseProjectThemeFromText(fullText: string): ProjectThemeData {
+    const candidates = [
+        ...extractFencedJsonBlocks(fullText).reverse(),
+        ...extractBalancedJsonCandidates(fullText).reverse(),
+        fullText,
+    ];
+
+    for (const candidate of candidates) {
+        const parsed = parseJsonCandidate(candidate);
+        if (parsed && typeof parsed === 'object') {
+            return normalizeProjectThemeData(parsed);
+        }
+    }
+
+    throw new Error('无法从模型输出中解析项目初始化 JSON');
+}
+
 export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
     const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, setProjectPath, setActivePanel } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
@@ -78,7 +371,7 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
     const [isGenerating, setIsGenerating] = useState(false);
 
     // Step 3: 审查与编辑
-    const [parsedData, setParsedData] = useState<any>(null);
+    const [parsedData, setParsedData] = useState<ProjectThemeData | null>(null);
     const [isSaving, setIsSaving] = useState(false);
     const unlistenRef = useRef<(() => void) | null>(null);
     const unlistenDoneRef = useRef<(() => void) | null>(null);
@@ -106,6 +399,8 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
         setStep(2);
         setIsGenerating(true);
         setRawStreamText('');
+        setParseError('');
+        setParsedData(null);
         fullStreamTextRef.current = '';
 
         const prompt = THEME_GENERATION_PROMPT.replace('{user_idea}', userIdea);
@@ -116,11 +411,14 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
                 fullStreamTextRef.current += event.payload;
             });
 
-            unlistenDoneRef.current = await listen<string>('chat-done', () => {
+            unlistenDoneRef.current = await listen<string>('chat-done', (event) => {
                 setIsGenerating(false);
                 if (unlistenRef.current) unlistenRef.current();
                 if (unlistenDoneRef.current) unlistenDoneRef.current();
-                // 用 ref 里积存的完整文本来解析 JSON
+                if (event.payload !== 'ok') {
+                    setParseError(`生成请求失败：${event.payload || '模型没有返回有效内容'}`);
+                    return;
+                }
                 handleParseJSON(fullStreamTextRef.current);
             });
 
@@ -152,60 +450,19 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
     // 解析 LLM 的纯文本 JSON（多策略健壮版）
     const handleParseJSON = (fullText: string) => {
         setParseError('');
-
-        // 策略 1: 提取 ```json ... ``` 代码块中的内容
-        const fenceMatch = fullText.match(/```json\s*\n?([\s\S]*?)\n?\s*```/);
-        if (fenceMatch) {
-            try {
-                const jsonObj = JSON.parse(fenceMatch[1].trim());
-                setParsedData(jsonObj);
-                setStep(3);
-                return;
-            } catch (e) {
-                console.warn('代码块内 JSON 解析失败，尝试其他策略', e);
-            }
-        }
-
-        // 策略 2: 找到最后一个 { 开头、} 结尾的大块（JSON 通常在末尾）
-        const lastBrace = fullText.lastIndexOf('}');
-        if (lastBrace !== -1) {
-            // 从末尾的 } 往前找配对的 {
-            let depth = 0;
-            let startIdx = -1;
-            for (let i = lastBrace; i >= 0; i--) {
-                if (fullText[i] === '}') depth++;
-                if (fullText[i] === '{') depth--;
-                if (depth === 0) { startIdx = i; break; }
-            }
-            if (startIdx !== -1) {
-                try {
-                    const jsonObj = JSON.parse(fullText.substring(startIdx, lastBrace + 1));
-                    setParsedData(jsonObj);
-                    setStep(3);
-                    return;
-                } catch (e) {
-                    console.warn('花括号配对 JSON 解析失败', e);
-                }
-            }
-        }
-
-        // 策略 3: 清洗后整体解析
         try {
-            let clean = fullText.trim();
-            clean = clean.replace(/```json\s*/g, '').replace(/```\s*/g, '').trim();
-            const jsonObj = JSON.parse(clean);
+            const jsonObj = parseProjectThemeFromText(fullText);
             setParsedData(jsonObj);
             setStep(3);
-            return;
-        } catch { /* fall through */ }
-
-        // 全部失败：保留在 step 2 让用户看到 raw 文本
-        console.error('所有 JSON 解析策略均失败，原文长度:', fullText.length);
-        setParseError('AI 输出的 JSON 格式有误，无法自动解析。您可以查看下方原始文本排查问题，或点击重试。');
+        } catch (error) {
+            console.error('所有 JSON 解析策略均失败，原文长度:', fullText.length, error);
+            setParseError('AI 输出中没有可用的项目初始化 JSON。请查看原始文本，或返回调整提示后重试。');
+        }
     };
 
     // 保存实体项目
     const handleConfirmCreation = async () => {
+        if (!parsedData) return;
         setIsSaving(true);
         try {
             // 合成本地存储的绝对路径
@@ -425,10 +682,10 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
                                 <label className="text-xs font-bold text-muted-foreground uppercase flex items-center"><Bot className="w-3 h-3 mr-1" /> 已生成的人设与体系矩阵：</label>
                                 <div className="flex gap-2 overflow-x-auto pb-2 custom-scrollbar">
                                     {[
-                                        { key: 'main_characters', label: '核心角色', color: 'text-blue-500', bg: 'bg-blue-500/10' },
-                                        { key: 'main_factions', label: '势力组织', color: 'text-red-500', bg: 'bg-red-500/10' },
-                                        { key: 'system_rules', label: '力量体系', color: 'text-yellow-500', bg: 'bg-yellow-500/10' },
-                                        { key: 'key_locations', label: '主要地点', color: 'text-emerald-500', bg: 'bg-emerald-500/10' }
+                                        { key: 'main_characters' as ThemeEntityArrayKey, label: '核心角色', color: 'text-blue-500', bg: 'bg-blue-500/10' },
+                                        { key: 'main_factions' as ThemeEntityArrayKey, label: '势力组织', color: 'text-red-500', bg: 'bg-red-500/10' },
+                                        { key: 'system_rules' as ThemeEntityArrayKey, label: '力量体系', color: 'text-yellow-500', bg: 'bg-yellow-500/10' },
+                                        { key: 'key_locations' as ThemeEntityArrayKey, label: '主要地点', color: 'text-emerald-500', bg: 'bg-emerald-500/10' }
                                     ].map(kb => (
                                         <div key={kb.key} className="flex-none w-64 bg-muted/20 border border-border/50 rounded-lg p-3">
                                             <div className={`text-xs font-bold ${kb.color} ${kb.bg} px-2 py-1 rounded-md inline-block mb-3`}>{kb.label} ({parsedData[kb.key]?.length || 0})</div>
