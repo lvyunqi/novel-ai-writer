@@ -14,7 +14,9 @@ import {
     listSkills, getSkill, createSkill, deleteSkill,
     importNovelToSkill, startSkillAnalysis, getAnalysisProgress, cancelSkillAnalysis,
     listSkillKBEntries, deleteSkillKBEntry, previewNovelChapters, queryModelContext,
-    type SkillMeta, type SkillKBEntry, type AnalysisProgress, type ImportResult, type ModelContextInfo, type AnalysisMode, type ChapterBoundaryTable
+    listSkillIndexes, querySkillIndex,
+    type SkillMeta, type SkillKBEntry, type AnalysisProgress, type ImportResult,
+    type ModelContextInfo, type AnalysisMode, type ChapterBoundaryTable, type SkillIndex
 } from '../lib/api';
 
 // Dimension metadata
@@ -39,6 +41,14 @@ const analysisModeLabel: Record<AnalysisMode, string> = {
     fast_parallel: '快速并行',
 };
 
+const indexTypeLabel: Record<string, string> = {
+    scene: '场景',
+    emotion: '情绪',
+    narrative_function: '叙事',
+    character_relationship: '关系',
+    custom: '自定义',
+};
+
 type SkillView = 'list' | 'detail' | 'import' | 'analysis';
 
 export function Skills() {
@@ -56,6 +66,9 @@ export function Skills() {
 
     // KB browsing state
     const [kbEntries, setKbEntries] = useState<SkillKBEntry[]>([]);
+    const [skillIndexes, setSkillIndexes] = useState<SkillIndex[]>([]);
+    const [indexedEntries, setIndexedEntries] = useState<SkillKBEntry[] | null>(null);
+    const [selectedIndexId, setSelectedIndexId] = useState<string | null>(null);
     const [kbCategory, setKbCategory] = useState<string | null>(null);
     const [expandedEntryId, setExpandedEntryId] = useState<string | null>(null);
 
@@ -104,8 +117,14 @@ export function Skills() {
         if (skill) {
             setSelectedSkill(skill);
             setSelectedSkillId(skillId);
-            const entries = await listSkillKBEntries(skillId);
+            const [entries, indexes] = await Promise.all([
+                listSkillKBEntries(skillId),
+                listSkillIndexes(skillId),
+            ]);
             setKbEntries(entries);
+            setSkillIndexes(indexes);
+            setIndexedEntries(null);
+            setSelectedIndexId(null);
         }
     }, []);
 
@@ -482,9 +501,12 @@ export function Skills() {
     // === Detail View ===
     const renderDetailView = () => {
         if (!selectedSkill) return null;
+        const visibleEntries = indexedEntries ?? kbEntries;
         const filteredEntries = kbCategory
-            ? kbEntries.filter(e => e.category === kbCategory)
-            : kbEntries;
+            ? visibleEntries.filter(e => e.category === kbCategory)
+            : visibleEntries;
+        const selectedIndex = skillIndexes.find(index => index.id === selectedIndexId);
+        const generatedIndexes = skillIndexes.filter(index => index.generated);
 
         return (
             <div className="h-full flex flex-col">
@@ -575,7 +597,53 @@ export function Skills() {
 
                     {/* KB Browser */}
                     <div>
-                        <h3 className="text-sm font-medium text-muted-foreground mb-3">技巧知识库 ({kbEntries.length} 条)</h3>
+                        <div className="flex items-center justify-between gap-3 mb-3">
+                            <h3 className="text-sm font-medium text-muted-foreground">
+                                技巧知识库 ({filteredEntries.length}/{kbEntries.length} 条)
+                            </h3>
+                            {selectedIndex && (
+                                <button
+                                    onClick={() => { setSelectedIndexId(null); setIndexedEntries(null); }}
+                                    className="text-xs text-primary hover:text-primary/80 transition-colors"
+                                >
+                                    清除索引筛选
+                                </button>
+                            )}
+                        </div>
+                        {generatedIndexes.length > 0 && (
+                            <div className="mb-4 space-y-2">
+                                <div className="flex items-center justify-between">
+                                    <span className="text-xs text-muted-foreground">执行索引</span>
+                                    {selectedIndex && (
+                                        <span className="text-xs text-primary truncate max-w-[50%]">
+                                            当前：{selectedIndex.name}
+                                        </span>
+                                    )}
+                                </div>
+                                <div className="flex flex-wrap gap-2">
+                                    {generatedIndexes.slice(0, 32).map(index => (
+                                        <button
+                                            key={index.id}
+                                            onClick={async () => {
+                                                if (!selectedSkill) return;
+                                                setSelectedIndexId(index.id);
+                                                const entries = await querySkillIndex(selectedSkill.id, index.id);
+                                                setIndexedEntries(entries);
+                                                setExpandedEntryId(null);
+                                            }}
+                                            className={`px-2.5 py-1 rounded-lg text-xs transition-colors ${
+                                                selectedIndexId === index.id
+                                                    ? 'bg-primary text-primary-foreground'
+                                                    : 'bg-muted/50 text-muted-foreground hover:text-foreground'
+                                            }`}
+                                            title={`${index.description} · ${index.entry_ids.length} 条`}
+                                        >
+                                            {indexTypeLabel[index.index_type] || index.index_type} · {index.query_terms[0] || index.name} ({index.entry_ids.length})
+                                        </button>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
                         {/* Category tabs */}
                         <div className="flex flex-wrap gap-2 mb-4">
                             <button
@@ -666,6 +734,9 @@ export function Skills() {
                                                                 const res = await deleteSkillKBEntry(selectedSkill!.id, entry.id, entry.category);
                                                                 if (res.success) {
                                                                     setKbEntries(prev => prev.filter(e2 => e2.id !== entry.id));
+                                                                    setIndexedEntries(prev => prev ? prev.filter(e2 => e2.id !== entry.id) : prev);
+                                                                    const indexes = await listSkillIndexes(selectedSkill!.id);
+                                                                    setSkillIndexes(indexes);
                                                                     showToast('条目已删除', 'success');
                                                                 }
                                                             }}

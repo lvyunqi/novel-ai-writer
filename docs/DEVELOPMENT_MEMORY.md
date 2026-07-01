@@ -14,16 +14,20 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added P5 Stage 5 skill KB indexes: generated indexes now group entries by scene, emotion target, narrative function, and character relationship; retrieval scores execution instructions and index hits; the Skills page can filter KB entries by generated execution indexes.
 - Added P5 Stage 4 execution-oriented Skill KB entries: generated/manual entries now carry applicable scenes and `execution_instruction_template`, source chapters are preserved, example passages are capped, search/list APIs return the instruction, and the Skills page shows it on expanded entries.
 - Added P5 coherent reading stages: Stage 1 thin-read cache, Stage 2 rolling memory cache, coherent prompts that carry rolling context, Stage 3 style-summary source built from thin read + rolling memory + per-dimension KB samples instead of the old first-50 KB truncation, and frontend staged progress display.
 - Added P5 Stage 0 chapter boundary tables: import/preview now produce filename/index/title/char-count/offset/confidence/hash records, confirmed imports cache `chapter_boundaries.yaml`, skill analysis reads boundary metadata into prompts, and the skill import UI previews/acknowledges boundaries.
 - Added P5 skill analysis mode plumbing: skill meta now records schema version and `analysis_mode`, default analysis is coherent serial with one chapter/worker, fast parallel remains an advanced frontend option, progress reports the active mode, and cancellation explains cached resume behavior.
-- Added StateDelta sync tracking and rollback: confirmed writes now record a chapter content hash, the writing page warns on stale state, and users can re-extract or rollback per-chapter knowledge/state/summary artifacts.
 
 ## Next Step
-- Add Stage 5 skill KB indexes for scene, emotion, narrative function, and character relationship retrieval.
+- Start P6 knowledge governance by adding source_refs/confidence/status to knowledge entries without promoting candidates into confirmed continuity facts.
 
 ## Verification Baseline
+- `cargo test skill::tests` passed for P5 Stage 5 skill indexes and execution-instruction scoring: 7 tests.
+- `cargo check` passed for P5 Stage 5 with only the existing `UnifiedBatchResult` dead_code warning.
+- `npm run build` passed for P5 Stage 5 UI with the existing large Vite chunk warning.
+- `git diff --check` passed for P5 Stage 5 with only Windows LF-to-CRLF warnings.
 - `cargo test skill::tests` passed for P5 Stage 4 execution-instruction KB entries: 5 tests.
 - `cargo check` passed for P5 Stage 4 with only the existing `UnifiedBatchResult` dead_code warning.
 - `npm run build` passed for P5 Stage 4 UI with the existing large Vite chunk warning.

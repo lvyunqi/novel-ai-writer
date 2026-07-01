@@ -88,6 +88,10 @@ fn normalize_analysis_mode(mode: Option<&str>) -> String {
     }
 }
 
+fn default_skill_index_type() -> String {
+    "custom".into()
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct AnalysisDimension {
     pub id: String,
@@ -126,10 +130,18 @@ pub struct ExemplaryPassage {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SkillIndex {
     pub id: String,
+    #[serde(default = "default_skill_index_type")]
+    pub index_type: String,
     pub name: String,
     pub description: String,
     pub entry_ids: Vec<String>,
     pub auto_tags: Vec<String>,
+    #[serde(default)]
+    pub query_terms: Vec<String>,
+    #[serde(default)]
+    pub generated: bool,
+    #[serde(default)]
+    pub updated_at: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -427,6 +439,287 @@ fn write_skill_indexes(skill_dir: &Path, indexes: &[SkillIndex]) -> Result<(), S
     std::fs::write(&path, content).map_err(|e| format!("写入索引失败: {}", e))
 }
 
+fn normalize_index_term(term: &str) -> Option<String> {
+    let normalized = term.trim().to_lowercase();
+    if normalized.chars().count() >= 2 {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
+fn merge_index_terms(terms: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for term in terms {
+        if let Some(normalized) = normalize_index_term(&term) {
+            if seen.insert(normalized.clone()) {
+                merged.push(normalized);
+            }
+        }
+    }
+    merged
+}
+
+fn stable_generated_index_id(index_type: &str, term: &str) -> String {
+    let hash = stable_content_hash(term);
+    format!("auto_{}_{}", index_type, &hash[..10])
+}
+
+fn skill_entry_search_text(entry: &SkillKBEntry) -> String {
+    let passages_text = entry
+        .exemplary_passages
+        .iter()
+        .map(|p| format!("{} {} {}", p.context, p.technique_notes, p.text))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "{} {} {} {} {} {} {}",
+        entry.name,
+        entry.description,
+        entry.dimension,
+        entry.tags.join(" "),
+        entry.applicable_scenes.join(" "),
+        entry.execution_instruction_template,
+        passages_text
+    )
+    .to_lowercase()
+}
+
+fn dimension_terms(entry: &SkillKBEntry) -> Vec<String> {
+    let mut terms = vec![entry.category.clone(), entry.dimension.clone()];
+    terms.extend(entry.tags.clone());
+    terms.extend(entry.applicable_scenes.clone());
+    terms
+}
+
+fn emotion_terms(entry: &SkillKBEntry) -> Vec<String> {
+    let text = skill_entry_search_text(entry);
+    let candidates = [
+        "情绪", "情感", "压迫", "紧张", "恐惧", "愤怒", "悲伤", "克制", "温柔", "暧昧", "孤独",
+        "热血", "爽感", "治愈", "悬疑", "期待", "绝望", "希望", "冷静", "焦灼",
+    ];
+    candidates
+        .iter()
+        .filter(|term| text.contains(**term))
+        .map(|term| term.to_string())
+        .collect()
+}
+
+fn narrative_function_terms(entry: &SkillKBEntry) -> Vec<String> {
+    let text = skill_entry_search_text(entry);
+    let candidates = [
+        "开篇",
+        "承接",
+        "铺垫",
+        "伏笔",
+        "转场",
+        "反转",
+        "高潮",
+        "冲突",
+        "推进",
+        "揭示",
+        "收束",
+        "章尾",
+        "钩子",
+        "对话",
+        "战斗",
+        "动作",
+        "场景",
+        "设定",
+        "主题",
+        "人物塑造",
+    ];
+    candidates
+        .iter()
+        .filter(|term| text.contains(**term))
+        .map(|term| term.to_string())
+        .collect()
+}
+
+fn relationship_terms(entry: &SkillKBEntry) -> Vec<String> {
+    let text = skill_entry_search_text(entry);
+    let candidates = [
+        "关系",
+        "对峙",
+        "师徒",
+        "亲情",
+        "友情",
+        "爱情",
+        "同伴",
+        "敌人",
+        "宿敌",
+        "盟友",
+        "上下级",
+        "家族",
+        "背叛",
+        "信任",
+        "试探",
+        "误会",
+        "和解",
+        "牵制",
+        "守护",
+        "依赖",
+    ];
+    candidates
+        .iter()
+        .filter(|term| text.contains(**term))
+        .map(|term| term.to_string())
+        .collect()
+}
+
+fn terms_for_index_type(entry: &SkillKBEntry, index_type: &str) -> Vec<String> {
+    match index_type {
+        "scene" => dimension_terms(entry),
+        "emotion" => emotion_terms(entry),
+        "narrative_function" => narrative_function_terms(entry),
+        "character_relationship" => relationship_terms(entry),
+        _ => Vec::new(),
+    }
+}
+
+fn build_generated_skill_indexes(entries: &[SkillKBEntry]) -> Vec<SkillIndex> {
+    let specs = [
+        (
+            "scene",
+            "场景类型",
+            "按适用场景、维度和标签聚合的写作技能索引",
+        ),
+        ("emotion", "情绪目标", "按情绪渲染目标聚合的写作技能索引"),
+        (
+            "narrative_function",
+            "叙事功能",
+            "按章节功能和叙事用途聚合的写作技能索引",
+        ),
+        (
+            "character_relationship",
+            "角色关系",
+            "按人物关系推进方式聚合的写作技能索引",
+        ),
+    ];
+
+    let mut indexes = Vec::new();
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    for (index_type, label, description) in specs {
+        let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+        for entry in entries {
+            for term in merge_index_terms(terms_for_index_type(entry, index_type)) {
+                groups.entry(term).or_default().push(entry.id.clone());
+            }
+        }
+
+        let mut terms = groups.into_iter().collect::<Vec<_>>();
+        terms.sort_by(|a, b| a.0.cmp(&b.0));
+        for (term, mut entry_ids) in terms {
+            entry_ids.sort();
+            entry_ids.dedup();
+            if entry_ids.is_empty() {
+                continue;
+            }
+            indexes.push(SkillIndex {
+                id: stable_generated_index_id(index_type, &term),
+                index_type: index_type.into(),
+                name: format!("{}：{}", label, term),
+                description: description.into(),
+                entry_ids,
+                auto_tags: vec![term.clone()],
+                query_terms: vec![term],
+                generated: true,
+                updated_at: now.clone(),
+            });
+        }
+    }
+    indexes
+}
+
+fn refresh_generated_skill_indexes(skill_dir: &Path) -> Result<Vec<SkillIndex>, String> {
+    let mut indexes: Vec<SkillIndex> = read_skill_indexes(skill_dir)
+        .into_iter()
+        .filter(|index| !index.generated)
+        .collect();
+    let entries = read_all_skill_kb_entries(skill_dir);
+    indexes.extend(build_generated_skill_indexes(&entries));
+    write_skill_indexes(skill_dir, &indexes)?;
+    Ok(indexes)
+}
+
+fn entry_matches_index(entry: &SkillKBEntry, index: &SkillIndex) -> bool {
+    if index.entry_ids.contains(&entry.id) {
+        return true;
+    }
+    let entry_tags = merge_index_terms(
+        entry
+            .tags
+            .iter()
+            .chain(entry.applicable_scenes.iter())
+            .cloned(),
+    );
+    let auto_tags = merge_index_terms(index.auto_tags.clone());
+    if !auto_tags.is_empty() && entry_tags.iter().any(|tag| auto_tags.contains(tag)) {
+        return true;
+    }
+    let search_text = skill_entry_search_text(entry);
+    merge_index_terms(index.query_terms.clone())
+        .iter()
+        .any(|term| search_text.contains(term))
+}
+
+fn score_skill_entry(entry: &SkillKBEntry, query_lower: &str, keywords: &[&str]) -> Option<usize> {
+    let name_lower = entry.name.to_lowercase();
+    let desc_lower = entry.description.to_lowercase();
+    let tags_str = merge_index_terms(
+        entry
+            .tags
+            .iter()
+            .chain(entry.applicable_scenes.iter())
+            .cloned(),
+    )
+    .join(" ");
+    let dim_name = entry.dimension.to_lowercase();
+    let instruction_lower = entry.execution_instruction_template.to_lowercase();
+    let passages_text = entry
+        .exemplary_passages
+        .iter()
+        .map(|p| format!("{} {} {}", p.context, p.technique_notes, p.text))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+
+    if name_lower == query_lower {
+        return Some(0);
+    }
+    if instruction_lower.contains(query_lower) {
+        return Some(1);
+    }
+    if name_lower.contains(query_lower) {
+        return Some(2);
+    }
+    if tags_str.contains(query_lower) {
+        return Some(3);
+    }
+    if desc_lower.contains(query_lower) {
+        return Some(4);
+    }
+    if passages_text.contains(query_lower) {
+        return Some(5);
+    }
+
+    if !keywords.is_empty() {
+        let searchable = format!(
+            "{} {} {} {} {} {}",
+            name_lower, desc_lower, tags_str, dim_name, instruction_lower, passages_text
+        );
+        let hit_count = keywords
+            .iter()
+            .filter(|kw| searchable.contains(**kw))
+            .count();
+        if hit_count > 0 {
+            return Some(6 + keywords.len() - hit_count);
+        }
+    }
+    None
+}
+
 fn read_skill_summary(skill_dir: &Path) -> SkillSummary {
     let path = skill_dir.join("summary.yaml");
     if !path.exists() {
@@ -540,6 +833,13 @@ fn build_stage_statuses(mode: &str, skill_dir: &Path, novel_id: &str) -> Vec<Ana
             status: "pending".into(),
             detail: "等待写入技能知识库".into(),
             artifact_path: skill_dir.join("knowledge").to_string_lossy().to_string(),
+        },
+        AnalysisStageStatus {
+            id: "stage_5_indexes".into(),
+            name: "Stage 5 索引与检索".into(),
+            status: "pending".into(),
+            detail: "等待生成场景、情绪、叙事功能和角色关系索引".into(),
+            artifact_path: skill_dir.join("indexes.yaml").to_string_lossy().to_string(),
         },
     ]
 }
@@ -3433,6 +3733,42 @@ pub async fn start_skill_analysis(
                 serde_json::to_string(&s.progress).unwrap_or_default(),
             );
         }
+        {
+            let mut s = state.lock().await;
+            set_stage_status(
+                &mut s.progress,
+                "stage_5_indexes",
+                "running",
+                "正在生成场景、情绪、叙事功能和角色关系索引...",
+            );
+            let _ = app_clone.emit(
+                "skill-analysis-progress",
+                serde_json::to_string(&s.progress).unwrap_or_default(),
+            );
+        }
+
+        let index_result = refresh_generated_skill_indexes(&skill_dir_clone);
+        {
+            let mut s = state.lock().await;
+            match &index_result {
+                Ok(indexes) => set_stage_status(
+                    &mut s.progress,
+                    "stage_5_indexes",
+                    "done",
+                    format!("已生成 {} 个检索索引", indexes.len()),
+                ),
+                Err(err) => set_stage_status(
+                    &mut s.progress,
+                    "stage_5_indexes",
+                    "error",
+                    format!("索引生成失败: {}", err),
+                ),
+            }
+            let _ = app_clone.emit(
+                "skill-analysis-progress",
+                serde_json::to_string(&s.progress).unwrap_or_default(),
+            );
+        }
 
         // Generate overall style summary
         {
@@ -3650,37 +3986,24 @@ pub async fn search_skill_kb(
     };
 
     let query_lower = query.to_lowercase();
-    let mut scored: Vec<(i32, SkillKBEntry)> = entries
+    let keywords: Vec<&str> = query_lower
+        .split(|c: char| c.is_whitespace() || c == '，' || c == '、' || c == ',')
+        .filter(|s| s.len() >= 2)
+        .collect();
+    let mut scored: Vec<(usize, SkillKBEntry)> = entries
         .into_iter()
-        .filter_map(|e| {
-            let name_lower = e.name.to_lowercase();
-            let desc_lower = e.description.to_lowercase();
-            let tags_str = e.tags.join(" ").to_lowercase();
-
-            if name_lower == query_lower {
-                Some((0, e))
-            } else if name_lower.contains(&query_lower) {
-                Some((1, e))
-            } else if desc_lower.contains(&query_lower) {
-                Some((2, e))
-            } else if tags_str.contains(&query_lower) {
-                Some((3, e))
-            } else {
-                // Check exemplary passages
-                let has_passage_match = e.exemplary_passages.iter().any(|p| {
-                    p.text.to_lowercase().contains(&query_lower)
-                        || p.technique_notes.to_lowercase().contains(&query_lower)
-                });
-                if has_passage_match {
-                    Some((4, e))
-                } else {
-                    None
-                }
-            }
+        .filter_map(|entry| {
+            score_skill_entry(&entry, &query_lower, &keywords).map(|score| (score, entry))
         })
         .collect();
 
-    scored.sort_by_key(|(score, _)| *score);
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0).then(
+            b.1.quality_score
+                .partial_cmp(&a.1.quality_score)
+                .unwrap_or(std::cmp::Ordering::Equal),
+        )
+    });
     Ok(scored.into_iter().map(|(_, e)| e).collect())
 }
 
@@ -3716,6 +4039,7 @@ pub async fn add_skill_kb_entry(
     let mut entries = read_skill_kb(&skill_dir, &category);
     entries.push(entry.clone());
     write_skill_kb(&skill_dir, &category, &entries)?;
+    let _ = refresh_generated_skill_indexes(&skill_dir);
     Ok(entry)
 }
 
@@ -3740,12 +4064,14 @@ pub async fn update_skill_kb_entry(
             entry.description = d;
         }
         if let Some(t) = tags {
+            entry.applicable_scenes = t.clone();
             entry.tags = t;
         }
         if let Some(q) = quality_score {
             entry.quality_score = q;
         }
         write_skill_kb(&skill_dir, &category, &entries)?;
+        let _ = refresh_generated_skill_indexes(&skill_dir);
         Ok(GenericResult {
             success: true,
             data: None,
@@ -3773,6 +4099,7 @@ pub async fn delete_skill_kb_entry(
     entries.retain(|e| e.id != entry_id);
     if entries.len() < orig_len {
         write_skill_kb(&skill_dir, &category, &entries)?;
+        let _ = refresh_generated_skill_indexes(&skill_dir);
         Ok(GenericResult {
             success: true,
             data: None,
@@ -3797,7 +4124,7 @@ pub async fn list_skill_indexes(
     skill_id: String,
 ) -> Result<Vec<SkillIndex>, String> {
     let skill_dir = get_skill_dir(&app, &skill_id)?;
-    Ok(read_skill_indexes(&skill_dir))
+    refresh_generated_skill_indexes(&skill_dir).or_else(|_| Ok(read_skill_indexes(&skill_dir)))
 }
 
 #[tauri::command]
@@ -3812,10 +4139,14 @@ pub async fn create_skill_index(
     let skill_dir = get_skill_dir(&app, &skill_id)?;
     let index = SkillIndex {
         id: Uuid::new_v4().to_string(),
+        index_type: "custom".into(),
         name,
         description,
         entry_ids,
         auto_tags: auto_tags.unwrap_or_default(),
+        query_terms: Vec::new(),
+        generated: false,
+        updated_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
     };
     let mut indexes = read_skill_indexes(&skill_dir);
     indexes.push(index.clone());
@@ -3840,17 +4171,7 @@ pub async fn query_skill_index(
 
     let mut results: Vec<SkillKBEntry> = all_entries
         .into_iter()
-        .filter(|e| {
-            // Match by explicit entry IDs
-            if index.entry_ids.contains(&e.id) {
-                return true;
-            }
-            // Match by auto_tags
-            if !index.auto_tags.is_empty() {
-                return e.tags.iter().any(|t| index.auto_tags.contains(t));
-            }
-            false
-        })
+        .filter(|entry| entry_matches_index(entry, index))
         .collect();
 
     results.sort_by(|a, b| {
@@ -3888,10 +4209,27 @@ pub fn query_writing_skill_internal(
         .filter(|s| s.len() >= 2) // skip single chars
         .collect();
 
+    let mut index_lookup: HashMap<String, usize> = HashMap::new();
     let mut scored_results: Vec<(usize, SkillKBEntry)> = Vec::new();
 
     for skill_id in skill_ids {
         let skill_dir = get_skill_dir(app, skill_id)?;
+        let indexes = read_skill_indexes(&skill_dir);
+        let matched_index_ids: HashSet<String> = indexes
+            .iter()
+            .filter(|index| {
+                let index_text = merge_index_terms(
+                    std::iter::once(index.name.clone())
+                        .chain(std::iter::once(index.description.clone()))
+                        .chain(index.auto_tags.clone())
+                        .chain(index.query_terms.clone()),
+                )
+                .join(" ");
+                index_text.contains(&query_lower)
+                    || keywords.iter().any(|kw| index_text.contains(*kw))
+            })
+            .map(|index| index.id.clone())
+            .collect();
         let entries = if let Some(cat) = category {
             read_skill_kb(&skill_dir, cat)
         } else {
@@ -3899,43 +4237,19 @@ pub fn query_writing_skill_internal(
         };
 
         for e in entries {
-            let name_lower = e.name.to_lowercase();
-            let desc_lower = e.description.to_lowercase();
-            let tags_str = e.tags.join(" ").to_lowercase();
-            let dim_name = e.dimension.to_lowercase();
-            let passages_text: String = e
-                .exemplary_passages
+            let mut best_score = score_skill_entry(&e, &query_lower, &keywords);
+            for index in indexes
                 .iter()
-                .map(|p| format!("{} {}", p.technique_notes, p.context))
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase();
-
-            // Exact full-query match (highest priority)
-            let full_match = name_lower.contains(&query_lower)
-                || desc_lower.contains(&query_lower)
-                || tags_str.contains(&query_lower)
-                || passages_text.contains(&query_lower);
-
-            if full_match {
-                scored_results.push((0, e));
-                continue;
-            }
-
-            // Keyword fuzzy match: count how many keywords hit
-            if !keywords.is_empty() {
-                let searchable = format!(
-                    "{} {} {} {} {}",
-                    name_lower, desc_lower, tags_str, dim_name, passages_text
-                );
-                let hit_count = keywords
-                    .iter()
-                    .filter(|kw| searchable.contains(**kw))
-                    .count();
-                if hit_count > 0 {
-                    // More keyword hits = higher priority (lower score number)
-                    scored_results.push((keywords.len() - hit_count + 1, e));
+                .filter(|index| matched_index_ids.contains(&index.id))
+            {
+                if entry_matches_index(&e, index) {
+                    best_score = Some(best_score.unwrap_or(8).min(1));
+                    index_lookup.insert(e.id.clone(), 1);
                 }
+            }
+            if let Some(score) = best_score {
+                let index_bonus = index_lookup.get(&e.id).copied().unwrap_or(0);
+                scored_results.push((score.saturating_sub(index_bonus), e));
             }
         }
     }
@@ -4112,5 +4426,85 @@ mod tests {
             "本章对峙时，用短句、停顿和动作细节递进压力。"
         );
         assert!(patterns[0].exemplary_passages[0].text.chars().count() <= 181);
+    }
+
+    #[test]
+    fn generated_skill_indexes_cover_scene_emotion_function_and_relationship() {
+        let entries = vec![
+            SkillKBEntry {
+                id: "entry-1".into(),
+                category: "emotional_rendering".into(),
+                name: "压迫式对峙".into(),
+                description: "用克制短句制造紧张和压迫感，并推动角色关系试探。".into(),
+                exemplary_passages: Vec::new(),
+                source_novel_id: "novel-1".into(),
+                source_chapters: vec![7],
+                dimension: "emotional_rendering".into(),
+                applicable_scenes: vec!["审问".into(), "对峙".into()],
+                execution_instruction_template: "本章对峙时，用短句、停顿和动作细节递进压力。"
+                    .into(),
+                tags: vec!["审问".into()],
+                quality_score: 0.9,
+                created_at: String::new(),
+            },
+            SkillKBEntry {
+                id: "entry-2".into(),
+                category: "foreshadowing".into(),
+                name: "章尾钩子".into(),
+                description: "在收束后追加一个伏笔钩子，形成下一章期待。".into(),
+                exemplary_passages: Vec::new(),
+                source_novel_id: "novel-1".into(),
+                source_chapters: vec![8],
+                dimension: "foreshadowing".into(),
+                applicable_scenes: vec!["章尾".into()],
+                execution_instruction_template: "本章结尾用物件异常制造伏笔。".into(),
+                tags: vec!["伏笔".into()],
+                quality_score: 0.8,
+                created_at: String::new(),
+            },
+        ];
+
+        let indexes = build_generated_skill_indexes(&entries);
+
+        assert!(indexes
+            .iter()
+            .any(|i| i.index_type == "scene" && i.query_terms.contains(&"审问".into())));
+        assert!(indexes
+            .iter()
+            .any(|i| i.index_type == "emotion" && i.query_terms.contains(&"紧张".into())));
+        assert!(indexes.iter().any(
+            |i| i.index_type == "narrative_function" && i.query_terms.contains(&"伏笔".into())
+        ));
+        assert!(indexes
+            .iter()
+            .any(|i| i.index_type == "character_relationship"
+                && i.query_terms.contains(&"试探".into())));
+        assert!(indexes
+            .iter()
+            .all(|i| i.generated && !i.updated_at.is_empty()));
+    }
+
+    #[test]
+    fn skill_search_prioritizes_execution_instruction() {
+        let entry = SkillKBEntry {
+            id: "entry-1".into(),
+            category: "dialogue_style".into(),
+            name: "沉默递进".into(),
+            description: "对话中减少解释。".into(),
+            exemplary_passages: Vec::new(),
+            source_novel_id: "novel-1".into(),
+            source_chapters: vec![3],
+            dimension: "dialogue_style".into(),
+            applicable_scenes: vec!["对峙".into()],
+            execution_instruction_template: "本章审问时，用短句和停顿推进压迫感。".into(),
+            tags: vec!["对峙".into()],
+            quality_score: 0.9,
+            created_at: String::new(),
+        };
+
+        let keywords = vec!["审问", "压迫"];
+        let score = score_skill_entry(&entry, "审问", &keywords);
+
+        assert_eq!(score, Some(1));
     }
 }

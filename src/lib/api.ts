@@ -592,10 +592,14 @@ export interface SkillKBEntry {
 
 export interface SkillIndex {
     id: string;
+    index_type: string;
     name: string;
     description: string;
     entry_ids: string[];
     auto_tags: string[];
+    query_terms: string[];
+    generated: boolean;
+    updated_at: string;
 }
 
 export interface ImportResult {
@@ -878,5 +882,15 @@ export async function createSkillIndex(
     } catch (error) {
         console.error('Create skill index error:', error);
         return null;
+    }
+}
+
+/** 查询技能索引 */
+export async function querySkillIndex(skillId: string, indexId: string): Promise<SkillKBEntry[]> {
+    try {
+        return await invoke<SkillKBEntry[]>('query_skill_index', { skillId, indexId });
+    } catch (error) {
+        console.error('Query skill index error:', error);
+        return [];
     }
 }
