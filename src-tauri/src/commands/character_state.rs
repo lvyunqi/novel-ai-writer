@@ -1,6 +1,6 @@
+use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use chrono::Local;
 
 use super::common::GenericResult;
 
@@ -40,7 +40,9 @@ struct CharacterStatesFile {
 }
 
 fn get_states_path(project_path: &str) -> std::path::PathBuf {
-    Path::new(project_path).join("knowledge").join("character_states.yaml")
+    Path::new(project_path)
+        .join("knowledge")
+        .join("character_states.yaml")
 }
 
 /// 读取所有人物状态快照
@@ -50,25 +52,27 @@ pub fn read_all_character_states(project_path: &str) -> Vec<CharacterStateSnapsh
         return vec![];
     }
     match std::fs::read_to_string(&path) {
-        Ok(content) => {
-            serde_yaml::from_str::<CharacterStatesFile>(&content)
-                .map(|f| f.states)
-                .unwrap_or_default()
-        }
+        Ok(content) => serde_yaml::from_str::<CharacterStatesFile>(&content)
+            .map(|f| f.states)
+            .unwrap_or_default(),
         Err(_) => vec![],
     }
 }
 
-fn write_all_character_states(project_path: &str, states: &[CharacterStateSnapshot]) -> Result<(), String> {
+pub fn write_all_character_states(
+    project_path: &str,
+    states: &[CharacterStateSnapshot],
+) -> Result<(), String> {
     let path = get_states_path(project_path);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
     }
-    let wrapper = CharacterStatesFile { states: states.to_vec() };
-    let yaml_str = serde_yaml::to_string(&wrapper)
-        .map_err(|e| format!("序列化人物状态失败: {}", e))?;
-    std::fs::write(&path, yaml_str)
-        .map_err(|e| format!("写入人物状态失败: {}", e))?;
+    let wrapper = CharacterStatesFile {
+        states: states.to_vec(),
+    };
+    let yaml_str =
+        serde_yaml::to_string(&wrapper).map_err(|e| format!("序列化人物状态失败: {}", e))?;
+    std::fs::write(&path, yaml_str).map_err(|e| format!("写入人物状态失败: {}", e))?;
     Ok(())
 }
 
@@ -99,7 +103,8 @@ pub async fn get_latest_character_state(
 ) -> Result<Option<CharacterStateSnapshot>, String> {
     let states = read_all_character_states(&project_path);
     // 按 created_at 倒序取最近的
-    let mut matching: Vec<_> = states.into_iter()
+    let mut matching: Vec<_> = states
+        .into_iter()
         .filter(|s| s.character_name == character_name)
         .collect();
     matching.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -112,8 +117,8 @@ pub async fn save_character_state(
     project_path: String,
     state_json: String,
 ) -> Result<GenericResult, String> {
-    let new_state: CharacterStateSnapshot = serde_json::from_str(&state_json)
-        .map_err(|e| format!("解析人物状态失败: {}", e))?;
+    let new_state: CharacterStateSnapshot =
+        serde_json::from_str(&state_json).map_err(|e| format!("解析人物状态失败: {}", e))?;
 
     let mut states = read_all_character_states(&project_path);
 
@@ -152,8 +157,8 @@ pub async fn batch_save_character_states(
     project_path: String,
     states_json: String,
 ) -> Result<GenericResult, String> {
-    let new_states: Vec<CharacterStateSnapshot> = serde_json::from_str(&states_json)
-        .map_err(|e| format!("解析人物状态列表失败: {}", e))?;
+    let new_states: Vec<CharacterStateSnapshot> =
+        serde_json::from_str(&states_json).map_err(|e| format!("解析人物状态列表失败: {}", e))?;
 
     let mut all_states = read_all_character_states(&project_path);
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -161,7 +166,9 @@ pub async fn batch_save_character_states(
     for new_state in new_states {
         let mut updated = false;
         for s in &mut all_states {
-            if s.character_name == new_state.character_name && s.chapter_ref == new_state.chapter_ref {
+            if s.character_name == new_state.character_name
+                && s.chapter_ref == new_state.chapter_ref
+            {
                 *s = CharacterStateSnapshot {
                     created_at: now.clone(),
                     ..new_state.clone()

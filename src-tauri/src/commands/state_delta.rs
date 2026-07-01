@@ -1,12 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use tauri::Emitter;
 use uuid::Uuid;
 
 use super::character_state::{
-    batch_save_character_states, read_all_character_states, CharacterStateDetail,
-    CharacterStateSnapshot,
+    batch_save_character_states, read_all_character_states, write_all_character_states,
+    CharacterStateDetail, CharacterStateSnapshot,
 };
 use super::common::GenericResult;
 use super::knowledge::{
@@ -67,6 +68,8 @@ pub struct StateDeltaCandidate {
 pub struct StateDeltaReport {
     pub version: u32,
     pub chapter_ref: String,
+    #[serde(default)]
+    pub content_hash: Option<String>,
     pub candidates: Vec<StateDeltaCandidate>,
     pub warnings: Vec<String>,
     pub blocked_count: usize,
@@ -90,6 +93,8 @@ pub struct StateDeltaApplyItem {
 pub struct StateDeltaApplyReport {
     pub version: u32,
     pub chapter_ref: String,
+    #[serde(default)]
+    pub content_hash: Option<String>,
     pub requested_count: usize,
     pub applied_count: usize,
     pub skipped_count: usize,
@@ -107,6 +112,48 @@ pub struct StateDeltaApplyReport {
     pub summary_error: Option<String>,
     pub applied: Vec<StateDeltaApplyItem>,
     pub skipped: Vec<StateDeltaApplyItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateDeltaSyncRecord {
+    pub version: u32,
+    pub chapter_ref: String,
+    pub content_hash: String,
+    pub applied_at: String,
+    pub applied_count: usize,
+    pub selected_indices: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateDeltaSyncStatus {
+    pub version: u32,
+    pub chapter_ref: String,
+    pub status: String,
+    pub current_hash: String,
+    #[serde(default)]
+    pub recorded_hash: Option<String>,
+    #[serde(default)]
+    pub applied_at: Option<String>,
+    pub applied_count: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateDeltaRollbackReport {
+    pub version: u32,
+    pub chapter_ref: String,
+    pub removed_knowledge_entries: usize,
+    pub updated_knowledge_entries: usize,
+    pub removed_character_states: usize,
+    pub removed_summaries: usize,
+    pub removed_sync_records: usize,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct StateDeltaSyncStore {
+    #[serde(default)]
+    records: Vec<StateDeltaSyncRecord>,
 }
 
 static STATE_DELTA_APPLY_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -147,6 +194,416 @@ fn default_validation_status() -> DeltaValidationStatus {
 
 fn truncate_chars(input: &str, limit: usize) -> String {
     input.chars().take(limit).collect()
+}
+
+fn state_delta_content_hash(content: &str) -> String {
+    format!("fnv64:{}", stable_summary_id(content))
+}
+
+fn state_delta_sync_path(project_path: &str) -> std::path::PathBuf {
+    Path::new(project_path)
+        .join("knowledge")
+        .join("state_delta_sync.json")
+}
+
+fn read_state_delta_sync_store(project_path: &str) -> StateDeltaSyncStore {
+    let path = state_delta_sync_path(project_path);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|content| serde_json::from_str::<StateDeltaSyncStore>(&content).ok())
+        .unwrap_or_default()
+}
+
+fn write_state_delta_sync_store(
+    project_path: &str,
+    store: &StateDeltaSyncStore,
+) -> Result<(), String> {
+    let path = state_delta_sync_path(project_path);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| format!("创建状态同步目录失败: {}", err))?;
+    }
+    let json = serde_json::to_string_pretty(store)
+        .map_err(|err| format!("序列化状态同步记录失败: {}", err))?;
+    std::fs::write(path, json).map_err(|err| format!("写入状态同步记录失败: {}", err))
+}
+
+fn upsert_state_delta_sync_record(
+    project_path: &str,
+    record: StateDeltaSyncRecord,
+) -> Result<(), String> {
+    let mut store = read_state_delta_sync_store(project_path);
+    store
+        .records
+        .retain(|item| item.chapter_ref != record.chapter_ref);
+    store.records.push(record);
+    write_state_delta_sync_store(project_path, &store)
+}
+
+fn remove_state_delta_sync_record(project_path: &str, chapter_ref: &str) -> Result<usize, String> {
+    let mut store = read_state_delta_sync_store(project_path);
+    let before = store.records.len();
+    store.records.retain(|item| item.chapter_ref != chapter_ref);
+    let removed = before.saturating_sub(store.records.len());
+    write_state_delta_sync_store(project_path, &store)?;
+    Ok(removed)
+}
+
+fn latest_state_delta_sync_record<'a>(
+    store: &'a StateDeltaSyncStore,
+    chapter_ref: &str,
+) -> Option<&'a StateDeltaSyncRecord> {
+    store
+        .records
+        .iter()
+        .filter(|record| record.chapter_ref == chapter_ref)
+        .max_by(|a, b| a.applied_at.cmp(&b.applied_at))
+}
+
+fn build_state_delta_sync_status(
+    project_path: &str,
+    chapter_ref: &str,
+    content: &str,
+) -> StateDeltaSyncStatus {
+    let current_hash = state_delta_content_hash(content);
+    let store = read_state_delta_sync_store(project_path);
+    if let Some(record) = latest_state_delta_sync_record(&store, chapter_ref) {
+        let is_synced = record.content_hash == current_hash;
+        StateDeltaSyncStatus {
+            version: 1,
+            chapter_ref: chapter_ref.to_string(),
+            status: if is_synced { "synced" } else { "stale" }.to_string(),
+            current_hash,
+            recorded_hash: Some(record.content_hash.clone()),
+            applied_at: Some(record.applied_at.clone()),
+            applied_count: record.applied_count,
+            message: if is_synced {
+                "正文与已写入状态一致。".to_string()
+            } else {
+                "正文已不同于上次确认状态写入时的版本，需要重新抽取同步或回滚本章状态。".to_string()
+            },
+        }
+    } else {
+        StateDeltaSyncStatus {
+            version: 1,
+            chapter_ref: chapter_ref.to_string(),
+            status: "none".to_string(),
+            current_hash,
+            recorded_hash: None,
+            applied_at: None,
+            applied_count: 0,
+            message: "本章尚未确认写入状态变化。".to_string(),
+        }
+    }
+}
+
+fn delta_source_matches_chapter(value: &serde_json::Value, chapter_ref: &str) -> bool {
+    value
+        .get("chapter")
+        .and_then(|item| item.as_str())
+        .is_some_and(|chapter| chapter == chapter_ref)
+        || value
+            .get("chapter_ref")
+            .and_then(|item| item.as_str())
+            .is_some_and(|chapter| chapter == chapter_ref)
+        || value
+            .get("source_chapter")
+            .and_then(|item| item.as_str())
+            .is_some_and(|chapter| chapter == chapter_ref)
+}
+
+fn retain_json_array_without_chapter(
+    attributes: &mut HashMap<String, serde_json::Value>,
+    key: &str,
+    chapter_ref: &str,
+) -> usize {
+    let Some(value) = attributes.get_mut(key) else {
+        return 0;
+    };
+    let Some(items) = value.as_array_mut() else {
+        return 0;
+    };
+    let before = items.len();
+    items.retain(|item| !delta_source_matches_chapter(item, chapter_ref));
+    before.saturating_sub(items.len())
+}
+
+fn retain_events_without_chapter(
+    attributes: &mut HashMap<String, serde_json::Value>,
+    key: &str,
+    chapter_ref: &str,
+) -> usize {
+    let Some(value) = attributes.get_mut(key) else {
+        return 0;
+    };
+    let Some(items) = value.as_array_mut() else {
+        return 0;
+    };
+    let before = items.len();
+    items.retain(|item| {
+        !item
+            .get("chapter_ref")
+            .and_then(|value| value.as_str())
+            .is_some_and(|chapter| chapter == chapter_ref)
+            && !item
+                .get("chapter")
+                .and_then(|value| value.as_str())
+                .is_some_and(|chapter| chapter == chapter_ref)
+    });
+    before.saturating_sub(items.len())
+}
+
+fn latest_delta_source_for_entry(entry: &KnowledgeEntryData) -> Option<&serde_json::Value> {
+    entry
+        .attributes
+        .get("state_delta_history")
+        .and_then(|value| value.as_array())
+        .and_then(|items| items.last())
+}
+
+fn restore_entry_from_latest_delta(entry: &mut KnowledgeEntryData) {
+    let latest = latest_delta_source_for_entry(entry).cloned();
+    if let Some(latest) = latest {
+        if let Some(change_type) = latest.get("change_type").and_then(|value| value.as_str()) {
+            entry.attributes.insert(
+                "last_delta_change_type".to_string(),
+                serde_json::json!(change_type),
+            );
+        }
+        if let Some(summary) = latest.get("summary").and_then(|value| value.as_str()) {
+            entry
+                .attributes
+                .insert("last_delta_summary".to_string(), serde_json::json!(summary));
+        }
+        if let Some(chapter) = latest.get("chapter").and_then(|value| value.as_str()) {
+            entry
+                .attributes
+                .insert("last_delta_chapter".to_string(), serde_json::json!(chapter));
+        }
+        if let Some(confidence) = latest.get("confidence").and_then(|value| value.as_f64()) {
+            entry.attributes.insert(
+                "last_delta_confidence".to_string(),
+                serde_json::json!(confidence),
+            );
+        }
+        if let Some(before) = latest
+            .get("before")
+            .cloned()
+            .filter(|value| !value.is_null())
+        {
+            entry.attributes.insert("last_before".to_string(), before);
+        } else {
+            entry.attributes.remove("last_before");
+        }
+        if let Some(after) = latest
+            .get("after")
+            .cloned()
+            .filter(|value| !value.is_null())
+        {
+            entry.attributes.insert("last_after".to_string(), after);
+        } else {
+            entry.attributes.remove("last_after");
+        }
+
+        if entry.category == "plot_thread" {
+            if let Some(status) = entry
+                .attributes
+                .get("status_history")
+                .and_then(|value| value.as_array())
+                .and_then(|items| items.last())
+                .and_then(|item| item.get("status"))
+                .and_then(|value| value.as_str())
+            {
+                entry
+                    .attributes
+                    .insert("status".to_string(), serde_json::json!(status));
+            }
+        }
+    } else {
+        for key in [
+            "last_delta_change_type",
+            "last_delta_summary",
+            "last_delta_chapter",
+            "last_delta_confidence",
+            "last_before",
+            "last_after",
+        ] {
+            entry.attributes.remove(key);
+        }
+        if entry.category == "plot_thread" {
+            if let Some(status) = entry
+                .attributes
+                .get("status_history")
+                .and_then(|value| value.as_array())
+                .and_then(|items| items.last())
+                .and_then(|item| item.get("status"))
+                .and_then(|value| value.as_str())
+            {
+                entry
+                    .attributes
+                    .insert("status".to_string(), serde_json::json!(status));
+            } else {
+                entry.attributes.remove("status");
+            }
+        }
+    }
+}
+
+fn rollback_knowledge_entries_for_chapter(
+    entries: &mut Vec<KnowledgeEntryData>,
+    chapter_ref: &str,
+) -> (usize, usize) {
+    let mut removed_entries = 0;
+    let mut updated_entries = 0;
+    let mut kept = Vec::with_capacity(entries.len());
+
+    for mut entry in entries.drain(..) {
+        let removed_history = retain_json_array_without_chapter(
+            &mut entry.attributes,
+            "state_delta_history",
+            chapter_ref,
+        );
+        let removed_sources =
+            retain_json_array_without_chapter(&mut entry.attributes, "source_refs", chapter_ref);
+        let removed_events =
+            retain_events_without_chapter(&mut entry.attributes, "events", chapter_ref);
+        let removed_clues =
+            retain_events_without_chapter(&mut entry.attributes, "clues", chapter_ref);
+        let removed_status_history =
+            retain_events_without_chapter(&mut entry.attributes, "status_history", chapter_ref);
+        let touched = removed_history
+            + removed_sources
+            + removed_events
+            + removed_clues
+            + removed_status_history;
+
+        let created_by_delta = entry
+            .attributes
+            .get("created_by")
+            .and_then(|value| value.as_str())
+            == Some("state_delta_confirmation");
+        let history_empty = entry
+            .attributes
+            .get("state_delta_history")
+            .and_then(|value| value.as_array())
+            .map(|items| items.is_empty())
+            .unwrap_or(true);
+        let first_seen_here = entry.first_appearance == chapter_ref;
+
+        if touched > 0 && created_by_delta && history_empty && first_seen_here {
+            removed_entries += 1;
+            continue;
+        }
+
+        if touched > 0 {
+            restore_entry_from_latest_delta(&mut entry);
+            updated_entries += 1;
+        }
+        kept.push(entry);
+    }
+
+    *entries = kept;
+    (removed_entries, updated_entries)
+}
+
+fn rollback_character_states_for_chapter(
+    project_path: &str,
+    chapter_ref: &str,
+) -> Result<usize, String> {
+    let mut states = read_all_character_states(project_path);
+    let before = states.len();
+    states.retain(|state| state.chapter_ref != chapter_ref);
+    let removed = before.saturating_sub(states.len());
+    if removed > 0 {
+        write_all_character_states(project_path, &states)?;
+    }
+    Ok(removed)
+}
+
+fn rollback_summaries_for_chapter(project_path: &str, chapter_ref: &str) -> Result<usize, String> {
+    let mut store = read_summary_store(project_path);
+    let target_id = format!("state-delta-{}", stable_summary_id(chapter_ref));
+    let before = store.summaries.len();
+    store.summaries.retain(|summary| summary.id != target_id);
+    let removed = before.saturating_sub(store.summaries.len());
+    if removed > 0 {
+        write_summary_store(project_path, &store)?;
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
+pub async fn check_state_delta_sync(
+    project_path: String,
+    volume_title: String,
+    chapter_title: String,
+    content: String,
+) -> Result<GenericResult, String> {
+    let chapter_ref = format!("{} - {}", volume_title, chapter_title);
+    let status = build_state_delta_sync_status(&project_path, &chapter_ref, &content);
+    Ok(GenericResult {
+        success: true,
+        data: Some(serde_json::to_string_pretty(&status).unwrap_or_default()),
+        error: None,
+    })
+}
+
+/// 用户回滚正文后，可按章撤销本章确认过的状态 delta，避免旧正文污染长期记忆。
+#[tauri::command]
+pub async fn rollback_state_delta_for_chapter(
+    project_path: String,
+    volume_title: String,
+    chapter_title: String,
+) -> Result<GenericResult, String> {
+    let chapter_ref = format!("{} - {}", volume_title, chapter_title);
+    let _apply_lock = match acquire_state_delta_apply_lock(&project_path, &chapter_ref) {
+        Ok(guard) => guard,
+        Err(err) => {
+            return Ok(GenericResult {
+                success: false,
+                data: None,
+                error: Some(err),
+            });
+        }
+    };
+
+    let mut warnings = Vec::new();
+    let mut entries = read_all_knowledge_entries(&project_path);
+    let (removed_knowledge_entries, updated_knowledge_entries) =
+        rollback_knowledge_entries_for_chapter(&mut entries, &chapter_ref);
+    if removed_knowledge_entries > 0 || updated_knowledge_entries > 0 {
+        write_knowledge_entries(&project_path, &entries)?;
+    }
+
+    let removed_character_states =
+        rollback_character_states_for_chapter(&project_path, &chapter_ref)?;
+    let removed_summaries = rollback_summaries_for_chapter(&project_path, &chapter_ref)?;
+    let removed_sync_records = remove_state_delta_sync_record(&project_path, &chapter_ref)?;
+
+    let total_removed = removed_knowledge_entries
+        + updated_knowledge_entries
+        + removed_character_states
+        + removed_summaries
+        + removed_sync_records;
+    if total_removed == 0 {
+        warnings.push("未找到本章已确认写入的状态记录，可能已经回滚过或从未写入。".to_string());
+    }
+
+    let report = StateDeltaRollbackReport {
+        version: 1,
+        chapter_ref,
+        removed_knowledge_entries,
+        updated_knowledge_entries,
+        removed_character_states,
+        removed_summaries,
+        removed_sync_records,
+        warnings,
+    };
+
+    Ok(GenericResult {
+        success: true,
+        data: Some(serde_json::to_string_pretty(&report).unwrap_or_default()),
+        error: None,
+    })
 }
 
 fn allowed_categories() -> &'static [&'static str] {
@@ -647,6 +1104,7 @@ fn parse_state_delta_report(
     StateDeltaReport {
         version: 1,
         chapter_ref: chapter_ref.to_string(),
+        content_hash: None,
         candidates,
         warnings,
         blocked_count,
@@ -736,6 +1194,8 @@ fn make_delta_source(candidate: &StateDeltaCandidate, now: &str) -> serde_json::
         "confidence": candidate.confidence,
         "change_type": candidate.change_type,
         "summary": candidate.summary,
+        "before": normalize_optional_text(&candidate.before),
+        "after": normalize_optional_text(&candidate.after),
         "recorded_at": now,
     })
 }
@@ -1207,6 +1667,7 @@ fn apply_state_delta_candidates(
         StateDeltaApplyReport {
             version: 1,
             chapter_ref: chapter_ref.to_string(),
+            content_hash: None,
             requested_count: selected_indices.len(),
             applied_count: applied.len(),
             skipped_count: skipped.len(),
@@ -1242,6 +1703,7 @@ pub async fn apply_state_delta(
 
     let report: StateDeltaReport = serde_json::from_str(&report_json)
         .map_err(|err| format!("状态变化报告解析失败: {}", err))?;
+    let content_hash = report.content_hash.clone();
     let _apply_lock = match acquire_state_delta_apply_lock(&project_path, &report.chapter_ref) {
         Ok(guard) => guard,
         Err(err) => {
@@ -1252,7 +1714,10 @@ pub async fn apply_state_delta(
             });
         }
     };
-    let selected = selected_indices.into_iter().collect::<HashSet<_>>();
+    let mut selected_vec = selected_indices;
+    selected_vec.sort_unstable();
+    selected_vec.dedup();
+    let selected = selected_vec.iter().copied().collect::<HashSet<_>>();
     let mut entries = read_all_knowledge_entries(&project_path);
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let source_candidates = report.candidates.clone();
@@ -1263,6 +1728,7 @@ pub async fn apply_state_delta(
         &report.chapter_ref,
         &now,
     );
+    apply_report.content_hash = content_hash.clone();
 
     if apply_report.applied_count == 0 {
         return Ok(GenericResult {
@@ -1303,6 +1769,19 @@ pub async fn apply_state_delta(
             }
         }
     }
+    if let Some(content_hash) = content_hash {
+        upsert_state_delta_sync_record(
+            &project_path,
+            StateDeltaSyncRecord {
+                version: 1,
+                chapter_ref: apply_report.chapter_ref.clone(),
+                content_hash,
+                applied_at: now.clone(),
+                applied_count: apply_report.applied_count,
+                selected_indices: selected_vec,
+            },
+        )?;
+    }
 
     Ok(GenericResult {
         success: true,
@@ -1338,6 +1817,7 @@ pub async fn preview_state_delta(
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     let api_url = normalize_chat_url(&endpoint);
     let chapter_ref = format!("{} - {}", volume_title, chapter_title);
+    let content_hash = state_delta_content_hash(&content);
     let current_entries = read_all_knowledge_entries(&project_path);
     let validation_index = build_validation_index(&current_entries);
     let existing_state = build_existing_state_context(&project_path, &current_entries);
@@ -1492,7 +1972,8 @@ pub async fn preview_state_delta(
         .and_then(|content| content.as_str())
         .unwrap_or("{}");
 
-    let report = parse_state_delta_report(raw_text, &chapter_ref, Some(&validation_index));
+    let mut report = parse_state_delta_report(raw_text, &chapter_ref, Some(&validation_index));
+    report.content_hash = Some(content_hash);
     emit_llm_debug_log(
         &app,
         &debug,
@@ -1516,6 +1997,8 @@ pub async fn preview_state_delta(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::fs;
+    use std::path::PathBuf;
 
     fn knowledge_entry(
         category: &str,
@@ -1549,6 +2032,228 @@ mod tests {
             .validation_issues
             .iter()
             .any(|issue| issue.code == code)
+    }
+
+    fn temp_project_path(label: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock should be after unix epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!("novel-ai-writer-{}-{}", label, unique))
+    }
+
+    #[test]
+    fn state_delta_sync_status_detects_stale_content() {
+        let project_path = temp_project_path("state-delta-sync");
+        let project = project_path.to_string_lossy().to_string();
+        let chapter_ref = "第一卷 - 第一章";
+        let original = "林照抵达城北水闸。";
+
+        upsert_state_delta_sync_record(
+            &project,
+            StateDeltaSyncRecord {
+                version: 1,
+                chapter_ref: chapter_ref.to_string(),
+                content_hash: state_delta_content_hash(original),
+                applied_at: "2026-07-02 12:00:00".to_string(),
+                applied_count: 2,
+                selected_indices: vec![0, 1],
+            },
+        )
+        .expect("sync record should be written");
+
+        let synced = build_state_delta_sync_status(&project, chapter_ref, original);
+        assert_eq!(synced.status, "synced");
+        assert_eq!(synced.applied_count, 2);
+
+        let stale = build_state_delta_sync_status(&project, chapter_ref, "林照退回旧街。");
+        assert_eq!(stale.status, "stale");
+        assert_ne!(stale.current_hash, stale.recorded_hash.unwrap());
+
+        let _ = fs::remove_dir_all(project_path);
+    }
+
+    #[test]
+    fn rollback_state_delta_removes_chapter_delta_artifacts() {
+        let project_path = temp_project_path("state-delta-rollback");
+        let project = project_path.to_string_lossy().to_string();
+        let chapter_ref = "第一卷 - 第二章";
+        let previous_ref = "第一卷 - 第一章";
+
+        let mut entries = vec![
+            knowledge_entry(
+                "item",
+                "青铜符",
+                serde_json::json!({
+                    "created_by": "state_delta_confirmation",
+                    "source_refs": [{ "chapter": chapter_ref, "summary": "青铜符出现" }],
+                    "state_delta_history": [{ "chapter": chapter_ref, "summary": "青铜符出现", "change_type": "created", "confidence": 0.9 }]
+                }),
+            ),
+            knowledge_entry(
+                "plot_thread",
+                "水闸疑云",
+                serde_json::json!({
+                    "status": "active",
+                    "last_delta_summary": "守闸人失踪",
+                    "last_delta_chapter": chapter_ref,
+                    "last_after": "疑云扩大",
+                    "source_refs": [
+                        { "chapter": previous_ref, "summary": "听见异响" },
+                        { "chapter": chapter_ref, "summary": "守闸人失踪" }
+                    ],
+                    "state_delta_history": [
+                        { "chapter": previous_ref, "summary": "听见异响", "change_type": "planted", "confidence": 0.8, "after": "疑点出现" },
+                        { "chapter": chapter_ref, "summary": "守闸人失踪", "change_type": "advanced", "confidence": 0.9, "after": "疑云扩大" }
+                    ],
+                    "status_history": [
+                        { "chapter": previous_ref, "status": "planted" },
+                        { "chapter": chapter_ref, "status": "active" }
+                    ],
+                    "clues": [
+                        { "chapter": previous_ref, "content": "水声异常" },
+                        { "chapter": chapter_ref, "content": "守闸人失踪" }
+                    ]
+                }),
+            ),
+        ];
+        entries[0].first_appearance = chapter_ref.to_string();
+
+        let (removed_entries, updated_entries) =
+            rollback_knowledge_entries_for_chapter(&mut entries, chapter_ref);
+        assert_eq!(removed_entries, 1);
+        assert_eq!(updated_entries, 1);
+        assert!(entries.iter().all(|entry| entry.name != "青铜符"));
+        let thread = entries
+            .iter()
+            .find(|entry| entry.name == "水闸疑云")
+            .expect("existing plot thread should remain");
+        assert_eq!(
+            thread
+                .attributes
+                .get("last_delta_chapter")
+                .and_then(|value| value.as_str()),
+            Some(previous_ref)
+        );
+        assert_eq!(
+            thread
+                .attributes
+                .get("status")
+                .and_then(|value| value.as_str()),
+            Some("planted")
+        );
+        assert_eq!(
+            thread
+                .attributes
+                .get("state_delta_history")
+                .and_then(|value| value.as_array())
+                .map(Vec::len),
+            Some(1)
+        );
+
+        write_all_character_states(
+            &project,
+            &[
+                CharacterStateSnapshot {
+                    character_id: "char-linzhao".to_string(),
+                    character_name: "林照".to_string(),
+                    chapter_ref: chapter_ref.to_string(),
+                    snapshot: CharacterStateDetail {
+                        emotional_state: "警惕".to_string(),
+                        physical_state: String::new(),
+                        power_level: String::new(),
+                        key_possessions: Vec::new(),
+                        location: "水闸".to_string(),
+                        current_goals: vec!["追查守闸人".to_string()],
+                        secrets_known: Vec::new(),
+                    },
+                    created_at: "2026-07-02 12:00:00".to_string(),
+                },
+                CharacterStateSnapshot {
+                    character_id: "char-linzhao".to_string(),
+                    character_name: "林照".to_string(),
+                    chapter_ref: previous_ref.to_string(),
+                    snapshot: CharacterStateDetail {
+                        emotional_state: "疑惑".to_string(),
+                        physical_state: String::new(),
+                        power_level: String::new(),
+                        key_possessions: Vec::new(),
+                        location: "旧街".to_string(),
+                        current_goals: Vec::new(),
+                        secrets_known: Vec::new(),
+                    },
+                    created_at: "2026-07-02 11:00:00".to_string(),
+                },
+            ],
+        )
+        .expect("character states should be written");
+        assert_eq!(
+            rollback_character_states_for_chapter(&project, chapter_ref)
+                .expect("character rollback should succeed"),
+            1
+        );
+        assert_eq!(read_all_character_states(&project).len(), 1);
+
+        write_summary_store(
+            &project,
+            &super::super::summaries::TieredSummaryStore {
+                summaries: vec![
+                    TieredSummary {
+                        id: format!("state-delta-{}", stable_summary_id(chapter_ref)),
+                        volume: "第一卷".to_string(),
+                        tier: 1,
+                        start_chapter: 2,
+                        end_chapter: 2,
+                        title: "第二章写后状态简报".to_string(),
+                        content: "守闸人失踪".to_string(),
+                        created_at: "2026-07-02 12:00:00".to_string(),
+                        sub_summary_ids: Vec::new(),
+                    },
+                    TieredSummary {
+                        id: "other-summary".to_string(),
+                        volume: "第一卷".to_string(),
+                        tier: 1,
+                        start_chapter: 1,
+                        end_chapter: 1,
+                        title: "第一章摘要".to_string(),
+                        content: "水声异常".to_string(),
+                        created_at: "2026-07-02 11:00:00".to_string(),
+                        sub_summary_ids: Vec::new(),
+                    },
+                ],
+            },
+        )
+        .expect("summary store should be written");
+        assert_eq!(
+            rollback_summaries_for_chapter(&project, chapter_ref)
+                .expect("summary rollback should succeed"),
+            1
+        );
+        assert_eq!(read_summary_store(&project).summaries.len(), 1);
+
+        upsert_state_delta_sync_record(
+            &project,
+            StateDeltaSyncRecord {
+                version: 1,
+                chapter_ref: chapter_ref.to_string(),
+                content_hash: state_delta_content_hash("本章正文"),
+                applied_at: "2026-07-02 12:00:00".to_string(),
+                applied_count: 1,
+                selected_indices: vec![0],
+            },
+        )
+        .expect("sync record should be written");
+        assert_eq!(
+            remove_state_delta_sync_record(&project, chapter_ref)
+                .expect("sync rollback should succeed"),
+            1
+        );
+        assert_eq!(
+            build_state_delta_sync_status(&project, chapter_ref, "本章正文").status,
+            "none"
+        );
+
+        let _ = fs::remove_dir_all(project_path);
     }
 
     #[test]

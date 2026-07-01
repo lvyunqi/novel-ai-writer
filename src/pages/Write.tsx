@@ -1,11 +1,11 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, FileText, StopCircle, Brain, X, ShieldCheck, AlertTriangle, Copy, Bug } from 'lucide-react';
+import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, FileText, StopCircle, Brain, X, ShieldCheck, AlertTriangle, Copy, Bug, RotateCcw } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
-import { applyStateDelta, checkWriteQuality, listSkills, previewChapterContext, previewStateDelta, type ChapterContextPreview, type QualityContext, type QualityReport, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport } from '../lib/api';
+import { applyStateDelta, checkStateDeltaSync, checkWriteQuality, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, type ChapterContextPreview, type QualityContext, type QualityReport, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 
 // 借用大纲页面的类型定义，也可将其抽取为公共类型
@@ -48,6 +48,10 @@ export function Write() {
     const [isApplyingStateDelta, setIsApplyingStateDelta] = useState(false);
     const [stateDeltaApplyReport, setStateDeltaApplyReport] = useState<StateDeltaApplyReport | null>(null);
     const [selectedStateDeltaIndices, setSelectedStateDeltaIndices] = useState<number[]>([]);
+    const [stateDeltaSyncStatus, setStateDeltaSyncStatus] = useState<StateDeltaSyncStatus | null>(null);
+    const [stateDeltaRollbackReport, setStateDeltaRollbackReport] = useState<StateDeltaRollbackReport | null>(null);
+    const [isCheckingStateDeltaSync, setIsCheckingStateDeltaSync] = useState(false);
+    const [isRollingBackStateDelta, setIsRollingBackStateDelta] = useState(false);
 
     // 写作技能
     const [availableSkills, setAvailableSkills] = useState<SkillMeta[]>([]);
@@ -137,6 +141,36 @@ export function Write() {
         report,
     }), [contextPreview, getSelectedChapterIndex, selectedChapter]);
 
+    const checkStateDeltaSyncForChapter = useCallback(async (
+        volumeTitle: string,
+        chapterTitle: string,
+        nextContent?: string
+    ) => {
+        if (!projectPath) return null;
+        setIsCheckingStateDeltaSync(true);
+        try {
+            const status = await checkStateDeltaSync(
+                projectPath,
+                volumeTitle,
+                chapterTitle,
+                nextContent ?? content
+            );
+            setStateDeltaSyncStatus(status);
+            return status;
+        } finally {
+            setIsCheckingStateDeltaSync(false);
+        }
+    }, [content, projectPath]);
+
+    const refreshStateDeltaSync = useCallback(async (nextContent?: string) => {
+        if (!selectedChapter) return null;
+        return checkStateDeltaSyncForChapter(
+            selectedChapter.volTitle,
+            selectedChapter.node.title,
+            nextContent
+        );
+    }, [checkStateDeltaSyncForChapter, selectedChapter]);
+
     const handleCopyQualityReport = useCallback(async () => {
         if (!qualityReport) return;
         await navigator.clipboard.writeText(JSON.stringify(buildQualityDebugPayload(qualityReport), null, 2));
@@ -185,6 +219,15 @@ export function Write() {
                 return;
             }
             setStateDeltaReport(report);
+            setStateDeltaSyncStatus({
+                version: 1,
+                chapter_ref: report.chapter_ref,
+                status: 'none',
+                current_hash: report.content_hash || '',
+                applied_count: 0,
+                message: '已基于当前正文重新生成候选，确认写入后会记录同步版本。',
+            });
+            setStateDeltaRollbackReport(null);
             setSelectedStateDeltaIndices(report.candidates
                 .map((candidate, index) => candidate.validation_status === 'blocked' ? -1 : index)
                 .filter(index => index >= 0));
@@ -261,6 +304,15 @@ export function Write() {
         }
         setSelectedStateDeltaIndices([]);
         setStateDeltaApplyReport(null);
+        setStateDeltaRollbackReport(null);
+        if (stateDeltaSyncStatus?.status === 'synced') {
+            setStateDeltaSyncStatus({
+                ...stateDeltaSyncStatus,
+                status: 'stale',
+                current_hash: '',
+                message: '正文已编辑，可能不同于上次确认写入长期记忆的版本。请保存后检查同步、重新抽取或回滚本章状态。',
+            });
+        }
         setStateDeltaError('');
         setQualityError('');
         // 重置自动保存计时器
@@ -269,7 +321,7 @@ export function Write() {
             // 触发自动保存
             setAutoSaveStatus('saving');
         }, 30000); // 30秒无操作自动保存
-    }, [qualityReport, stateDeltaReport]);
+    }, [qualityReport, stateDeltaReport, stateDeltaSyncStatus]);
 
     // 自动保存执行
     useEffect(() => {
@@ -351,6 +403,10 @@ export function Write() {
         setIsQualityStale(false);
         setStateDeltaReport(null);
         setStateDeltaError('');
+        setStateDeltaApplyReport(null);
+        setSelectedStateDeltaIndices([]);
+        setStateDeltaSyncStatus(null);
+        setStateDeltaRollbackReport(null);
         setIsDirty(false);
         if (!projectPath) return;
 
@@ -370,14 +426,17 @@ export function Write() {
             if (res.success && res.data) {
                 setContent(res.data);
                 savedContentRef.current = res.data;
+                void checkStateDeltaSyncForChapter(vol.title, chap.title, res.data);
             } else {
                 setContent('');
                 savedContentRef.current = '';
+                setStateDeltaSyncStatus(null);
             }
         } catch (err) {
             console.error('读取章节内容失败', err);
             setContent('');
             savedContentRef.current = '';
+            setStateDeltaSyncStatus(null);
         }
     };
 
@@ -424,6 +483,7 @@ export function Write() {
 
             savedContentRef.current = content;
             setIsDirty(false);
+            void refreshStateDeltaSync(content);
             showToast(
                 canUpdateMemory
                     ? '章节已保存，请预览并确认状态变化后写入长期记忆'
@@ -473,7 +533,21 @@ export function Write() {
                 return;
             }
             setStateDeltaApplyReport(report);
+            setStateDeltaRollbackReport(null);
             setSelectedStateDeltaIndices([]);
+            if (report.content_hash) {
+                setStateDeltaSyncStatus({
+                    version: 1,
+                    chapter_ref: report.chapter_ref,
+                    status: 'synced',
+                    current_hash: report.content_hash,
+                    recorded_hash: report.content_hash,
+                    applied_count: report.applied_count,
+                    message: '正文与已写入状态一致。',
+                });
+            } else {
+                void refreshStateDeltaSync();
+            }
             if (report.applied_count > 0) {
                 showToast(`已写入 ${report.applied_count} 条状态变化，新增 ${report.created_count}，更新 ${report.updated_count}`, 'success');
             } else {
@@ -484,7 +558,47 @@ export function Write() {
         } finally {
             setIsApplyingStateDelta(false);
         }
-    }, [projectPath, selectedStateDeltaIndices, stateDeltaReport]);
+    }, [projectPath, refreshStateDeltaSync, selectedStateDeltaIndices, stateDeltaReport]);
+
+    const handleRollbackStateDelta = useCallback(async () => {
+        if (!projectPath || !selectedChapter) return;
+        const confirmed = window.confirm('确认回滚本章已写入的长期记忆状态吗？适合在你已回滚正文后使用。');
+        if (!confirmed) return;
+        setIsRollingBackStateDelta(true);
+        setStateDeltaError('');
+        try {
+            const report = await rollbackStateDeltaForChapter(
+                projectPath,
+                selectedChapter.volTitle,
+                selectedChapter.node.title
+            );
+            if (!report) {
+                setStateDeltaError('状态回滚失败');
+                showToast('状态回滚失败', 'error');
+                return;
+            }
+            setStateDeltaRollbackReport(report);
+            setStateDeltaApplyReport(null);
+            setStateDeltaReport(null);
+            setSelectedStateDeltaIndices([]);
+            setStateDeltaSyncStatus({
+                version: 1,
+                chapter_ref: report.chapter_ref,
+                status: 'none',
+                current_hash: '',
+                applied_count: 0,
+                message: report.warnings[0] || '本章状态记录已回滚，可重新预览并确认写入。',
+            });
+            showToast(
+                `已回滚本章状态：删除 ${report.removed_knowledge_entries}，更新 ${report.updated_knowledge_entries}`,
+                'success'
+            );
+        } catch (error) {
+            setStateDeltaError(String(error));
+        } finally {
+            setIsRollingBackStateDelta(false);
+        }
+    }, [projectPath, selectedChapter]);
 
     // 切换左侧目录树的展开/折叠
     const toggleNode = (nodeId: string) => {
@@ -1254,6 +1368,46 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                     <p className="text-[11px] text-muted-foreground leading-relaxed">
                                         只生成候选 delta，不写入知识库；后续需要人工确认后再入长期记忆。
                                     </p>
+                                    {stateDeltaSyncStatus && (
+                                        <div className={`rounded-lg border p-3 text-[11px] leading-relaxed ${stateDeltaSyncStatus.status === 'stale'
+                                            ? 'border-amber-500/20 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                                            : stateDeltaSyncStatus.status === 'synced'
+                                                ? 'border-green-500/20 bg-green-500/10 text-green-700 dark:text-green-300'
+                                                : 'border-border/50 bg-muted/20 text-muted-foreground'
+                                            }`}>
+                                            <div className="flex items-center justify-between gap-2">
+                                                <span>{stateDeltaSyncStatus.message}</span>
+                                                <button
+                                                    onClick={() => void refreshStateDeltaSync()}
+                                                    disabled={isCheckingStateDeltaSync}
+                                                    className="shrink-0 flex items-center px-2 py-1 bg-background/60 rounded-md hover:bg-background transition-colors disabled:opacity-50"
+                                                >
+                                                    <RefreshCw className={`w-3 h-3 mr-1 ${isCheckingStateDeltaSync ? 'animate-spin' : ''}`} />
+                                                    检查
+                                                </button>
+                                            </div>
+                                            {stateDeltaSyncStatus.status === 'stale' && (
+                                                <div className="mt-2 flex items-center gap-2">
+                                                    <button
+                                                        onClick={handlePreviewStateDelta}
+                                                        disabled={isPreviewingStateDelta || !content.trim() || qualityReport?.status === 'blocked'}
+                                                        className="flex-1 flex items-center justify-center px-2 py-1.5 bg-indigo-500/10 text-indigo-500 rounded-md hover:bg-indigo-500/20 transition-colors disabled:opacity-50"
+                                                    >
+                                                        <RefreshCw className="w-3 h-3 mr-1" />
+                                                        重新抽取同步
+                                                    </button>
+                                                    <button
+                                                        onClick={handleRollbackStateDelta}
+                                                        disabled={isRollingBackStateDelta}
+                                                        className="flex-1 flex items-center justify-center px-2 py-1.5 bg-amber-500/10 text-amber-600 dark:text-amber-300 rounded-md hover:bg-amber-500/20 transition-colors disabled:opacity-50"
+                                                    >
+                                                        <RotateCcw className={`w-3 h-3 mr-1 ${isRollingBackStateDelta ? 'animate-spin' : ''}`} />
+                                                        回滚本章状态
+                                                    </button>
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
                                     {stateDeltaError && (
                                         <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg p-2">
                                             {stateDeltaError}
@@ -1298,6 +1452,11 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                                             {stateDeltaApplyReport.summary_error}
                                                         </span>
                                                     )}
+                                                </div>
+                                            )}
+                                            {stateDeltaRollbackReport && (
+                                                <div className="rounded-lg border border-amber-500/20 bg-amber-500/10 p-3 text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                                                    已回滚本章状态：删除知识 {stateDeltaRollbackReport.removed_knowledge_entries}，更新知识 {stateDeltaRollbackReport.updated_knowledge_entries}，人物状态 {stateDeltaRollbackReport.removed_character_states}，简报 {stateDeltaRollbackReport.removed_summaries}，同步记录 {stateDeltaRollbackReport.removed_sync_records}。
                                                 </div>
                                             )}
                                             {stateDeltaReport.warnings.length > 0 && (

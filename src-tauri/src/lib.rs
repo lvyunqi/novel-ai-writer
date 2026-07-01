@@ -28,6 +28,8 @@ pub fn run() {
             commands::write_quality::check_write_quality,
             commands::state_delta::preview_state_delta,
             commands::state_delta::apply_state_delta,
+            commands::state_delta::check_state_delta_sync,
+            commands::state_delta::rollback_state_delta_for_chapter,
             commands::knowledge::list_knowledge_entries,
             commands::knowledge::search_knowledge,
             commands::knowledge::add_knowledge_entry,

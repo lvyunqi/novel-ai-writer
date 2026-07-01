@@ -160,6 +160,7 @@ export interface StateDeltaCandidate {
 export interface StateDeltaReport {
     version: number;
     chapter_ref: string;
+    content_hash?: string;
     candidates: StateDeltaCandidate[];
     warnings: string[];
     blocked_count: number;
@@ -171,6 +172,7 @@ export interface StateDeltaReport {
 export interface StateDeltaApplyReport {
     version: number;
     chapter_ref: string;
+    content_hash?: string;
     requested_count: number;
     applied_count: number;
     skipped_count: number;
@@ -198,6 +200,28 @@ export interface StateDeltaApplyReport {
         entry_id?: string;
         message: string;
     }>;
+}
+
+export interface StateDeltaSyncStatus {
+    version: number;
+    chapter_ref: string;
+    status: 'none' | 'synced' | 'stale';
+    current_hash: string;
+    recorded_hash?: string;
+    applied_at?: string;
+    applied_count: number;
+    message: string;
+}
+
+export interface StateDeltaRollbackReport {
+    version: number;
+    chapter_ref: string;
+    removed_knowledge_entries: number;
+    updated_knowledge_entries: number;
+    removed_character_states: number;
+    removed_summaries: number;
+    removed_sync_records: number;
+    warnings: string[];
 }
 
 /** 读取项目配置 YAML */
@@ -357,6 +381,49 @@ export async function applyStateDelta(
         return parsed;
     } catch (error) {
         console.error('Apply state delta error:', error);
+        throw error;
+    }
+}
+
+export async function checkStateDeltaSync(
+    projectPath: string,
+    volumeTitle: string,
+    chapterTitle: string,
+    content: string
+): Promise<StateDeltaSyncStatus | null> {
+    try {
+        const result = await invoke<GenericResult>('check_state_delta_sync', {
+            projectPath,
+            volumeTitle,
+            chapterTitle,
+            content,
+        });
+        if (!result.success || !result.data) return null;
+        return JSON.parse(result.data) as StateDeltaSyncStatus;
+    } catch (error) {
+        console.error('Check state delta sync error:', error);
+        return null;
+    }
+}
+
+export async function rollbackStateDeltaForChapter(
+    projectPath: string,
+    volumeTitle: string,
+    chapterTitle: string
+): Promise<StateDeltaRollbackReport | null> {
+    try {
+        const result = await invoke<GenericResult>('rollback_state_delta_for_chapter', {
+            projectPath,
+            volumeTitle,
+            chapterTitle,
+        });
+        if (!result.data) {
+            if (!result.success) throw new Error(result.error || '状态回滚失败');
+            return null;
+        }
+        return JSON.parse(result.data) as StateDeltaRollbackReport;
+    } catch (error) {
+        console.error('Rollback state delta error:', error);
         throw error;
     }
 }
