@@ -8,6 +8,10 @@ export interface LlmProviderPreset {
     description: string
 }
 
+export const DEFAULT_LLM_MAX_TOKENS = 32000
+export const LLM_MAX_TOKENS_MIN = 1
+export const LLM_MAX_TOKENS_MAX = 200000
+
 export const LLM_PROVIDER_PRESETS: Record<LlmProvider, LlmProviderPreset> = {
     openai: {
         id: 'openai',
@@ -78,6 +82,12 @@ export function prefersLongContextModel(provider: LlmProvider, endpoint: string,
     return false
 }
 
-export function longContextMaxTokens(enabled: boolean, normal: number, long = 32768): number {
-    return enabled ? Math.max(normal, long) : normal
+export function normalizeMaxTokens(value: unknown, fallback = DEFAULT_LLM_MAX_TOKENS): number {
+    const numeric = typeof value === 'string'
+        ? value.trim() === '' ? fallback : Number(value.trim())
+        : Number(value)
+    if (!Number.isFinite(numeric)) {
+        return fallback
+    }
+    return Math.min(LLM_MAX_TOKENS_MAX, Math.max(LLM_MAX_TOKENS_MIN, Math.floor(numeric)))
 }

@@ -4,7 +4,7 @@ import { Users, Map, Package, Clock, Plus, Search, X, Edit3, Trash2, Loader2, Gl
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
-import { getFallbackEndpoint, getFallbackModel } from '../lib/llmProviders';
+import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 
 // 与 Rust KnowledgeEntryData 对齐的类型
 interface KnowledgeEntry {
@@ -308,7 +308,7 @@ function SectionHeader({ title }: { title: string }) {
 // ======================== 主组件 ========================
 
 export function KnowledgeBase() {
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl } = useAppStore();
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmMaxTokens } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const [activeTab, setActiveTab] = useState('character');
@@ -557,6 +557,7 @@ export function KnowledgeBase() {
                 model: llmModel || fallbackModel,
                 proxyEnabled: llmProxyEnabled,
                 proxyUrl: llmProxyUrl,
+                maxTokens: normalizeMaxTokens(llmMaxTokens),
             });
 
             if (res.success) {

@@ -4,7 +4,7 @@ import { RefreshCw, Moon, Sun, CheckCircle2, Eye, EyeOff, Wifi, WifiOff, Loader2
 import { useAppStore } from '../store';
 import { cn } from '../lib/utils';
 import { showToast } from '../components/ui/ToastContainer';
-import { getLongContextModel, getProviderPreset, LLM_PROVIDER_PRESETS, prefersLongContextModel, type LlmProvider } from '../lib/llmProviders';
+import { getLongContextModel, getProviderPreset, LLM_PROVIDER_PRESETS, LLM_MAX_TOKENS_MAX, LLM_MAX_TOKENS_MIN, normalizeMaxTokens, prefersLongContextModel, type LlmProvider } from '../lib/llmProviders';
 
 /**
  * 设置与偏好页面
@@ -22,6 +22,7 @@ export function Settings() {
         llmProxyUrl, setLlmProxyUrl,
         llmDebugEnabled, setLlmDebugEnabled,
         llmLongContextEnabled, setLlmLongContextEnabled,
+        llmMaxTokens, setLlmMaxTokens,
         llmDebugLogs, clearLlmDebugLogs,
     } = useAppStore();
 
@@ -34,6 +35,7 @@ export function Settings() {
     const [proxyUrl, setProxyUrl] = useState(llmProxyUrl);
     const [debugEnabled, setDebugEnabled] = useState(llmDebugEnabled);
     const [longContextEnabled, setLongContextEnabled] = useState(llmLongContextEnabled);
+    const [maxTokens, setMaxTokens] = useState(String(normalizeMaxTokens(llmMaxTokens)));
     const [loading, setLoading] = useState(false);
     const [models, setModels] = useState<string[]>([]);
     const [showKey, setShowKey] = useState(false);
@@ -55,7 +57,8 @@ export function Settings() {
         setProxyUrl(llmProxyUrl);
         setDebugEnabled(llmDebugEnabled);
         setLongContextEnabled(llmLongContextEnabled);
-    }, [llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled]);
+        setMaxTokens(String(normalizeMaxTokens(llmMaxTokens)));
+    }, [llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens]);
 
     // 自动保存：每次本地编辑态变化后 1.5 秒自动同步到 store
     const scheduleAutoSave = useCallback(() => {
@@ -69,15 +72,16 @@ export function Settings() {
             setLlmProxyUrl(proxyUrl);
             setLlmDebugEnabled(debugEnabled);
             setLlmLongContextEnabled(longContextEnabled);
+            setLlmMaxTokens(normalizeMaxTokens(maxTokens));
             setAutoSaved(true);
             setTimeout(() => setAutoSaved(false), 2500);
         }, 1500);
-    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, setLlmProvider, setLlmEndpoint, setLlmApiKey, setLlmModel, setLlmProxyEnabled, setLlmProxyUrl, setLlmDebugEnabled, setLlmLongContextEnabled]);
+    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, maxTokens, setLlmProvider, setLlmEndpoint, setLlmApiKey, setLlmModel, setLlmProxyEnabled, setLlmProxyUrl, setLlmDebugEnabled, setLlmLongContextEnabled, setLlmMaxTokens]);
 
     useEffect(() => {
         scheduleAutoSave();
         return () => { if (autoSaveRef.current) clearTimeout(autoSaveRef.current); };
-    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, scheduleAutoSave]);
+    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, maxTokens, scheduleAutoSave]);
 
     const handleProviderChange = (nextProvider: LlmProvider) => {
         const preset = getProviderPreset(nextProvider);
@@ -290,7 +294,7 @@ export function Settings() {
                                     长上下文模式
                                 </label>
                                 <p className="text-xs text-muted-foreground mt-1">
-                                    该模式不会发送额外 API 参数，而是在应用侧允许更长上下文包和更大输出预算；是否接近 1M 取决于所选模型。
+                                    该模式不会发送额外 API 参数，而是在应用侧允许更长上下文包；输出长度由“最大输出 Tokens”控制。
                                 </p>
                             </div>
                             <button
@@ -331,6 +335,28 @@ export function Settings() {
                                 </div>
                             )}
                         </div>
+                    </div>
+
+                    <div className="space-y-3 rounded-xl border border-border/50 bg-background/30 p-4">
+                        <div className="space-y-1">
+                            <label className="text-sm font-medium text-muted-foreground">
+                                最大输出 Tokens
+                            </label>
+                            <p className="text-xs text-muted-foreground">
+                                写入模型请求的 max_tokens / max_completion_tokens，默认 32000；不同模型的实际上限以服务商为准。
+                            </p>
+                        </div>
+                        <input
+                            type="number"
+                            inputMode="numeric"
+                            min={LLM_MAX_TOKENS_MIN}
+                            max={LLM_MAX_TOKENS_MAX}
+                            step={1024}
+                            value={maxTokens}
+                            onChange={(e) => setMaxTokens(e.target.value)}
+                            onBlur={() => setMaxTokens(String(normalizeMaxTokens(maxTokens)))}
+                            className="w-full bg-background border border-border/50 rounded-lg px-4 py-2.5 focus:outline-none focus:ring-2 focus:ring-primary/50 transition-shadow"
+                        />
                     </div>
 
                     <div className="space-y-3 rounded-xl border border-border/50 bg-background/30 p-4">

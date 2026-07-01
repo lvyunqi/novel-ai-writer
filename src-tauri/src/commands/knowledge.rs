@@ -7,7 +7,7 @@ use chrono::Local;
 
 use super::common::GenericResult;
 use super::outline::{load_outline, OutlineData};
-use super::llm_shared::{build_chat_completion_body, build_http_client, emit_llm_error, normalize_chat_url, LlmProxyConfig};
+use super::llm_shared::{build_chat_completion_body, build_http_client, emit_llm_error, normalize_chat_url, LlmProxyConfig, DEFAULT_LLM_MAX_TOKENS};
 use super::character_state::{CharacterStateSnapshot, CharacterStateDetail, read_all_character_states, batch_save_character_states};
 
 /// 搜索知识库条目 (名称 / 描述部分匹配，按相关性排序)
@@ -237,6 +237,7 @@ pub async fn refine_knowledge_from_outline(
     model: String,
     proxy_enabled: Option<bool>,
     proxy_url: Option<String>,
+    max_tokens: Option<u32>,
 ) -> Result<GenericResult, String> {
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     // 1. 获取现有大纲并提取指定卷的内容
@@ -385,7 +386,7 @@ pub async fn refine_knowledge_from_outline(
                 {"role": "user", "content": prompt}
             ]),
             0.3,
-            4096,
+            max_tokens.unwrap_or(DEFAULT_LLM_MAX_TOKENS),
             false,
             Some(serde_json::json!({ "type": "json_object" })),
         );
@@ -591,6 +592,7 @@ pub async fn extract_knowledge_from_chapter(
     model: String,
     proxy_enabled: Option<bool>,
     proxy_url: Option<String>,
+    max_tokens: Option<u32>,
 ) -> Result<GenericResult, String> {
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     if content.trim().is_empty() {
@@ -733,7 +735,7 @@ r#"你是专业的小说知识库管理员。请分析以下章节内容，提�
             {"role": "user", "content": prompt}
         ]),
         0.3,
-        4096,
+        max_tokens.unwrap_or(DEFAULT_LLM_MAX_TOKENS),
         false,
         Some(serde_json::json!({ "type": "json_object" })),
     );

@@ -4,7 +4,7 @@ import { Terminal as TerminalIcon, Sparkles, Loader2 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
-import { getFallbackEndpoint, getFallbackModel, longContextMaxTokens } from '../lib/llmProviders';
+import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 
 interface ChatMessage {
     id: string;
@@ -27,7 +27,7 @@ export function Terminal() {
             timestamp: new Date().toLocaleTimeString()
         }
     ]);
-    const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled } = useAppStore();
+    const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const [input, setInput] = useState('');
@@ -146,7 +146,7 @@ export function Terminal() {
                 llmLongContextEnabled,
                 messages: chatHistory,
                 temperature: 0.7,
-                maxTokens: longContextMaxTokens(llmLongContextEnabled, 4096),
+                maxTokens: normalizeMaxTokens(llmMaxTokens),
             });
         } catch (error) {
             // 如果 invoke 本身就抛异常
@@ -160,7 +160,7 @@ export function Terminal() {
             unlistenToken();
             unlistenDone();
         }
-    }, [input, isStreaming, messages, fallbackEndpoint, llmApiKey, llmModel, fallbackModel, llmProxyEnabled, llmProxyUrl, llmLongContextEnabled]);
+    }, [input, isStreaming, messages, fallbackEndpoint, llmApiKey, llmModel, fallbackModel, llmProxyEnabled, llmProxyUrl, llmLongContextEnabled, llmMaxTokens]);
 
     return (
         <div className="h-full w-full flex flex-col pt-0">

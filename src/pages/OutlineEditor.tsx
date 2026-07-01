@@ -6,7 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
-import { getFallbackEndpoint, getFallbackModel, longContextMaxTokens } from '../lib/llmProviders';
+import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 
 /**
  * 健壮的 JSON 数组解析器：多策略容错
@@ -91,7 +91,7 @@ interface OutlineData {
 }
 
 export function OutlineEditor() {
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, setActivePanel, setPendingChapterId } = useAppStore();
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, setActivePanel, setPendingChapterId } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const [outline, setOutline] = useState<OutlineNode[]>([]);
@@ -225,7 +225,7 @@ export function OutlineEditor() {
                 llmLongContextEnabled,
                 messages: [{ role: 'user', content: prompt }],
                 temperature: 0.7,
-                maxTokens: longContextMaxTokens(llmLongContextEnabled, 2048),
+                maxTokens: normalizeMaxTokens(llmMaxTokens),
             });
 
             if (!res.success) {
@@ -286,7 +286,7 @@ export function OutlineEditor() {
                 llmLongContextEnabled,
                 messages: [{ role: 'user', content: prompt }],
                 temperature: 0.7,
-                maxTokens: longContextMaxTokens(llmLongContextEnabled, 3000),
+                maxTokens: normalizeMaxTokens(llmMaxTokens),
             });
         } catch (err) {
             console.error(err);
@@ -446,7 +446,7 @@ ${previousSummariesContext ? `前序章节回顾：\n${previousSummariesContext}
                             { role: 'user', content: prompt }
                         ],
                         temperature: 0.7,
-                        maxTokens: longContextMaxTokens(llmLongContextEnabled, 3000),
+                        maxTokens: normalizeMaxTokens(llmMaxTokens),
                     }).catch(reject);
                 });
             } // end for
@@ -559,7 +559,7 @@ ${chapterList}
                             { role: 'user', content: prompt }
                         ],
                         temperature: 0.8,
-                        maxTokens: longContextMaxTokens(llmLongContextEnabled, 2000, 16384),
+                        maxTokens: normalizeMaxTokens(llmMaxTokens),
                     }).catch(reject);
                 });
             }

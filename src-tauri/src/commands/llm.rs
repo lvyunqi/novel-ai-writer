@@ -5,7 +5,7 @@ use super::common::GenericResult;
 use super::llm_shared::{
     build_chat_completion_body, build_http_client, build_streaming_client, emit_llm_debug_log,
     normalize_chat_url, normalize_openai_compatible_endpoint, send_streaming_request_with_options,
-    LlmDebugConfig, LlmProxyConfig, StreamEmitOptions,
+    LlmDebugConfig, LlmProxyConfig, StreamEmitOptions, DEFAULT_LLM_MAX_TOKENS,
 };
 
 /// 获取可用模型列表的结果
@@ -135,17 +135,14 @@ pub async fn chat_stream(
     let api_url = normalize_chat_url(&endpoint);
     eprintln!("[chat_stream] URL={}, model={}", api_url, model);
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
-    let default_max_tokens = if llm_long_context_enabled.unwrap_or(false) {
-        32768
-    } else {
-        4096
-    };
+    // 长上下文只影响上下文包策略，输出预算统一由 max_tokens/设置页控制。
+    let _ = llm_long_context_enabled;
 
     let body = build_chat_completion_body(
         model,
         serde_json::json!(messages),
         temperature.unwrap_or(0.7),
-        max_tokens.unwrap_or(default_max_tokens),
+        max_tokens.unwrap_or(DEFAULT_LLM_MAX_TOKENS),
         true,
         None,
     );

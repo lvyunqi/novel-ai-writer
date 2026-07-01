@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import { persist, createJSONStorage, StateStorage } from 'zustand/middleware'
 import { load } from '@tauri-apps/plugin-store'
-import type { LlmProvider } from '../lib/llmProviders'
+import { DEFAULT_LLM_MAX_TOKENS, normalizeMaxTokens, type LlmProvider } from '../lib/llmProviders'
 
 // 延迟初始化 Tauri 本地文件 Store
 const tauriStorePromise = load('settings.json')
@@ -83,6 +83,8 @@ interface AppState {
     llmDebugEnabled: boolean
     /** 是否允许应用在支持模型上使用长上下文预算 */
     llmLongContextEnabled: boolean
+    /** 模型请求最大输出 token 数 */
+    llmMaxTokens: number
     /** 最近的模型请求调试日志，仅保存在内存中 */
     llmDebugLogs: LlmDebugLog[]
 
@@ -111,6 +113,7 @@ interface AppState {
     setLlmProxyUrl: (url: string) => void
     setLlmDebugEnabled: (enabled: boolean) => void
     setLlmLongContextEnabled: (enabled: boolean) => void
+    setLlmMaxTokens: (tokens: number) => void
     addLlmDebugLog: (log: LlmDebugLog) => void
     clearLlmDebugLogs: () => void
     addRecentProject: (path: string) => void
@@ -139,6 +142,7 @@ export const useAppStore = create<AppState>()(
             llmProxyUrl: 'socks5://127.0.0.1:10808',
             llmDebugEnabled: false,
             llmLongContextEnabled: false,
+            llmMaxTokens: DEFAULT_LLM_MAX_TOKENS,
             llmDebugLogs: [],
 
             recentProjects: [],
@@ -160,6 +164,7 @@ export const useAppStore = create<AppState>()(
             setLlmProxyUrl: (url) => set({ llmProxyUrl: url }),
             setLlmDebugEnabled: (enabled) => set({ llmDebugEnabled: enabled }),
             setLlmLongContextEnabled: (enabled) => set({ llmLongContextEnabled: enabled }),
+            setLlmMaxTokens: (tokens) => set({ llmMaxTokens: normalizeMaxTokens(tokens) }),
             addLlmDebugLog: (log) => set((state) => ({
                 llmDebugLogs: [log, ...state.llmDebugLogs].slice(0, 80)
             })),
@@ -187,6 +192,7 @@ export const useAppStore = create<AppState>()(
                 llmProxyUrl: state.llmProxyUrl,
                 llmDebugEnabled: state.llmDebugEnabled,
                 llmLongContextEnabled: state.llmLongContextEnabled,
+                llmMaxTokens: normalizeMaxTokens(state.llmMaxTokens),
                 recentProjects: state.recentProjects,
                 activeSkillIds: state.activeSkillIds,
             }),

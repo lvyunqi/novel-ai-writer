@@ -6,6 +6,7 @@ use super::llm_shared::{
     build_assistant_tool_message, build_chat_completion_body, build_standard_tools,
     build_streaming_client, build_tool_result_message, execute_tool, normalize_chat_url,
     send_streaming_request_with_options, LlmDebugConfig, LlmProxyConfig, StreamEmitOptions,
+    DEFAULT_LLM_MAX_TOKENS,
 };
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -65,11 +66,8 @@ pub async fn agent_chat(
     let debug = LlmDebugConfig::new(llm_debug_enabled, "agent_chat");
     let mut messages = messages.clone();
     let rounds = max_tool_rounds.unwrap_or(5);
-    let default_max_tokens = if llm_long_context_enabled.unwrap_or(false) {
-        32768
-    } else {
-        2048
-    };
+    // 长上下文只影响上下文包策略，输出预算统一由 max_tokens/设置页控制。
+    let _ = llm_long_context_enabled;
 
     let tools = build_standard_tools(
         "在真正回答前，用于梳理思路、制定查阅计划或分析已有设定的内部思考通道。严禁输出给用户。",
@@ -87,7 +85,7 @@ pub async fn agent_chat(
             model.clone(),
             serde_json::json!(messages.clone()),
             temperature.unwrap_or(0.8),
-            max_tokens.unwrap_or(default_max_tokens),
+            max_tokens.unwrap_or(DEFAULT_LLM_MAX_TOKENS),
             true,
             None,
         );

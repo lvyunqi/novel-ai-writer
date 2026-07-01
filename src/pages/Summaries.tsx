@@ -16,7 +16,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { useAppStore } from '../store'
 import { cn } from '../lib/utils'
-import { getFallbackEndpoint, getFallbackModel } from '../lib/llmProviders'
+import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders'
 
 interface TieredSummary {
     id: string
@@ -38,7 +38,7 @@ interface OutlineNode {
 }
 
 export default function Summaries() {
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl } = useAppStore()
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmMaxTokens } = useAppStore()
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint)
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint)
     const [summaries, setSummaries] = useState<TieredSummary[]>([])
@@ -163,7 +163,8 @@ export default function Summaries() {
                         apiKey: llmApiKey,
                         model: llmModel || fallbackModel,
                         proxyEnabled: llmProxyEnabled,
-                        proxyUrl: llmProxyUrl
+                        proxyUrl: llmProxyUrl,
+                        maxTokens: normalizeMaxTokens(llmMaxTokens)
                     })
                     // 重新加载并更新局部数据缓存
                     const updated = await invoke<TieredSummary[]>('list_summaries', { projectPath })
@@ -192,7 +193,8 @@ export default function Summaries() {
                         apiKey: llmApiKey,
                         model: llmModel || fallbackModel,
                         proxyEnabled: llmProxyEnabled,
-                        proxyUrl: llmProxyUrl
+                        proxyUrl: llmProxyUrl,
+                        maxTokens: normalizeMaxTokens(llmMaxTokens)
                     })
                     const updated = await invoke<TieredSummary[]>('list_summaries', { projectPath })
                     currentSummaries = updated
@@ -220,7 +222,8 @@ export default function Summaries() {
                         apiKey: llmApiKey,
                         model: llmModel || fallbackModel,
                         proxyEnabled: llmProxyEnabled,
-                        proxyUrl: llmProxyUrl
+                        proxyUrl: llmProxyUrl,
+                        maxTokens: normalizeMaxTokens(llmMaxTokens)
                     })
                     const updated = await invoke<TieredSummary[]>('list_summaries', { projectPath })
                     currentSummaries = updated

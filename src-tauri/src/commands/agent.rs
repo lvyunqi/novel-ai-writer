@@ -12,7 +12,7 @@ use super::llm_shared::{
     build_standard_tools, build_streaming_client, build_tool_result_message, emit_llm_error,
     execute_tool, filter_tools_by_names, normalize_chat_url, object_schema,
     send_streaming_request_with_options, LlmDebugConfig, LlmProviderCapabilities, LlmProxyConfig,
-    StreamEmitOptions,
+    StreamEmitOptions, DEFAULT_LLM_MAX_TOKENS,
 };
 use super::skill::{get_writing_style_guide_internal, query_writing_skill_internal};
 use super::summaries::{read_summary_store, write_summary_store, TieredSummary};
@@ -61,6 +61,7 @@ pub async fn generate_tiered_summary(
     model: String,
     proxy_enabled: Option<bool>,
     proxy_url: Option<String>,
+    max_tokens: Option<u32>,
 ) -> Result<GenericResult, String> {
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     // 1. 收集素材
@@ -213,7 +214,7 @@ pub async fn generate_tiered_summary(
             model.clone(),
             serde_json::json!(messages.clone()),
             0.7,
-            4096,
+            max_tokens.unwrap_or(DEFAULT_LLM_MAX_TOKENS),
             false,
             None,
         );
@@ -847,7 +848,7 @@ pub async fn agent_write(
         model,
         serde_json::json!(messages),
         temperature.unwrap_or(0.7),
-        max_tokens.unwrap_or(4096),
+        max_tokens.unwrap_or(DEFAULT_LLM_MAX_TOKENS),
         true,
         None,
         capabilities,

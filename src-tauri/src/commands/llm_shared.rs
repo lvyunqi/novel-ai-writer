@@ -10,6 +10,8 @@ use super::knowledge::{read_all_knowledge_entries, search_knowledge};
 use super::outline::load_outline;
 use super::summaries::{list_summaries, read_summary};
 
+pub const DEFAULT_LLM_MAX_TOKENS: u32 = 32000;
+
 /// OpenAI-compatible 服务端点的规范化结果。
 ///
 /// 当前只支持 OpenAI Chat Completions 兼容协议；Anthropic native Messages API

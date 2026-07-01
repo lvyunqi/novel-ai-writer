@@ -9,7 +9,7 @@ import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
-import { getFallbackEndpoint, getFallbackModel } from '../lib/llmProviders';
+import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 import {
     listSkills, getSkill, createSkill, deleteSkill,
     importNovelToSkill, startSkillAnalysis, getAnalysisProgress, cancelSkillAnalysis,
@@ -37,7 +37,7 @@ DIMENSIONS.forEach(d => { dimNameMap[d.id] = d.name; });
 type SkillView = 'list' | 'detail' | 'import' | 'analysis';
 
 export function Skills() {
-    const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl } = useAppStore();
+    const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmMaxTokens } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const effectiveModel = llmModel || fallbackModel;
@@ -204,7 +204,8 @@ export function Skills() {
             importBatchSize, importWorkers, importDimensions,
             modelContext?.context,
             llmProxyEnabled,
-            llmProxyUrl
+            llmProxyUrl,
+            normalizeMaxTokens(llmMaxTokens)
         );
         if (result.success) {
             setView('analysis');
@@ -232,7 +233,8 @@ export function Skills() {
             fallbackEndpoint, llmApiKey, effectiveModel,
             undefined, undefined, undefined, undefined,
             llmProxyEnabled,
-            llmProxyUrl
+            llmProxyUrl,
+            normalizeMaxTokens(llmMaxTokens)
         );
         if (result.success) {
             setView('analysis');

@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use tauri::Manager;
 
 use super::common::GenericResult;
-use super::llm_shared::{build_chat_completion_body, build_http_client, normalize_chat_url, LlmProxyConfig};
+use super::llm_shared::{build_chat_completion_body, build_http_client, normalize_chat_url, LlmProxyConfig, DEFAULT_LLM_MAX_TOKENS};
 
 // ============================================================
 // Data Models
@@ -1350,8 +1350,10 @@ pub async fn start_skill_analysis(
     context_length: Option<usize>,  // model context window in tokens (from models.dev)
     proxy_enabled: Option<bool>,
     proxy_url: Option<String>,
+    max_tokens: Option<u32>,
 ) -> Result<GenericResult, String> {
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
+    let output_max_tokens = max_tokens.unwrap_or(DEFAULT_LLM_MAX_TOKENS);
     let skill_dir = get_skill_dir(&app, &skill_id)?;
     let mut meta = read_skill_meta(&skill_dir)?;
 
@@ -1579,6 +1581,7 @@ pub async fn start_skill_analysis(
             let novel_id = novel_id_clone.clone();
             let unified_prompt = unified_prompt.clone();
             let dim_ids = dim_ids.clone();
+            let output_max_tokens = output_max_tokens;
 
             handles.push(tokio::spawn(async move {
                 loop {
@@ -1629,7 +1632,7 @@ pub async fn start_skill_analysis(
                             {"role": "user", "content": format!("请分析以下章节内容（第{}章 到 第{}章，共{}章），以json格式输出：\n{}", start_ch, end_ch, ch_count, chapters_text)}
                         ]),
                         0.3,
-                        8192,
+                        output_max_tokens,
                         true,
                         Some(serde_json::json!({"type": "json_object"})),
                     );
@@ -1966,7 +1969,7 @@ pub async fn start_skill_analysis(
                         {"role": "user", "content": format!("请合并以下写作模式分析结果，以json格式输出：\n{}", patterns_json)}
                     ]),
                     0.3,
-                    4096,
+                    output_max_tokens,
                     false,
                     Some(serde_json::json!({"type": "json_object"})),
                 );
@@ -2077,7 +2080,7 @@ pub async fn start_skill_analysis(
                 {"role": "user", "content": format!("请根据以下分析数据生成整体风格概述，以json格式输出：\n{}", summary_text)}
             ]),
             0.3,
-            2048,
+            output_max_tokens,
             false,
             Some(serde_json::json!({"type": "json_object"})),
         );
