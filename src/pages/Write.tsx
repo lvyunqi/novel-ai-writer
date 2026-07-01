@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, FileText, StopCircle, Brain, X, ShieldCheck, AlertTriangle } from 'lucide-react';
+import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, FileText, StopCircle, Brain, X, ShieldCheck, AlertTriangle, Copy, Bug } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
@@ -29,7 +29,7 @@ interface OutlineData {
 }
 
 export function Write() {
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds } = useAppStore();
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds, addLlmDebugLog } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
 
@@ -119,6 +119,42 @@ export function Write() {
             required_beats: beats.length > 0 ? beats : undefined,
         };
     }, [contextPreview]);
+
+    const buildQualityDebugPayload = useCallback((report: QualityReport) => ({
+        chapter: selectedChapter ? {
+            volume_title: selectedChapter.volTitle,
+            chapter_title: selectedChapter.node.title,
+            chapter_index: getSelectedChapterIndex(),
+        } : null,
+        context_pack: contextPreview ? {
+            version: contextPreview.context_pack_version,
+            hash: contextPreview.budget?.hash,
+            estimated_tokens: contextPreview.budget?.estimated_tokens,
+        } : null,
+        report,
+    }), [contextPreview, getSelectedChapterIndex, selectedChapter]);
+
+    const handleCopyQualityReport = useCallback(async () => {
+        if (!qualityReport) return;
+        await navigator.clipboard.writeText(JSON.stringify(buildQualityDebugPayload(qualityReport), null, 2));
+        showToast('已复制质检报告', 'success');
+    }, [buildQualityDebugPayload, qualityReport]);
+
+    const handleAddQualityReportToDebug = useCallback(() => {
+        if (!qualityReport) return;
+        addLlmDebugLog({
+            id: `quality-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+            timestamp: new Date().toISOString(),
+            label: 'write_quality',
+            phase: 'quality_report',
+            method: 'LOCAL',
+            url: 'check_write_quality',
+            status: null,
+            duration_ms: null,
+            detail: buildQualityDebugPayload(qualityReport),
+        });
+        showToast('质检报告已加入调试日志', 'success');
+    }, [addLlmDebugLog, buildQualityDebugPayload, qualityReport]);
 
     const runQualityCheck = useCallback(async (options?: {
         content?: string;
@@ -1099,14 +1135,32 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                             <ShieldCheck className="w-3 h-3 mr-1 text-green-500" />
                                             质检报告
                                         </h4>
-                                        <button
-                                            onClick={() => runQualityCheck({ content, expectStoryTags: false })}
-                                            disabled={isCheckingQuality || !content.trim()}
-                                            className="flex items-center px-2 py-1 bg-primary/10 text-primary rounded-md hover:bg-primary/20 transition-colors text-[11px] font-medium disabled:opacity-50"
-                                        >
-                                            <RefreshCw className={`w-3 h-3 mr-1 ${isCheckingQuality ? 'animate-spin' : ''}`} />
-                                            重新质检
-                                        </button>
+                                        <div className="flex items-center gap-1">
+                                            <button
+                                                onClick={handleCopyQualityReport}
+                                                disabled={!qualityReport}
+                                                className="p-1.5 bg-muted/40 text-muted-foreground rounded-md hover:text-foreground hover:bg-muted transition-colors disabled:opacity-40"
+                                                title="复制质检报告 JSON"
+                                            >
+                                                <Copy className="w-3 h-3" />
+                                            </button>
+                                            <button
+                                                onClick={handleAddQualityReportToDebug}
+                                                disabled={!qualityReport}
+                                                className="p-1.5 bg-muted/40 text-muted-foreground rounded-md hover:text-foreground hover:bg-muted transition-colors disabled:opacity-40"
+                                                title="加入设置页调试日志"
+                                            >
+                                                <Bug className="w-3 h-3" />
+                                            </button>
+                                            <button
+                                                onClick={() => runQualityCheck({ content, expectStoryTags: false })}
+                                                disabled={isCheckingQuality || !content.trim()}
+                                                className="flex items-center px-2 py-1 bg-primary/10 text-primary rounded-md hover:bg-primary/20 transition-colors text-[11px] font-medium disabled:opacity-50"
+                                            >
+                                                <RefreshCw className={`w-3 h-3 mr-1 ${isCheckingQuality ? 'animate-spin' : ''}`} />
+                                                重新质检
+                                            </button>
+                                        </div>
                                     </div>
                                     {qualityError && (
                                         <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg p-2">
