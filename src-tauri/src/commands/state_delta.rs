@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use tauri::Emitter;
 use uuid::Uuid;
 
@@ -106,6 +107,38 @@ pub struct StateDeltaApplyReport {
     pub summary_error: Option<String>,
     pub applied: Vec<StateDeltaApplyItem>,
     pub skipped: Vec<StateDeltaApplyItem>,
+}
+
+static STATE_DELTA_APPLY_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+struct StateDeltaApplyLockGuard {
+    key: String,
+}
+
+impl Drop for StateDeltaApplyLockGuard {
+    fn drop(&mut self) {
+        if let Some(locks) = STATE_DELTA_APPLY_LOCKS.get() {
+            if let Ok(mut active) = locks.lock() {
+                active.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// 为单个项目章节加写入锁，避免多窗口同时确认同一章 delta 导致重复写入。
+fn acquire_state_delta_apply_lock(
+    project_path: &str,
+    chapter_ref: &str,
+) -> Result<StateDeltaApplyLockGuard, String> {
+    let key = format!("{}::{}", project_path, chapter_ref);
+    let locks = STATE_DELTA_APPLY_LOCKS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut active = locks
+        .lock()
+        .map_err(|_| "状态写入锁已损坏，请重启应用后重试。".to_string())?;
+    if !active.insert(key.clone()) {
+        return Err("该章节正在写入状态变化，请等待当前操作完成后重试。".to_string());
+    }
+    Ok(StateDeltaApplyLockGuard { key })
 }
 
 fn default_validation_status() -> DeltaValidationStatus {
@@ -1188,6 +1221,16 @@ pub async fn apply_state_delta(
 
     let report: StateDeltaReport = serde_json::from_str(&report_json)
         .map_err(|err| format!("状态变化报告解析失败: {}", err))?;
+    let _apply_lock = match acquire_state_delta_apply_lock(&project_path, &report.chapter_ref) {
+        Ok(guard) => guard,
+        Err(err) => {
+            return Ok(GenericResult {
+                success: false,
+                data: None,
+                error: Some(err),
+            });
+        }
+    };
     let selected = selected_indices.into_iter().collect::<HashSet<_>>();
     let mut entries = read_all_knowledge_entries(&project_path);
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();

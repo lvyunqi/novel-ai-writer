@@ -346,11 +346,18 @@ export async function applyStateDelta(
             reportJson: JSON.stringify(report),
             selectedIndices,
         });
-        if (!result.success || !result.data) return null;
-        return JSON.parse(result.data) as StateDeltaApplyReport;
+        if (!result.data) {
+            if (!result.success) throw new Error(result.error || '状态变化写入失败');
+            return null;
+        }
+        const parsed = JSON.parse(result.data) as StateDeltaApplyReport;
+        if (!result.success && !parsed) {
+            throw new Error(result.error || '状态变化写入失败');
+        }
+        return parsed;
     } catch (error) {
         console.error('Apply state delta error:', error);
-        return null;
+        throw error;
     }
 }
 
