@@ -11,8 +11,8 @@ use super::character_state::{
 };
 use super::common::GenericResult;
 use super::knowledge::{
-    find_entry_by_name_category, read_all_knowledge_entries, write_knowledge_entries,
-    KnowledgeEntryData,
+    apply_confirmed_governance, find_entry_by_name_category, read_all_knowledge_entries,
+    write_knowledge_entries, KnowledgeEntryData,
 };
 use super::llm_shared::{
     build_chat_completion_body, build_http_client, emit_llm_debug_log, emit_llm_error,
@@ -1197,6 +1197,7 @@ fn make_delta_source(candidate: &StateDeltaCandidate, now: &str) -> serde_json::
         "before": normalize_optional_text(&candidate.before),
         "after": normalize_optional_text(&candidate.after),
         "recorded_at": now,
+        "visibility": "confirmed",
     })
 }
 
@@ -1295,6 +1296,13 @@ fn apply_candidate_to_entries(
         let source = make_delta_source(candidate, now);
         append_json_array(&mut entries[idx].attributes, "source_refs", source.clone());
         append_json_array(&mut entries[idx].attributes, "state_delta_history", source);
+        apply_confirmed_governance(
+            &mut entries[idx],
+            &candidate.source_chapter,
+            &candidate.evidence,
+            candidate.confidence,
+            now,
+        );
         entries[idx]
             .attributes
             .insert("fact_status".to_string(), serde_json::json!("confirmed"));
@@ -1403,7 +1411,7 @@ fn apply_candidate_to_entries(
     } else {
         candidate.summary.clone()
     };
-    let new_entry = KnowledgeEntryData {
+    let mut new_entry = KnowledgeEntryData {
         id: Uuid::new_v4().to_string(),
         category: candidate.category.clone(),
         name: entry_name,
@@ -1415,10 +1423,20 @@ fn apply_candidate_to_entries(
             );
             incoming
         },
+        source_refs: Vec::new(),
+        confidence: candidate.confidence,
+        status: "confirmed".to_string(),
         first_appearance: candidate.source_chapter.clone(),
         last_updated: now.to_string(),
         related_entries: Vec::new(),
     };
+    apply_confirmed_governance(
+        &mut new_entry,
+        &candidate.source_chapter,
+        &candidate.evidence,
+        candidate.confidence,
+        now,
+    );
     let entry_id = new_entry.id.clone();
     entries.push(new_entry);
 
@@ -2021,6 +2039,9 @@ mod tests {
             name: name.to_string(),
             description: format!("{} 的既有知识条目", name),
             attributes,
+            source_refs: Vec::new(),
+            confidence: 1.0,
+            status: "confirmed".to_string(),
             first_appearance: String::new(),
             last_updated: String::new(),
             related_entries: Vec::new(),

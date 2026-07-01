@@ -445,6 +445,9 @@ export interface KnowledgeEntry {
     name: string;
     description: string;
     attributes: Record<string, unknown>;
+    source_refs: unknown[];
+    confidence: number;
+    status: 'confirmed' | 'candidate' | 'conflicted' | string;
     first_appearance: string;
     last_updated: string;
     related_entries: string[];

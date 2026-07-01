@@ -1,11 +1,14 @@
+use std::collections::HashMap;
 use std::path::Path;
 use uuid::Uuid;
-use std::collections::HashMap;
 
 use super::common::GenericResult;
+use super::knowledge::{
+    find_entry_by_name_category, merge_attributes, read_all_knowledge_entries,
+    write_knowledge_entries, KnowledgeEntryData,
+};
 use super::outline::{OutlineData, OutlineNodeData};
 use super::project::load_project;
-use super::knowledge::{read_all_knowledge_entries, write_knowledge_entries, KnowledgeEntryData, find_entry_by_name_category, merge_attributes};
 
 /// 创建 AI 辅助生成的项目
 #[tauri::command]
@@ -24,8 +27,8 @@ pub async fn create_ai_project(
     }
 
     let project_dir = Path::new(&project_path);
-    let theme_value: serde_json::Value = serde_json::from_str(&theme_json)
-        .map_err(|e| format!("解析题材 JSON 失败: {}", e))?;
+    let theme_value: serde_json::Value =
+        serde_json::from_str(&theme_json).map_err(|e| format!("解析题材 JSON 失败: {}", e))?;
 
     // 2. 保存 config/theme.yaml
     let theme_yaml_str = serde_yaml::to_string(&theme_value)
@@ -41,9 +44,20 @@ pub async fn create_ai_project(
     if let Some(volumes_arr) = theme_value.get("volumes").and_then(|v| v.as_array()) {
         for vol in volumes_arr {
             // 构造 OutlineNodeData
-            let vol_title = vol.get("title").and_then(|t| t.as_str()).unwrap_or("新建卷").to_string();
-            let vol_summary = vol.get("summary").and_then(|s| s.as_str()).unwrap_or("").to_string();
-            let vol_chapters = vol.get("chapter_count").and_then(|c| c.as_i64()).unwrap_or(20) as i32;
+            let vol_title = vol
+                .get("title")
+                .and_then(|t| t.as_str())
+                .unwrap_or("新建卷")
+                .to_string();
+            let vol_summary = vol
+                .get("summary")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            let vol_chapters = vol
+                .get("chapter_count")
+                .and_then(|c| c.as_i64())
+                .unwrap_or(20) as i32;
 
             let mut children = Vec::new();
             let mut current_vol_chapters_added = 0;
@@ -51,17 +65,35 @@ pub async fn create_ai_project(
             // 首先尝试读取 AI 生成的具体章节
             if let Some(chapters_arr) = vol.get("chapters").and_then(|c| c.as_array()) {
                 for ch in chapters_arr {
-                    let ch_title = ch.get("title").and_then(|t| t.as_str()).unwrap_or(&format!("第{}章", global_chapter_index)).to_string();
-                    let ch_summary = ch.get("summary").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                    let ch_title = ch
+                        .get("title")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or(&format!("第{}章", global_chapter_index))
+                        .to_string();
+                    let ch_summary = ch
+                        .get("summary")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string();
 
-                    let key_events = ch.get("key_events")
+                    let key_events = ch
+                        .get("key_events")
                         .and_then(|k| k.as_array())
-                        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
                         .unwrap_or_default();
 
-                    let characters_involved = ch.get("characters_involved")
+                    let characters_involved = ch
+                        .get("characters_involved")
                         .and_then(|k| k.as_array())
-                        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
                         .unwrap_or_default();
 
                     children.push(OutlineNodeData {
@@ -112,8 +144,15 @@ pub async fn create_ai_project(
         }
     }
 
-    let novel_title = theme_value.get("title").and_then(|t| t.as_str()).unwrap_or("AI 生成小说").to_string();
-    let target_chapters = theme_value.get("target_chapters").and_then(|n| n.as_i64()).unwrap_or(100) as i32;
+    let novel_title = theme_value
+        .get("title")
+        .and_then(|t| t.as_str())
+        .unwrap_or("AI 生成小说")
+        .to_string();
+    let target_chapters = theme_value
+        .get("target_chapters")
+        .and_then(|n| n.as_i64())
+        .unwrap_or(100) as i32;
 
     let outline_data = OutlineData {
         title: novel_title.clone(),
@@ -121,8 +160,8 @@ pub async fn create_ai_project(
         volumes: outline_volumes,
     };
 
-    let outline_yaml_str = serde_yaml::to_string(&outline_data)
-        .map_err(|e| format!("大纲序列化失败: {}", e))?;
+    let outline_yaml_str =
+        serde_yaml::to_string(&outline_data).map_err(|e| format!("大纲序列化失败: {}", e))?;
     let outline_path = project_dir.join("outline.yaml");
     std::fs::write(&outline_path, &outline_yaml_str)
         .map_err(|e| format!("写入 outline.yaml 失败: {}", e))?;
@@ -144,25 +183,62 @@ pub async fn create_ai_project(
     for (json_key, category) in categories {
         if let Some(arr) = theme_value.get(json_key).and_then(|c| c.as_array()) {
             for val in arr {
-                let name = val.get("name").and_then(|n| n.as_str()).unwrap_or("未命名").to_string();
-                let desc = val.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string();
+                let name = val
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("未命名")
+                    .to_string();
+                let desc = val
+                    .get("description")
+                    .and_then(|d| d.as_str())
+                    .unwrap_or("")
+                    .to_string();
 
                 let mut attrs = HashMap::new();
                 if category == "character" {
-                    let role = val.get("role").and_then(|r| r.as_str()).unwrap_or("supporting").to_string();
-                    let motivation = val.get("motivation").and_then(|m| m.as_str()).unwrap_or("").to_string();
-                    let gender = val.get("gender").and_then(|g| g.as_str()).unwrap_or("").to_string();
-                    let age = val.get("age").and_then(|a| a.as_str()).unwrap_or("").to_string();
+                    let role = val
+                        .get("role")
+                        .and_then(|r| r.as_str())
+                        .unwrap_or("supporting")
+                        .to_string();
+                    let motivation = val
+                        .get("motivation")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let gender = val
+                        .get("gender")
+                        .and_then(|g| g.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let age = val
+                        .get("age")
+                        .and_then(|a| a.as_str())
+                        .unwrap_or("")
+                        .to_string();
 
                     attrs.insert("role".to_string(), serde_json::json!(role));
-                    if !gender.is_empty() { attrs.insert("gender".to_string(), serde_json::json!(gender)); }
-                    if !age.is_empty() { attrs.insert("age".to_string(), serde_json::json!(age)); }
+                    if !gender.is_empty() {
+                        attrs.insert("gender".to_string(), serde_json::json!(gender));
+                    }
+                    if !age.is_empty() {
+                        attrs.insert("age".to_string(), serde_json::json!(age));
+                    }
 
                     // 结构化外貌
                     let mut appearance = serde_json::Map::new();
-                    if let Some(face) = val.get("face").and_then(|f| f.as_str()) { appearance.insert("face".to_string(), serde_json::json!(face)); }
-                    if let Some(build) = val.get("build").and_then(|b| b.as_str()) { appearance.insert("build".to_string(), serde_json::json!(build)); }
-                    if !appearance.is_empty() { attrs.insert("appearance".to_string(), serde_json::Value::Object(appearance)); }
+                    if let Some(face) = val.get("face").and_then(|f| f.as_str()) {
+                        appearance.insert("face".to_string(), serde_json::json!(face));
+                    }
+                    if let Some(build) = val.get("build").and_then(|b| b.as_str()) {
+                        appearance.insert("build".to_string(), serde_json::json!(build));
+                    }
+                    if !appearance.is_empty() {
+                        attrs.insert(
+                            "appearance".to_string(),
+                            serde_json::Value::Object(appearance),
+                        );
+                    }
 
                     // 结构化性格
                     let mut personality = serde_json::Map::new();
@@ -172,25 +248,47 @@ pub async fn create_ai_project(
                     if let Some(flaws) = val.get("flaws").and_then(|f| f.as_array()) {
                         personality.insert("flaws".to_string(), serde_json::json!(flaws));
                     }
-                    if !personality.is_empty() { attrs.insert("personality".to_string(), serde_json::Value::Object(personality)); }
+                    if !personality.is_empty() {
+                        attrs.insert(
+                            "personality".to_string(),
+                            serde_json::Value::Object(personality),
+                        );
+                    }
 
                     // 说话风格
                     if let Some(speech_style) = val.get("speech_style").and_then(|s| s.as_str()) {
-                        attrs.insert("speech".to_string(), serde_json::json!({ "style": speech_style }));
+                        attrs.insert(
+                            "speech".to_string(),
+                            serde_json::json!({ "style": speech_style }),
+                        );
                     }
 
                     // 能力设定
                     let mut abilities = serde_json::Map::new();
-                    if let Some(power) = val.get("power_system").and_then(|p| p.as_str()) { abilities.insert("power_system".to_string(), serde_json::json!(power)); }
-                    if let Some(level) = val.get("current_level").and_then(|l| l.as_str()) { abilities.insert("current_level".to_string(), serde_json::json!(level)); }
-                    if !abilities.is_empty() { attrs.insert("abilities".to_string(), serde_json::Value::Object(abilities)); }
+                    if let Some(power) = val.get("power_system").and_then(|p| p.as_str()) {
+                        abilities.insert("power_system".to_string(), serde_json::json!(power));
+                    }
+                    if let Some(level) = val.get("current_level").and_then(|l| l.as_str()) {
+                        abilities.insert("current_level".to_string(), serde_json::json!(level));
+                    }
+                    if !abilities.is_empty() {
+                        attrs.insert(
+                            "abilities".to_string(),
+                            serde_json::Value::Object(abilities),
+                        );
+                    }
 
                     // 弧光
                     if let Some(arc_type) = val.get("arc_type").and_then(|a| a.as_str()) {
-                        attrs.insert("character_arc".to_string(), serde_json::json!({ "arc_type": arc_type }));
+                        attrs.insert(
+                            "character_arc".to_string(),
+                            serde_json::json!({ "arc_type": arc_type }),
+                        );
                     }
 
-                    if !motivation.is_empty() { attrs.insert("backstory".to_string(), serde_json::json!(motivation)); }
+                    if !motivation.is_empty() {
+                        attrs.insert("backstory".to_string(), serde_json::json!(motivation));
+                    }
                 } else if category == "relationship" {
                     // 关系类别结构化
                     if let Some(src) = val.get("source_character").and_then(|s| s.as_str()) {
@@ -210,12 +308,15 @@ pub async fn create_ai_project(
                 if let Some(idx) = find_entry_by_name_category(&kb_entries, &name, category) {
                     // 同名同类已存在：合并 attributes
                     merge_attributes(&mut kb_entries[idx].attributes, &attrs);
-                    if kb_entries[idx].description.is_empty() || desc.len() > kb_entries[idx].description.len() {
+                    if kb_entries[idx].description.is_empty()
+                        || desc.len() > kb_entries[idx].description.len()
+                    {
                         if !desc.is_empty() {
                             kb_entries[idx].description = desc;
                         }
                     }
-                    kb_entries[idx].last_updated = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+                    kb_entries[idx].last_updated =
+                        chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
                 } else {
                     let new_entry = KnowledgeEntryData {
                         id: Uuid::new_v4().to_string(),
@@ -223,6 +324,9 @@ pub async fn create_ai_project(
                         name,
                         description: desc,
                         attributes: attrs,
+                        source_refs: Vec::new(),
+                        confidence: 1.0,
+                        status: "confirmed".to_string(),
                         first_appearance: "".to_string(),
                         last_updated: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
                         related_entries: vec![],

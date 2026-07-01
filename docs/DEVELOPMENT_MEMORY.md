@@ -14,6 +14,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 - Added P5 Stage 5 skill KB indexes: generated indexes now group entries by scene, emotion target, narrative function, and character relationship; retrieval scores execution instructions and index hits; the Skills page can filter KB entries by generated execution indexes.
 - Added P5 Stage 4 execution-oriented Skill KB entries: generated/manual entries now carry applicable scenes and `execution_instruction_template`, source chapters are preserved, example passages are capped, search/list APIs return the instruction, and the Skills page shows it on expanded entries.
 - Added P5 coherent reading stages: Stage 1 thin-read cache, Stage 2 rolling memory cache, coherent prompts that carry rolling context, Stage 3 style-summary source built from thin read + rolling memory + per-dimension KB samples instead of the old first-50 KB truncation, and frontend staged progress display.
@@ -21,7 +22,7 @@
 - Added P5 skill analysis mode plumbing: skill meta now records schema version and `analysis_mode`, default analysis is coherent serial with one chapter/worker, fast parallel remains an advanced frontend option, progress reports the active mode, and cancellation explains cached resume behavior.
 
 ## Next Step
-- Start P6 knowledge governance by adding source_refs/confidence/status to knowledge entries without promoting candidates into confirmed continuity facts.
+- Continue P6 by adding conflict reporting for conflicted facts in the context preview.
 
 ## Verification Baseline
 - `cargo test skill::tests` passed for P5 Stage 5 skill indexes and execution-instruction scoring: 7 tests.

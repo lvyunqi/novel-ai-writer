@@ -366,6 +366,17 @@ fn build_continuity_facts(
 
     for character in characters {
         let profile = character.get("profile").cloned().unwrap_or_default();
+        if profile.get("warning").is_some() {
+            continue;
+        }
+        if profile
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("confirmed")
+            != "confirmed"
+        {
+            continue;
+        }
         let latest_state = character.get("latest_state").cloned().unwrap_or_default();
         facts.push(json!({
             "kind": "character_state",
@@ -375,7 +386,8 @@ fn build_continuity_facts(
                 "latest_state": latest_state,
             },
             "source_ref": profile.get("first_appearance").and_then(|v| v.as_str()).unwrap_or("knowledge/characters.yaml"),
-            "confidence": "confirmed",
+            "confidence": profile.get("confidence").and_then(|v| v.as_f64()).unwrap_or(1.0),
+            "status": "confirmed",
             "conflict": false,
         }));
     }
@@ -386,7 +398,8 @@ fn build_continuity_facts(
             "name": thread.get("name").and_then(|v| v.as_str()).unwrap_or("未命名伏笔"),
             "fact": thread,
             "source_ref": "knowledge/plot_threads.yaml",
-            "confidence": "confirmed",
+            "confidence": thread.get("confidence").and_then(|v| v.as_f64()).unwrap_or(1.0),
+            "status": "confirmed",
             "conflict": false,
         }));
     }
@@ -397,7 +410,8 @@ fn build_continuity_facts(
             "name": timeline.get("name").and_then(|v| v.as_str()).unwrap_or("时间线"),
             "fact": timeline,
             "source_ref": "knowledge/timelines.yaml",
-            "confidence": "confirmed",
+            "confidence": timeline.get("confidence").and_then(|v| v.as_f64()).unwrap_or(1.0),
+            "status": "confirmed",
             "conflict": false,
         }));
     }
@@ -633,12 +647,16 @@ async fn build_legacy_chapter_context_pack(
         let profile = all_entries
             .iter()
             .find(|entry| entry.category == "character" && entry.name == *name)
+            .filter(|entry| entry.status == "confirmed")
             .map(|entry| {
                 json!({
                     "name": entry.name,
                     "description": truncate_middle(&entry.description, character_desc_chars),
                     "attributes": entry.attributes,
                     "first_appearance": entry.first_appearance,
+                    "source_refs": entry.source_refs,
+                    "confidence": entry.confidence,
+                    "status": entry.status,
                 })
             })
             .unwrap_or_else(|| json!({"name": name, "warning": "知识库中未找到精确角色档案"}));
@@ -657,6 +675,7 @@ async fn build_legacy_chapter_context_pack(
     let active_plot_threads = all_entries
         .iter()
         .filter(|entry| entry.category == "plot_thread")
+        .filter(|entry| entry.status == "confirmed")
         .filter(|entry| {
             entry
                 .attributes
@@ -671,6 +690,9 @@ async fn build_legacy_chapter_context_pack(
                 "name": entry.name,
                 "description": truncate_middle(&entry.description, plot_thread_chars),
                 "attributes": entry.attributes,
+                "source_refs": entry.source_refs,
+                "confidence": entry.confidence,
+                "status": entry.status,
             })
         })
         .collect::<Vec<_>>();
@@ -678,12 +700,16 @@ async fn build_legacy_chapter_context_pack(
     let timelines = all_entries
         .iter()
         .filter(|entry| entry.category == "timeline")
+        .filter(|entry| entry.status == "confirmed")
         .take(timeline_limit)
         .map(|entry| {
             json!({
                 "name": entry.name,
                 "description": truncate_middle(&entry.description, 800),
                 "attributes": entry.attributes,
+                "source_refs": entry.source_refs,
+                "confidence": entry.confidence,
+                "status": entry.status,
             })
         })
         .collect::<Vec<_>>();
@@ -896,8 +922,8 @@ pub async fn preview_chapter_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
     use std::collections::HashMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::commands::character_state::{
         batch_save_character_states, CharacterStateDetail, CharacterStateSnapshot,
@@ -973,6 +999,9 @@ mod tests {
             name: "林照".to_string(),
             description: "城北水闸的巡夜人。".to_string(),
             attributes: HashMap::new(),
+            source_refs: Vec::new(),
+            confidence: 1.0,
+            status: "confirmed".to_string(),
             first_appearance: "第一卷 - 第一章".to_string(),
             last_updated: "2026-07-02 12:00:00".to_string(),
             related_entries: Vec::new(),
@@ -1009,7 +1038,8 @@ mod tests {
                     start_chapter: 1,
                     end_chapter: 1,
                     title: "第一章 写后状态简报".to_string(),
-                    content: "写后确认状态摘要：林照抵达城北水闸，并决定守住水闸到天亮。".to_string(),
+                    content: "写后确认状态摘要：林照抵达城北水闸，并决定守住水闸到天亮。"
+                        .to_string(),
                     created_at: "2026-07-02 12:00:00".to_string(),
                     sub_summary_ids: Vec::new(),
                 }],
@@ -1036,11 +1066,86 @@ mod tests {
             latest_state["snapshot"]["current_goals"][0],
             json!("守住水闸到天亮")
         );
-        assert_eq!(context["tiered_summaries"][0]["title"], json!("第一章 写后状态简报"));
+        assert_eq!(
+            context["tiered_summaries"][0]["title"],
+            json!("第一章 写后状态简报")
+        );
         assert!(context["tiered_summaries"][0]["content"]
             .as_str()
             .unwrap_or("")
             .contains("林照抵达城北水闸"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn context_pack_excludes_candidate_knowledge_from_continuity_facts() {
+        let dir = temp_project_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let confirmed = KnowledgeEntryData {
+            id: "char-confirmed".to_string(),
+            category: "character".to_string(),
+            name: "Confirmed Hero".to_string(),
+            description: "Confirmed profile.".to_string(),
+            attributes: HashMap::new(),
+            source_refs: vec![json!({
+                "chapter": "Volume 1 - Chapter 1",
+                "visibility": "confirmed",
+                "confidence": 1.0,
+            })],
+            confidence: 1.0,
+            status: "confirmed".to_string(),
+            first_appearance: "Volume 1 - Chapter 1".to_string(),
+            last_updated: "2026-07-02 12:00:00".to_string(),
+            related_entries: Vec::new(),
+        };
+        let candidate = KnowledgeEntryData {
+            id: "char-candidate".to_string(),
+            category: "character".to_string(),
+            name: "Candidate Hero".to_string(),
+            description: "Unconfirmed profile.".to_string(),
+            attributes: HashMap::new(),
+            source_refs: vec![json!({
+                "chapter": "Volume 1 - Chapter 1",
+                "visibility": "candidate",
+                "confidence": 0.6,
+            })],
+            confidence: 0.6,
+            status: "candidate".to_string(),
+            first_appearance: "Volume 1 - Chapter 1".to_string(),
+            last_updated: "2026-07-02 12:00:00".to_string(),
+            related_entries: Vec::new(),
+        };
+        write_knowledge_entries(dir.to_str().unwrap(), &[confirmed, candidate]).unwrap();
+
+        let request = ChapterContextRequest {
+            involved_characters: vec!["Confirmed Hero".to_string(), "Candidate Hero".to_string()],
+            max_previous_chapters: 1,
+            include_summaries: true,
+            ..Default::default()
+        };
+
+        let context = build_chapter_context_pack(dir.to_str().unwrap(), request).await;
+        let facts = context["continuity_facts"].as_array().unwrap();
+        let names = facts
+            .iter()
+            .filter_map(|fact| fact.get("name").and_then(|value| value.as_str()))
+            .collect::<Vec<_>>();
+
+        assert!(names.contains(&"Confirmed Hero"));
+        assert!(!names.contains(&"Candidate Hero"));
+        assert!(facts
+            .iter()
+            .all(|fact| fact["status"] == json!("confirmed")));
+        assert!(context["characters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|character| {
+                character["profile"]["name"] == json!("Candidate Hero")
+                    && character["profile"].get("warning").is_some()
+            }));
 
         let _ = std::fs::remove_dir_all(dir);
     }

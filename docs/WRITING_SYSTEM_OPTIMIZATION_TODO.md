@@ -354,10 +354,10 @@
 
 ### TODO
 
-- [ ] 给知识条目增加 `source_refs`。
-- [ ] 给知识条目增加 `confidence` 和 `status`：
-  - [ ] `confirmed`
-  - [ ] `candidate`
+- [x] 给知识条目增加 `source_refs`。
+- [x] 给知识条目增加 `confidence` 和 `status`：
+  - [x] `confirmed`
+  - [x] `candidate`
   - [ ] `conflicted`
 - [ ] 角色增加 alias 表。
 - [ ] 关系使用结构化 key，避免纯文本名称误合并。
@@ -380,9 +380,9 @@
 
 ### 验收
 
-- [ ] 候选事实不会进入 `continuity_facts` 的 confirmed 区。
+- [x] 候选事实不会进入 `continuity_facts` 的 confirmed 区。
 - [ ] 冲突事实会显示在上下文预览中。
-- [ ] 手动确认后才升级为 confirmed。
+- [x] 手动确认后才升级为 confirmed。
 
 ## P7. 前端体验与调试闭环
 
