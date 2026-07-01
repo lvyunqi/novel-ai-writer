@@ -903,6 +903,7 @@ mod tests {
         batch_save_character_states, CharacterStateDetail, CharacterStateSnapshot,
     };
     use crate::commands::knowledge::{write_knowledge_entries, KnowledgeEntryData};
+    use crate::commands::summaries::{write_summary_store, TieredSummary, TieredSummaryStore};
 
     fn temp_project_dir() -> std::path::PathBuf {
         let suffix = SystemTime::now()
@@ -998,6 +999,23 @@ mod tests {
         )
         .await
         .unwrap();
+        write_summary_store(
+            dir.to_str().unwrap(),
+            &TieredSummaryStore {
+                summaries: vec![TieredSummary {
+                    id: "state-delta-test".to_string(),
+                    volume: "第一卷".to_string(),
+                    tier: 1,
+                    start_chapter: 1,
+                    end_chapter: 1,
+                    title: "第一章 写后状态简报".to_string(),
+                    content: "写后确认状态摘要：林照抵达城北水闸，并决定守住水闸到天亮。".to_string(),
+                    created_at: "2026-07-02 12:00:00".to_string(),
+                    sub_summary_ids: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
 
         let request = ChapterContextRequest {
             volume_title: Some("第一卷".to_string()),
@@ -1005,7 +1023,7 @@ mod tests {
             chapter_index: Some(2),
             involved_characters: vec!["林照".to_string()],
             max_previous_chapters: 1,
-            include_summaries: false,
+            include_summaries: true,
             ..Default::default()
         };
 
@@ -1018,6 +1036,11 @@ mod tests {
             latest_state["snapshot"]["current_goals"][0],
             json!("守住水闸到天亮")
         );
+        assert_eq!(context["tiered_summaries"][0]["title"], json!("第一章 写后状态简报"));
+        assert!(context["tiered_summaries"][0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("林照抵达城北水闸"));
 
         let _ = std::fs::remove_dir_all(dir);
     }

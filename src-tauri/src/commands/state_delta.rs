@@ -16,6 +16,7 @@ use super::llm_shared::{
     build_chat_completion_body, build_http_client, emit_llm_debug_log, emit_llm_error,
     normalize_chat_url, LlmDebugConfig, LlmProxyConfig, DEFAULT_LLM_MAX_TOKENS,
 };
+use super::summaries::{read_summary_store, write_summary_store, TieredSummary};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -99,6 +100,10 @@ pub struct StateDeltaApplyReport {
     pub character_state_count: usize,
     #[serde(default)]
     pub character_state_error: Option<String>,
+    #[serde(default)]
+    pub summary_count: usize,
+    #[serde(default)]
+    pub summary_error: Option<String>,
     pub applied: Vec<StateDeltaApplyItem>,
     pub skipped: Vec<StateDeltaApplyItem>,
 }
@@ -994,6 +999,79 @@ fn character_state_from_delta(
     })
 }
 
+fn chapter_titles(chapter_ref: &str) -> (String, String) {
+    let mut parts = chapter_ref.splitn(2, " - ");
+    let volume = parts.next().unwrap_or("").trim().to_string();
+    let chapter = parts.next().unwrap_or(chapter_ref).trim().to_string();
+    (volume, chapter)
+}
+
+fn deterministic_chapter_index(chapter_ref: &str) -> usize {
+    let stable = stable_summary_id(chapter_ref);
+    usize::from_str_radix(&stable[..8], 16).unwrap_or(1).max(1)
+}
+
+fn build_confirmed_delta_summary(
+    chapter_ref: &str,
+    candidates: &[StateDeltaCandidate],
+    applied: &[StateDeltaApplyItem],
+) -> Option<TieredSummary> {
+    if applied.is_empty() {
+        return None;
+    }
+
+    let (volume, chapter_title) = chapter_titles(chapter_ref);
+    let applied_indices = applied
+        .iter()
+        .map(|item| item.candidate_index)
+        .collect::<HashSet<_>>();
+    let mut lines = vec![format!("写后确认状态摘要：{}", chapter_ref)];
+    for (idx, candidate) in candidates.iter().enumerate() {
+        if !applied_indices.contains(&idx) {
+            continue;
+        }
+        lines.push(format!(
+            "- [{}] {} / {}：{}",
+            candidate.category, candidate.name, candidate.change_type, candidate.summary
+        ));
+        if !candidate.evidence.trim().is_empty() {
+            lines.push(format!("  证据：{}", truncate_chars(&candidate.evidence, 120)));
+        }
+    }
+
+    let chapter_index = deterministic_chapter_index(chapter_ref);
+    Some(TieredSummary {
+        id: format!("state-delta-{}", stable_summary_id(chapter_ref)),
+        volume,
+        tier: 1,
+        start_chapter: chapter_index,
+        end_chapter: chapter_index,
+        title: format!("{} 写后状态简报", chapter_title),
+        content: lines.join("\n"),
+        created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        sub_summary_ids: Vec::new(),
+    })
+}
+
+fn stable_summary_id(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in input.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
+}
+
+fn upsert_confirmed_delta_summary(project_path: &str, summary: TieredSummary) -> Result<(), String> {
+    let mut store = read_summary_store(project_path);
+    if let Some(existing) = store.summaries.iter_mut().find(|item| item.id == summary.id) {
+        *existing = summary;
+    } else {
+        store.summaries.push(summary);
+    }
+    write_summary_store(project_path, &store)
+}
+
 fn apply_state_delta_candidates(
     entries: &mut Vec<KnowledgeEntryData>,
     candidates: Vec<StateDeltaCandidate>,
@@ -1084,6 +1162,8 @@ fn apply_state_delta_candidates(
             blocked_count,
             character_state_count: 0,
             character_state_error: None,
+            summary_count: 0,
+            summary_error: None,
             applied,
             skipped,
         },
@@ -1111,6 +1191,7 @@ pub async fn apply_state_delta(
     let selected = selected_indices.into_iter().collect::<HashSet<_>>();
     let mut entries = read_all_knowledge_entries(&project_path);
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let source_candidates = report.candidates.clone();
     let (mut apply_report, character_states) = apply_state_delta_candidates(
         &mut entries,
         report.candidates,
@@ -1141,6 +1222,18 @@ pub async fn apply_state_delta(
             }
             Err(err) => {
                 apply_report.character_state_error = Some(err);
+            }
+        }
+    }
+    if let Some(summary) =
+        build_confirmed_delta_summary(&apply_report.chapter_ref, &source_candidates, &apply_report.applied)
+    {
+        match upsert_confirmed_delta_summary(&project_path, summary) {
+            Ok(()) => {
+                apply_report.summary_count = 1;
+            }
+            Err(err) => {
+                apply_report.summary_error = Some(err);
             }
         }
     }
@@ -1804,5 +1897,37 @@ mod tests {
             events[1].get("name").and_then(|value| value.as_str()),
             Some("水闸异响")
         );
+    }
+
+    #[test]
+    fn builds_confirmed_delta_summary_from_applied_items() {
+        let candidates = vec![StateDeltaCandidate {
+            category: "character".to_string(),
+            name: "林照".to_string(),
+            change_type: "moved".to_string(),
+            summary: "林照抵达城北水闸。".to_string(),
+            before: None,
+            after: Some("城北水闸".to_string()),
+            source_chapter: "第一卷 - 第一章".to_string(),
+            evidence: "林照站在城北水闸下".to_string(),
+            confidence: 0.9,
+            validation_status: DeltaValidationStatus::Valid,
+            validation_issues: Vec::new(),
+        }];
+        let applied = vec![StateDeltaApplyItem {
+            candidate_index: 0,
+            category: "character".to_string(),
+            name: "林照".to_string(),
+            action: "created".to_string(),
+            entry_id: Some("char-linzhao".to_string()),
+            message: "已创建新的知识条目。".to_string(),
+        }];
+
+        let summary = build_confirmed_delta_summary("第一卷 - 第一章", &candidates, &applied).unwrap();
+
+        assert_eq!(summary.volume, "第一卷");
+        assert_eq!(summary.tier, 1);
+        assert!(summary.content.contains("林照抵达城北水闸"));
+        assert!(summary.content.contains("林照站在城北水闸下"));
     }
 }

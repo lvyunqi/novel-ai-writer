@@ -180,6 +180,8 @@ export interface StateDeltaApplyReport {
     blocked_count: number;
     character_state_count?: number;
     character_state_error?: string;
+    summary_count?: number;
+    summary_error?: string;
     applied: Array<{
         candidate_index: number;
         category: string;
