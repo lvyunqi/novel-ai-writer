@@ -5,7 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
-import { checkWriteQuality, listSkills, previewChapterContext, previewStateDelta, type ChapterContextPreview, type QualityContext, type QualityReport, type SkillMeta, type StateDeltaReport } from '../lib/api';
+import { applyStateDelta, checkWriteQuality, listSkills, previewChapterContext, previewStateDelta, type ChapterContextPreview, type QualityContext, type QualityReport, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 
 // 借用大纲页面的类型定义，也可将其抽取为公共类型
@@ -45,9 +45,9 @@ export function Write() {
     const [agentActions, setAgentActions] = useState<string[]>([]);
     const [localKeyEvents, setLocalKeyEvents] = useState('');
     const [localCustomReqs, setLocalCustomReqs] = useState('');
-    const [isExtracting, setIsExtracting] = useState(false);
-    const [kbExtractProgress, setKbExtractProgress] = useState('');
-    const [kbExtractActions, setKbExtractActions] = useState<string[]>([]);
+    const [isApplyingStateDelta, setIsApplyingStateDelta] = useState(false);
+    const [stateDeltaApplyReport, setStateDeltaApplyReport] = useState<StateDeltaApplyReport | null>(null);
+    const [selectedStateDeltaIndices, setSelectedStateDeltaIndices] = useState<number[]>([]);
 
     // 写作技能
     const [availableSkills, setAvailableSkills] = useState<SkillMeta[]>([]);
@@ -179,13 +179,21 @@ export function Write() {
             );
             if (!report) {
                 setStateDeltaReport(null);
+                setSelectedStateDeltaIndices([]);
+                setStateDeltaApplyReport(null);
                 setStateDeltaError('状态变化候选生成失败');
                 return;
             }
             setStateDeltaReport(report);
+            setSelectedStateDeltaIndices(report.candidates
+                .map((candidate, index) => candidate.validation_status === 'blocked' ? -1 : index)
+                .filter(index => index >= 0));
+            setStateDeltaApplyReport(null);
             showToast(`已生成 ${report.candidates.length} 条候选状态变化`, 'success');
         } catch (error) {
             setStateDeltaReport(null);
+            setSelectedStateDeltaIndices([]);
+            setStateDeltaApplyReport(null);
             setStateDeltaError(String(error));
         } finally {
             setIsPreviewingStateDelta(false);
@@ -251,6 +259,8 @@ export function Write() {
         if (stateDeltaReport) {
             setStateDeltaReport(null);
         }
+        setSelectedStateDeltaIndices([]);
+        setStateDeltaApplyReport(null);
         setStateDeltaError('');
         setQualityError('');
         // 重置自动保存计时器
@@ -403,7 +413,7 @@ export function Write() {
             const latestQuality = (!qualityReport || isQualityStale)
                 ? await runQualityCheck({ content, expectStoryTags: false })
                 : qualityReport;
-            const canExtractKnowledge = latestQuality?.status !== 'blocked';
+            const canUpdateMemory = latestQuality?.status !== 'blocked';
 
             await invoke('save_chapter', {
                 projectPath,
@@ -415,58 +425,66 @@ export function Write() {
             savedContentRef.current = content;
             setIsDirty(false);
             showToast(
-                canExtractKnowledge
-                    ? '章节已保存，正在提取知识...'
-                    : '章节已保存，但质检存在阻断项，已跳过知识提取',
-                canExtractKnowledge ? 'success' : 'warning'
+                canUpdateMemory
+                    ? '章节已保存，请预览并确认状态变化后写入长期记忆'
+                    : '章节已保存，但质检存在阻断项，已跳过长期记忆更新',
+                canUpdateMemory ? 'success' : 'warning'
             );
 
             // 更新大纲中章节状态为"已完成"
             await updateChapterStatus(chap, 'completed');
 
-            if (!canExtractKnowledge) {
+            if (!canUpdateMemory) {
                 return;
             }
 
-            // 手动保存后触发自动化知识提取（自动保存不会触发此流程）
-            setIsExtracting(true);
-            setKbExtractProgress('正在准备章节分析环境...');
-            setKbExtractActions([]);
-
-            const unlistenKb = await listen<string>('kb-extract-progress', (event) => {
-                // If the payload starts with an emoji or indicates a tool action, add to actions list
-                if (event.payload.startsWith('🧠') || event.payload.startsWith('🔍')) {
-                    setKbExtractActions(prev => [...prev, event.payload]);
-                } else {
-                    setKbExtractProgress(event.payload);
-                }
-            });
-
-            try {
-                await invoke('extract_knowledge_from_chapter', {
-                    projectPath,
-                    content,
-                    volumeTitle: volTitle,
-                    chapterTitle: chap.title,
-                    endpoint: fallbackEndpoint,
-                    apiKey: llmApiKey,
-                    model: llmModel || fallbackModel,
-                    proxyEnabled: llmProxyEnabled,
-                    proxyUrl: llmProxyUrl,
-                    maxTokens: normalizeMaxTokens(llmMaxTokens),
-                });
-            } finally {
-                unlistenKb();
-                setIsExtracting(false);
+            if (!stateDeltaReport) {
+                showToast('长期记忆未自动更新：请先在右侧生成状态变化候选，再确认写入', 'warning');
             }
 
         } catch (err) {
             console.error('保存或提取知识失败:', err);
-            setIsExtracting(false);
         } finally {
             setIsSaving(false);
         }
     };
+
+    const toggleStateDeltaSelection = useCallback((index: number) => {
+        setSelectedStateDeltaIndices(prev =>
+            prev.includes(index)
+                ? prev.filter(item => item !== index)
+                : [...prev, index].sort((a, b) => a - b)
+        );
+    }, []);
+
+    const handleApplyStateDelta = useCallback(async () => {
+        if (!projectPath || !stateDeltaReport) return;
+        if (selectedStateDeltaIndices.length === 0) {
+            showToast('请先选择要写入的状态变化候选', 'warning');
+            return;
+        }
+        setIsApplyingStateDelta(true);
+        setStateDeltaError('');
+        try {
+            const report = await applyStateDelta(projectPath, stateDeltaReport, selectedStateDeltaIndices);
+            if (!report) {
+                setStateDeltaError('状态变化写入失败');
+                showToast('状态变化写入失败', 'error');
+                return;
+            }
+            setStateDeltaApplyReport(report);
+            setSelectedStateDeltaIndices([]);
+            if (report.applied_count > 0) {
+                showToast(`已写入 ${report.applied_count} 条状态变化，新增 ${report.created_count}，更新 ${report.updated_count}`, 'success');
+            } else {
+                showToast('没有可写入的状态变化，请检查候选校验结果', 'warning');
+            }
+        } catch (error) {
+            setStateDeltaError(String(error));
+        } finally {
+            setIsApplyingStateDelta(false);
+        }
+    }, [projectPath, selectedStateDeltaIndices, stateDeltaReport]);
 
     // 切换左侧目录树的展开/折叠
     const toggleNode = (nodeId: string) => {
@@ -966,69 +984,6 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                         )}
                     </AnimatePresence>
 
-                    {/* 知识提取动态蒙版 */}
-                    <AnimatePresence>
-                        {isExtracting && (
-                            <motion.div
-                                initial={{ opacity: 0 }}
-                                animate={{ opacity: 1 }}
-                                exit={{ opacity: 0 }}
-                                className="absolute inset-0 bg-indigo-950/80 backdrop-blur-xl flex flex-col items-center justify-center z-50"
-                            >
-                                <motion.div
-                                    className="flex flex-col items-center p-12 bg-black/40 border border-indigo-500/30 rounded-3xl shadow-2xl"
-                                    initial={{ scale: 0.9, y: 20 }}
-                                    animate={{ scale: 1, y: 0 }}
-                                >
-                                    <div className="relative mb-8">
-                                        <RefreshCw className="w-16 h-16 text-indigo-400 animate-spin" />
-                                        <motion.div
-                                            className="absolute inset-0 flex items-center justify-center"
-                                            animate={{ scale: [1, 1.2, 1] }}
-                                            transition={{ repeat: Infinity, duration: 2 }}
-                                        >
-                                            <Sparkles className="w-6 h-6 text-indigo-300" />
-                                        </motion.div>
-                                    </div>
-                                    <h3 className="text-xl font-bold text-white tracking-widest mb-4">AI 正在收录新设定...</h3>
-                                    <motion.div
-                                        className="px-6 py-3 bg-indigo-500/10 border border-indigo-500/20 rounded-xl text-indigo-200 text-sm font-medium animate-pulse mb-4 text-center max-w-md w-full"
-                                    >
-                                        {kbExtractProgress || '正在精读本章内容...'}
-                                    </motion.div>
-
-                                    {/* Extraction Agent 工具调用实时日志 */}
-                                    {kbExtractActions.length > 0 && (
-                                        <motion.div
-                                            initial={{ opacity: 0, y: 10 }}
-                                            animate={{ opacity: 1, y: 0 }}
-                                            className="w-full max-w-md bg-black/60 border border-indigo-500/30 rounded-xl p-4 max-h-40 overflow-y-auto custom-scrollbar font-mono text-xs space-y-2 text-left"
-                                        >
-                                            {kbExtractActions.map((act, idx) => (
-                                                <motion.div
-                                                    key={idx}
-                                                    initial={{ opacity: 0, x: -10 }}
-                                                    animate={{ opacity: 1, x: 0 }}
-                                                    className="flex items-start"
-                                                >
-                                                    <span className="text-indigo-400 font-bold mr-2 shrink-0">-</span>
-                                                    <span className="text-indigo-200/90 break-all">{act}</span>
-                                                </motion.div>
-                                            ))}
-                                            <div className="text-indigo-400/70 animate-pulse flex items-center pt-1 mt-2">
-                                                <span className="mr-2">_</span>
-                                                等待模型推演...
-                                            </div>
-                                        </motion.div>
-                                    )}
-
-                                    <p className="mt-6 text-indigo-300/60 text-xs italic">
-                                        Agent 正在自主翻阅旧档案，对比识别角色状态变化与新实体挖掘...
-                                    </p>
-                                </motion.div>
-                            </motion.div>
-                        )}
-                    </AnimatePresence>
                 </div>
             </div>
 
@@ -1309,9 +1264,32 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                             <div className="rounded-lg border border-indigo-500/20 bg-indigo-500/10 p-3 text-xs text-indigo-300">
                                                 <div className="font-medium">{stateDeltaReport.chapter_ref}</div>
                                                 <div className="mt-1 text-[11px] text-indigo-300/80">
-                                                    {stateDeltaReport.candidates.length} 条候选 · 可用 {stateDeltaReport.valid_count} · 提醒 {stateDeltaReport.warning_count} · 阻断 {stateDeltaReport.blocked_count}
+                                                    {stateDeltaReport.candidates.length} 条候选 · 已选 {selectedStateDeltaIndices.length} · 可用 {stateDeltaReport.valid_count} · 提醒 {stateDeltaReport.warning_count} · 阻断 {stateDeltaReport.blocked_count}
                                                 </div>
                                             </div>
+                                            <div className="flex items-center gap-2">
+                                                <button
+                                                    onClick={handleApplyStateDelta}
+                                                    disabled={isApplyingStateDelta || selectedStateDeltaIndices.length === 0}
+                                                    className="flex-1 flex items-center justify-center px-2 py-2 bg-indigo-500 text-white rounded-md hover:bg-indigo-600 transition-colors text-[11px] font-semibold disabled:opacity-50"
+                                                >
+                                                    {isApplyingStateDelta ? <RefreshCw className="w-3 h-3 mr-1 animate-spin" /> : <Check className="w-3 h-3 mr-1" />}
+                                                    确认写入长期记忆
+                                                </button>
+                                                <button
+                                                    onClick={() => setSelectedStateDeltaIndices(stateDeltaReport.candidates
+                                                        .map((candidate, index) => candidate.validation_status === 'blocked' ? -1 : index)
+                                                        .filter(index => index >= 0))}
+                                                    className="px-2 py-2 bg-muted text-muted-foreground rounded-md hover:bg-muted/80 transition-colors text-[11px] font-medium"
+                                                >
+                                                    全选可用
+                                                </button>
+                                            </div>
+                                            {stateDeltaApplyReport && (
+                                                <div className="rounded-lg border border-green-500/20 bg-green-500/10 p-3 text-[11px] text-green-700 dark:text-green-300 leading-relaxed">
+                                                    已写入 {stateDeltaApplyReport.applied_count} 条，新增 {stateDeltaApplyReport.created_count}，更新 {stateDeltaApplyReport.updated_count}，跳过 {stateDeltaApplyReport.skipped_count}。
+                                                </div>
+                                            )}
                                             {stateDeltaReport.warnings.length > 0 && (
                                                 <div className="rounded-lg border border-amber-500/20 bg-amber-500/10 p-3 space-y-1">
                                                     {stateDeltaReport.warnings.slice(0, 3).map((warning, idx) => (
@@ -1322,7 +1300,7 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                                 </div>
                                             )}
                                             <div className="space-y-2">
-                                                {stateDeltaReport.candidates.slice(0, 6).map((candidate, idx) => (
+                                                {stateDeltaReport.candidates.map((candidate, idx) => (
                                                     <div
                                                         key={`${candidate.category}-${candidate.name}-${idx}`}
                                                         className={`rounded-lg border p-3 ${candidate.validation_status === 'blocked'
@@ -1333,8 +1311,17 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                                             }`}
                                                     >
                                                         <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                                                            <span>{candidate.category} · {candidate.change_type} · {candidate.validation_status}</span>
-                                                            <span>{Math.round(candidate.confidence * 100)}%</span>
+                                                            <label className="flex items-center gap-2 min-w-0">
+                                                                <input
+                                                                    type="checkbox"
+                                                                    checked={selectedStateDeltaIndices.includes(idx)}
+                                                                    disabled={candidate.validation_status === 'blocked'}
+                                                                    onChange={() => toggleStateDeltaSelection(idx)}
+                                                                    className="w-3 h-3 accent-indigo-500 shrink-0"
+                                                                />
+                                                                <span className="truncate">{candidate.category} · {candidate.change_type} · {candidate.validation_status}</span>
+                                                            </label>
+                                                            <span className="shrink-0">{Math.round(candidate.confidence * 100)}%</span>
                                                         </div>
                                                         <div className="text-xs font-semibold text-foreground mt-1">{candidate.name}</div>
                                                         <p className="text-xs text-muted-foreground leading-relaxed mt-1">{candidate.summary}</p>

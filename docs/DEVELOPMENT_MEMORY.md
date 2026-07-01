@@ -6,7 +6,7 @@
 - Long-form writing optimization has a concrete TODO in `docs/WRITING_SYSTEM_OPTIMIZATION_TODO.md`: ContextPackV2, writing contract, quality gate, serial state update, coherent skill reading, and UI observability.
 - ContextPackV2 is implemented and exposed through `preview_chapter_context`; the writing page can preview chapter contract, previous-bridge, gaps, and token budget before generation.
 - Basic Quality Gate is implemented through `check_write_quality`; the writing page can show/copy/debug-log a report after generation/manual checks, run warning-level opening-bridge/required-beat checks from the context preview, and skip automatic knowledge extraction when blocked.
-- P4 state update modernization has started with a `preview_state_delta` candidate-delta command and writing-page preview; it returns source/evidence-bearing candidates with deterministic and knowledge-aware validation status, and does not write long-term memory.
+- P4 state update modernization has a guarded candidate-delta loop: preview, deterministic/knowledge-aware validation, user selection, backend revalidation, and confirmed write-in to knowledge entries, plot-thread history, and main timeline events.
 - Project initialization wizard now prefers compact JSON-only generation and can recover a confirmation draft from Markdown prose when a model omits/truncates JSON.
 - Long context mode is available in Settings: it recommends official 1M-capable models and expands writing context packs without sending non-standard API parameters.
 - Model max output tokens are configurable in Settings, defaulting to 32000, and are shared by chat, initialization, writing, summaries, knowledge extraction, and skill analysis calls.
@@ -14,6 +14,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added the StateDelta confirmation/write path: Tauri `apply_state_delta`, frontend candidate selection and write button, backend revalidation, blocked-candidate refusal, alias merge, main-timeline append, source/evidence history, and removal of the old direct model extraction from manual save.
 - Added knowledge-aware StateDelta validation: existing KB entries are indexed once for alias hits, same-name/multi-entry conflicts, timeline ordering hints, and plot-thread status transition warnings, with focused unit coverage.
 - Added deterministic validation to StateDelta candidates: category/change-type allowlists, source/evidence checks, confidence normalization, duplicate warnings, blocked/warning/valid counts, tests, and frontend validation badges.
 - Added `StateDelta` candidate preview: backend `preview_state_delta` reads existing KB/state, asks the model for evidence-backed candidate changes, emits debug logs, and never writes memory; the writing page can preview candidates after quality checks.
@@ -32,9 +33,12 @@
 - Hardened `ProjectWizard` parsing with fenced/balanced JSON extraction, output repair, alias normalization, and default structure filling for missing arrays/volumes.
 
 ## Next Step
-- Add the StateDelta confirmation/write path so accepted candidates replace the old direct knowledge extraction flow after chapter save.
+- Extend confirmed StateDelta write-in to character state snapshots and verify that the next chapter context pack reads the newly written state.
 
 ## Verification Baseline
+- `cargo test state_delta` passed for StateDelta confirmation/write path: 10 tests.
+- `cargo check` passed for StateDelta confirmation/write path with only the existing `UnifiedBatchResult` dead_code warning.
+- `npm run build` passed for StateDelta confirmation/write UI with the existing large Vite chunk warning.
 - `cargo test state_delta` passed for knowledge-aware StateDelta validation: 6 tests.
 - `cargo check` passed for knowledge-aware StateDelta validation with only the existing `UnifiedBatchResult` dead_code warning.
 - `npm run build` passed for knowledge-aware StateDelta validation with the existing large Vite chunk warning.

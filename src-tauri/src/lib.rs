@@ -27,6 +27,7 @@ pub fn run() {
             commands::agent_context::preview_chapter_context,
             commands::write_quality::check_write_quality,
             commands::state_delta::preview_state_delta,
+            commands::state_delta::apply_state_delta,
             commands::knowledge::list_knowledge_entries,
             commands::knowledge::search_knowledge,
             commands::knowledge::add_knowledge_entry,

@@ -1,9 +1,14 @@
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use tauri::Emitter;
+use uuid::Uuid;
 
 use super::character_state::read_all_character_states;
 use super::common::GenericResult;
-use super::knowledge::{read_all_knowledge_entries, KnowledgeEntryData};
+use super::knowledge::{
+    find_entry_by_name_category, read_all_knowledge_entries, write_knowledge_entries,
+    KnowledgeEntryData,
+};
 use super::llm_shared::{
     build_chat_completion_body, build_http_client, emit_llm_debug_log, emit_llm_error,
     normalize_chat_url, LlmDebugConfig, LlmProxyConfig, DEFAULT_LLM_MAX_TOKENS,
@@ -63,6 +68,32 @@ pub struct StateDeltaReport {
     pub warning_count: usize,
     pub valid_count: usize,
     pub raw_model_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateDeltaApplyItem {
+    pub candidate_index: usize,
+    pub category: String,
+    pub name: String,
+    pub action: String,
+    #[serde(default)]
+    pub entry_id: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateDeltaApplyReport {
+    pub version: u32,
+    pub chapter_ref: String,
+    pub requested_count: usize,
+    pub applied_count: usize,
+    pub skipped_count: usize,
+    pub created_count: usize,
+    pub updated_count: usize,
+    pub warning_applied_count: usize,
+    pub blocked_count: usize,
+    pub applied: Vec<StateDeltaApplyItem>,
+    pub skipped: Vec<StateDeltaApplyItem>,
 }
 
 fn default_validation_status() -> DeltaValidationStatus {
@@ -580,6 +611,448 @@ fn parse_state_delta_report(
     }
 }
 
+fn normalize_optional_text(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn append_json_array(
+    attributes: &mut HashMap<String, serde_json::Value>,
+    key: &str,
+    value: serde_json::Value,
+) {
+    if let Some(existing) = attributes.get_mut(key) {
+        if let Some(items) = existing.as_array_mut() {
+            items.push(value);
+            return;
+        }
+    }
+    attributes.insert(key.to_string(), serde_json::json!([value]));
+}
+
+fn merge_delta_description(entry: &mut KnowledgeEntryData, candidate: &StateDeltaCandidate) {
+    if entry.description.trim().is_empty() {
+        entry.description = candidate.summary.clone();
+        return;
+    }
+
+    if entry.description.contains(&candidate.summary) {
+        return;
+    }
+
+    let addition = format!("；{}：{}", candidate.source_chapter, candidate.summary);
+    if entry.description.chars().count() + addition.chars().count() <= 1600 {
+        entry.description.push_str(&addition);
+    }
+}
+
+fn status_from_plot_thread_change(candidate: &StateDeltaCandidate) -> Option<&'static str> {
+    match candidate.change_type.as_str() {
+        "created" | "planted" => Some("planted"),
+        "revealed" | "advanced" | "updated" => Some("active"),
+        "resolved" => Some("resolved"),
+        "regressed" => Some("active"),
+        _ => None,
+    }
+}
+
+fn main_timeline_name() -> &'static str {
+    "主线时间轴"
+}
+
+fn find_alias_entry_index(
+    entries: &[KnowledgeEntryData],
+    candidate: &StateDeltaCandidate,
+) -> Option<usize> {
+    let candidate_key = normalize_key(&candidate.name);
+    if candidate_key.is_empty() {
+        return None;
+    }
+
+    entries.iter().position(|entry| {
+        entry.category == candidate.category
+            && collect_string_array(entry.attributes.get("aliases"))
+                .into_iter()
+                .chain(collect_string_array(entry.attributes.get("alias")))
+                .chain(collect_string_array(entry.attributes.get("nicknames")))
+                .chain(collect_string_array(entry.attributes.get("also_known_as")))
+                .chain(collect_string_array(entry.attributes.get("别名")))
+                .any(|alias| normalize_key(&alias) == candidate_key)
+    })
+}
+
+fn make_delta_source(candidate: &StateDeltaCandidate, now: &str) -> serde_json::Value {
+    serde_json::json!({
+        "chapter": candidate.source_chapter,
+        "evidence": candidate.evidence,
+        "confidence": candidate.confidence,
+        "change_type": candidate.change_type,
+        "summary": candidate.summary,
+        "recorded_at": now,
+    })
+}
+
+fn build_delta_attributes(
+    candidate: &StateDeltaCandidate,
+    now: &str,
+) -> HashMap<String, serde_json::Value> {
+    let mut attributes = HashMap::new();
+    attributes.insert("fact_status".to_string(), serde_json::json!("confirmed"));
+    attributes.insert(
+        "last_delta_change_type".to_string(),
+        serde_json::json!(candidate.change_type),
+    );
+    attributes.insert(
+        "last_delta_summary".to_string(),
+        serde_json::json!(candidate.summary),
+    );
+    attributes.insert(
+        "last_delta_chapter".to_string(),
+        serde_json::json!(candidate.source_chapter),
+    );
+    attributes.insert(
+        "last_delta_confidence".to_string(),
+        serde_json::json!(candidate.confidence),
+    );
+    if let Some(before) = normalize_optional_text(&candidate.before) {
+        attributes.insert("last_before".to_string(), serde_json::json!(before));
+    }
+    if let Some(after) = normalize_optional_text(&candidate.after) {
+        attributes.insert("last_after".to_string(), serde_json::json!(after));
+    }
+
+    let source = make_delta_source(candidate, now);
+    attributes.insert("source_refs".to_string(), serde_json::json!([source.clone()]));
+    attributes.insert("state_delta_history".to_string(), serde_json::json!([source]));
+
+    if candidate.category == "timeline" {
+        attributes.insert(
+            "events".to_string(),
+            serde_json::json!([{
+                "name": candidate.name,
+                "summary": candidate.summary,
+                "chapter_ref": candidate.source_chapter,
+                "evidence": candidate.evidence,
+                "before": normalize_optional_text(&candidate.before),
+                "after": normalize_optional_text(&candidate.after),
+                "confidence": candidate.confidence,
+                "recorded_at": now,
+            }]),
+        );
+    }
+
+    if candidate.category == "plot_thread" {
+        if let Some(status) = status_from_plot_thread_change(candidate) {
+            attributes.insert("status".to_string(), serde_json::json!(status));
+        }
+        attributes.insert(
+            "clues".to_string(),
+            serde_json::json!([{
+                "chapter": candidate.source_chapter,
+                "type": candidate.change_type,
+                "content": candidate.summary,
+                "evidence": candidate.evidence,
+                "visibility": "confirmed_delta",
+            }]),
+        );
+    }
+
+    attributes
+}
+
+fn apply_candidate_to_entries(
+    entries: &mut Vec<KnowledgeEntryData>,
+    candidate: &StateDeltaCandidate,
+    now: &str,
+) -> StateDeltaApplyItem {
+    let mut incoming = build_delta_attributes(candidate, now);
+
+    let target_idx = if candidate.category == "timeline" {
+        find_entry_by_name_category(entries, main_timeline_name(), "timeline")
+            .or_else(|| find_entry_by_name_category(entries, &candidate.name, &candidate.category))
+    } else {
+        find_entry_by_name_category(entries, &candidate.name, &candidate.category)
+            .or_else(|| find_alias_entry_index(entries, candidate))
+    };
+
+    if let Some(idx) = target_idx {
+        let matched_by_alias = candidate.category != "timeline" && entries[idx].name != candidate.name;
+        let source = make_delta_source(candidate, now);
+        append_json_array(&mut entries[idx].attributes, "source_refs", source.clone());
+        append_json_array(&mut entries[idx].attributes, "state_delta_history", source);
+        entries[idx]
+            .attributes
+            .insert("fact_status".to_string(), serde_json::json!("confirmed"));
+        entries[idx].attributes.insert(
+            "last_delta_change_type".to_string(),
+            serde_json::json!(candidate.change_type),
+        );
+        entries[idx].attributes.insert(
+            "last_delta_summary".to_string(),
+            serde_json::json!(candidate.summary),
+        );
+        entries[idx].attributes.insert(
+            "last_delta_chapter".to_string(),
+            serde_json::json!(candidate.source_chapter),
+        );
+        entries[idx].attributes.insert(
+            "last_delta_confidence".to_string(),
+            serde_json::json!(candidate.confidence),
+        );
+        if let Some(before) = normalize_optional_text(&candidate.before) {
+            entries[idx]
+                .attributes
+                .insert("last_before".to_string(), serde_json::json!(before));
+        }
+        if let Some(after) = normalize_optional_text(&candidate.after) {
+            entries[idx]
+                .attributes
+                .insert("last_after".to_string(), serde_json::json!(after));
+        }
+
+        if candidate.category == "timeline" {
+            entries[idx]
+                .attributes
+                .insert("timeline_type".to_string(), serde_json::json!("main"));
+            append_json_array(
+                &mut entries[idx].attributes,
+                "events",
+                serde_json::json!({
+                    "name": candidate.name,
+                    "summary": candidate.summary,
+                    "chapter_ref": candidate.source_chapter,
+                    "evidence": candidate.evidence,
+                    "before": normalize_optional_text(&candidate.before),
+                    "after": normalize_optional_text(&candidate.after),
+                    "confidence": candidate.confidence,
+                    "recorded_at": now,
+                }),
+            );
+        }
+
+        if candidate.category == "plot_thread" {
+            if let Some(status) = status_from_plot_thread_change(candidate) {
+                entries[idx]
+                    .attributes
+                    .insert("status".to_string(), serde_json::json!(status));
+                append_json_array(
+                    &mut entries[idx].attributes,
+                    "status_history",
+                    serde_json::json!({
+                        "chapter": candidate.source_chapter,
+                        "status": status,
+                        "change_type": candidate.change_type,
+                        "evidence": candidate.evidence,
+                        "recorded_at": now,
+                    }),
+                );
+            }
+            append_json_array(
+                &mut entries[idx].attributes,
+                "clues",
+                serde_json::json!({
+                    "chapter": candidate.source_chapter,
+                    "type": candidate.change_type,
+                    "content": candidate.summary,
+                    "evidence": candidate.evidence,
+                    "visibility": "confirmed_delta",
+                }),
+            );
+        }
+
+        merge_delta_description(&mut entries[idx], candidate);
+        entries[idx].last_updated = now.to_string();
+        return StateDeltaApplyItem {
+            candidate_index: 0,
+            category: candidate.category.clone(),
+            name: candidate.name.clone(),
+            action: "updated".to_string(),
+            entry_id: Some(entries[idx].id.clone()),
+            message: if candidate.category == "timeline" {
+                "已写入主线时间轴事件。".to_string()
+            } else if matched_by_alias {
+                format!("已按别名合并到「{}」。", entries[idx].name)
+            } else {
+                "已更新已有知识条目。".to_string()
+            },
+        };
+    }
+
+    let entry_name = if candidate.category == "timeline" {
+        main_timeline_name().to_string()
+    } else {
+        candidate.name.clone()
+    };
+    let entry_description = if candidate.category == "timeline" {
+        "故事主线的时间推进记录".to_string()
+    } else {
+        candidate.summary.clone()
+    };
+    let new_entry = KnowledgeEntryData {
+        id: Uuid::new_v4().to_string(),
+        category: candidate.category.clone(),
+        name: entry_name,
+        description: entry_description,
+        attributes: {
+            incoming.insert(
+                "created_by".to_string(),
+                serde_json::json!("state_delta_confirmation"),
+            );
+            incoming
+        },
+        first_appearance: candidate.source_chapter.clone(),
+        last_updated: now.to_string(),
+        related_entries: Vec::new(),
+    };
+    let entry_id = new_entry.id.clone();
+    entries.push(new_entry);
+
+    StateDeltaApplyItem {
+        candidate_index: 0,
+        category: candidate.category.clone(),
+        name: candidate.name.clone(),
+        action: "created".to_string(),
+        entry_id: Some(entry_id),
+        message: "已创建新的知识条目。".to_string(),
+    }
+}
+
+fn apply_state_delta_candidates(
+    entries: &mut Vec<KnowledgeEntryData>,
+    candidates: Vec<StateDeltaCandidate>,
+    selected_indices: &HashSet<usize>,
+    chapter_ref: &str,
+    now: &str,
+) -> StateDeltaApplyReport {
+    let mut applied = Vec::new();
+    let mut skipped = Vec::new();
+    let mut created_count = 0;
+    let mut updated_count = 0;
+    let mut warning_applied_count = 0;
+    let mut blocked_count = 0;
+    let candidate_count = candidates.len();
+
+    for idx in selected_indices {
+        if *idx >= candidate_count {
+            skipped.push(StateDeltaApplyItem {
+                candidate_index: *idx,
+                category: String::new(),
+                name: String::new(),
+                action: "invalid_index".to_string(),
+                entry_id: None,
+                message: "候选索引不存在，未写入。".to_string(),
+            });
+        }
+    }
+
+    for (idx, candidate) in candidates.into_iter().enumerate() {
+        if !selected_indices.contains(&idx) {
+            skipped.push(StateDeltaApplyItem {
+                candidate_index: idx,
+                category: candidate.category,
+                name: candidate.name,
+                action: "skipped".to_string(),
+                entry_id: None,
+                message: "用户未选择该候选。".to_string(),
+            });
+            continue;
+        }
+
+        let mut candidate = normalize_candidate(candidate, chapter_ref);
+        validate_candidate(&mut candidate, chapter_ref);
+        let validation_index = build_validation_index(entries);
+        apply_knowledge_validation(&mut candidate, &validation_index);
+
+        if candidate.validation_status == DeltaValidationStatus::Blocked {
+            blocked_count += 1;
+            skipped.push(StateDeltaApplyItem {
+                candidate_index: idx,
+                category: candidate.category,
+                name: candidate.name,
+                action: "blocked".to_string(),
+                entry_id: None,
+                message: "候选变化仍存在阻断级问题，未写入长期记忆。".to_string(),
+            });
+            continue;
+        }
+
+        if candidate.validation_status == DeltaValidationStatus::Warning {
+            warning_applied_count += 1;
+        }
+
+        let mut item = apply_candidate_to_entries(entries, &candidate, now);
+        item.candidate_index = idx;
+        if item.action == "created" {
+            created_count += 1;
+        } else if item.action == "updated" {
+            updated_count += 1;
+        }
+        applied.push(item);
+    }
+
+    StateDeltaApplyReport {
+        version: 1,
+        chapter_ref: chapter_ref.to_string(),
+        requested_count: selected_indices.len(),
+        applied_count: applied.len(),
+        skipped_count: skipped.len(),
+        created_count,
+        updated_count,
+        warning_applied_count,
+        blocked_count,
+        applied,
+        skipped,
+    }
+}
+
+/// 将用户确认过的状态 delta 写入知识库。阻断项会被后端再次拦截，避免前端绕过校验。
+#[tauri::command]
+pub async fn apply_state_delta(
+    project_path: String,
+    report_json: String,
+    selected_indices: Vec<usize>,
+) -> Result<GenericResult, String> {
+    if selected_indices.is_empty() {
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some("未选择任何状态变化候选。".to_string()),
+        });
+    }
+
+    let report: StateDeltaReport = serde_json::from_str(&report_json)
+        .map_err(|err| format!("状态变化报告解析失败: {}", err))?;
+    let selected = selected_indices.into_iter().collect::<HashSet<_>>();
+    let mut entries = read_all_knowledge_entries(&project_path);
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let apply_report = apply_state_delta_candidates(
+        &mut entries,
+        report.candidates,
+        &selected,
+        &report.chapter_ref,
+        &now,
+    );
+
+    if apply_report.applied_count == 0 {
+        return Ok(GenericResult {
+            success: false,
+            data: Some(serde_json::to_string_pretty(&apply_report).unwrap_or_default()),
+            error: Some("没有可写入的状态变化候选。".to_string()),
+        });
+    }
+
+    write_knowledge_entries(&project_path, &entries)?;
+
+    Ok(GenericResult {
+        success: true,
+        data: Some(serde_json::to_string_pretty(&apply_report).unwrap_or_default()),
+        error: None,
+    })
+}
+
 /// 预览章节写后状态变化候选，不写入知识库。后续确认流程会基于该报告生成可审计 delta。
 #[tauri::command]
 pub async fn preview_state_delta(
@@ -1038,5 +1511,192 @@ mod tests {
             &report.candidates[0],
             "plot_thread_transition_review"
         ));
+    }
+
+    #[test]
+    fn applies_selected_state_delta_to_knowledge_entries() {
+        let mut entries = vec![knowledge_entry(
+            "plot_thread",
+            "水闸疑云",
+            serde_json::json!({ "status": "planted" }),
+        )];
+        let candidates = vec![
+            StateDeltaCandidate {
+                category: "plot_thread".to_string(),
+                name: "水闸疑云".to_string(),
+                change_type: "advanced".to_string(),
+                summary: "水闸疑云推进到守闸人失踪。".to_string(),
+                before: Some("只有水声异常".to_string()),
+                after: Some("守闸人失踪".to_string()),
+                source_chapter: "第一卷 - 第一章".to_string(),
+                evidence: "守闸人没有按时出现".to_string(),
+                confidence: 0.9,
+                validation_status: DeltaValidationStatus::Valid,
+                validation_issues: Vec::new(),
+            },
+            StateDeltaCandidate {
+                category: "item".to_string(),
+                name: "青铜符".to_string(),
+                change_type: "created".to_string(),
+                summary: "青铜符第一次出现。".to_string(),
+                before: None,
+                after: Some("林照取得青铜符".to_string()),
+                source_chapter: "第一卷 - 第一章".to_string(),
+                evidence: "青铜符落进林照掌心".to_string(),
+                confidence: 0.8,
+                validation_status: DeltaValidationStatus::Valid,
+                validation_issues: Vec::new(),
+            },
+        ];
+        let selected = HashSet::from([0_usize, 1_usize]);
+
+        let report = apply_state_delta_candidates(
+            &mut entries,
+            candidates,
+            &selected,
+            "第一卷 - 第一章",
+            "2026-07-02 12:00:00",
+        );
+
+        assert_eq!(report.applied_count, 2);
+        assert_eq!(report.created_count, 1);
+        assert_eq!(report.updated_count, 1);
+        let thread = entries
+            .iter()
+            .find(|entry| entry.category == "plot_thread" && entry.name == "水闸疑云")
+            .unwrap();
+        assert_eq!(
+            thread.attributes.get("status").and_then(|value| value.as_str()),
+            Some("active")
+        );
+        assert!(thread
+            .attributes
+            .get("state_delta_history")
+            .and_then(|value| value.as_array())
+            .is_some_and(|items| items.len() == 1));
+        let item = entries
+            .iter()
+            .find(|entry| entry.category == "item" && entry.name == "青铜符")
+            .unwrap();
+        assert_eq!(
+            item.attributes
+                .get("fact_status")
+                .and_then(|value| value.as_str()),
+            Some("confirmed")
+        );
+    }
+
+    #[test]
+    fn apply_state_delta_skips_blocked_candidates() {
+        let mut entries = Vec::new();
+        let candidates = vec![StateDeltaCandidate {
+            category: "magic".to_string(),
+            name: "不存在的类别".to_string(),
+            change_type: "created".to_string(),
+            summary: "不应写入。".to_string(),
+            before: None,
+            after: None,
+            source_chapter: "第一卷 - 第一章".to_string(),
+            evidence: "证据足够长".to_string(),
+            confidence: 0.8,
+            validation_status: DeltaValidationStatus::Valid,
+            validation_issues: Vec::new(),
+        }];
+        let selected = HashSet::from([0_usize]);
+
+        let report = apply_state_delta_candidates(
+            &mut entries,
+            candidates,
+            &selected,
+            "第一卷 - 第一章",
+            "2026-07-02 12:00:00",
+        );
+
+        assert_eq!(report.applied_count, 0);
+        assert_eq!(report.blocked_count, 1);
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn apply_state_delta_merges_alias_candidates() {
+        let mut entries = vec![knowledge_entry(
+            "character",
+            "林照",
+            serde_json::json!({ "aliases": ["小林"] }),
+        )];
+        let candidates = vec![StateDeltaCandidate {
+            category: "character".to_string(),
+            name: "小林".to_string(),
+            change_type: "updated".to_string(),
+            summary: "小林决定留下守闸。".to_string(),
+            before: None,
+            after: Some("留下守闸".to_string()),
+            source_chapter: "第一卷 - 第一章".to_string(),
+            evidence: "小林说他会守到天亮".to_string(),
+            confidence: 0.8,
+            validation_status: DeltaValidationStatus::Valid,
+            validation_issues: Vec::new(),
+        }];
+        let selected = HashSet::from([0_usize]);
+
+        let report = apply_state_delta_candidates(
+            &mut entries,
+            candidates,
+            &selected,
+            "第一卷 - 第一章",
+            "2026-07-02 12:00:00",
+        );
+
+        assert_eq!(report.applied_count, 1);
+        assert_eq!(report.updated_count, 1);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "林照");
+        assert_eq!(report.applied[0].message, "已按别名合并到「林照」。");
+    }
+
+    #[test]
+    fn apply_state_delta_appends_timeline_events_to_main_timeline() {
+        let mut entries = vec![knowledge_entry(
+            "timeline",
+            "主线时间轴",
+            serde_json::json!({ "events": [{ "summary": "旧事件" }] }),
+        )];
+        let candidates = vec![StateDeltaCandidate {
+            category: "timeline".to_string(),
+            name: "水闸异响".to_string(),
+            change_type: "created".to_string(),
+            summary: "水闸深处传来异响。".to_string(),
+            before: Some("林照抵达水闸后".to_string()),
+            after: None,
+            source_chapter: "第一卷 - 第一章".to_string(),
+            evidence: "水闸深处传来沉闷的响声".to_string(),
+            confidence: 0.9,
+            validation_status: DeltaValidationStatus::Valid,
+            validation_issues: Vec::new(),
+        }];
+        let selected = HashSet::from([0_usize, 9_usize]);
+
+        let report = apply_state_delta_candidates(
+            &mut entries,
+            candidates,
+            &selected,
+            "第一卷 - 第一章",
+            "2026-07-02 12:00:00",
+        );
+
+        assert_eq!(report.applied_count, 1);
+        assert_eq!(report.skipped_count, 1);
+        assert_eq!(report.skipped[0].action, "invalid_index");
+        assert_eq!(entries.len(), 1);
+        let events = entries[0]
+            .attributes
+            .get("events")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[1].get("name").and_then(|value| value.as_str()),
+            Some("水闸异响")
+        );
     }
 }

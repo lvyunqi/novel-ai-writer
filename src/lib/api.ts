@@ -168,6 +168,34 @@ export interface StateDeltaReport {
     raw_model_text: string;
 }
 
+export interface StateDeltaApplyReport {
+    version: number;
+    chapter_ref: string;
+    requested_count: number;
+    applied_count: number;
+    skipped_count: number;
+    created_count: number;
+    updated_count: number;
+    warning_applied_count: number;
+    blocked_count: number;
+    applied: Array<{
+        candidate_index: number;
+        category: string;
+        name: string;
+        action: string;
+        entry_id?: string;
+        message: string;
+    }>;
+    skipped: Array<{
+        candidate_index: number;
+        category: string;
+        name: string;
+        action: string;
+        entry_id?: string;
+        message: string;
+    }>;
+}
+
 /** 读取项目配置 YAML */
 export async function readConfig(projectPath: string): Promise<GenericResult> {
     try {
@@ -298,6 +326,26 @@ export async function previewStateDelta(
         return JSON.parse(result.data) as StateDeltaReport;
     } catch (error) {
         console.error('Preview state delta error:', error);
+        return null;
+    }
+}
+
+/** 将用户确认的状态变化候选写入长期记忆 */
+export async function applyStateDelta(
+    projectPath: string,
+    report: StateDeltaReport,
+    selectedIndices: number[]
+): Promise<StateDeltaApplyReport | null> {
+    try {
+        const result = await invoke<GenericResult>('apply_state_delta', {
+            projectPath,
+            reportJson: JSON.stringify(report),
+            selectedIndices,
+        });
+        if (!result.success || !result.data) return null;
+        return JSON.parse(result.data) as StateDeltaApplyReport;
+    } catch (error) {
+        console.error('Apply state delta error:', error);
         return null;
     }
 }
