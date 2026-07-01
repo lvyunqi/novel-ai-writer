@@ -99,6 +99,38 @@ export interface ChapterContextPreview {
     timelines?: Array<Record<string, unknown>>;
 }
 
+export type QualityStatus = 'pass' | 'warning' | 'blocked';
+export type QualitySeverity = 'warning' | 'blocked';
+
+export interface QualityIssue {
+    code: string;
+    severity: QualitySeverity;
+    message: string;
+    evidence?: string;
+    suggested_action?: string;
+}
+
+export interface QualityMetrics {
+    char_count: number;
+    non_whitespace_chars: number;
+    paragraph_count: number;
+    story_tag_state: string;
+    repeated_paragraphs: number;
+    repeated_phrases: number;
+    engineering_leak_count: number;
+    markdown_leak_count: number;
+    target_words?: number;
+}
+
+export interface QualityReport {
+    version: number;
+    status: QualityStatus;
+    issues: QualityIssue[];
+    metrics: QualityMetrics;
+    suggested_actions: string[];
+    story_text?: string;
+}
+
 /** 读取项目配置 YAML */
 export async function readConfig(projectPath: string): Promise<GenericResult> {
     try {
@@ -167,6 +199,30 @@ export async function previewChapterContext(
         return JSON.parse(result.data) as ChapterContextPreview;
     } catch (error) {
         console.error('Preview chapter context error:', error);
+        return null;
+    }
+}
+
+/** 检查写作输出是否存在截断、空白、复读或工程提示泄漏 */
+export async function checkWriteQuality(
+    content: string,
+    rawContent?: string,
+    targetWords?: number,
+    expectStoryTags?: boolean,
+    finishReason?: string
+): Promise<QualityReport | null> {
+    try {
+        const result = await invoke<GenericResult>('check_write_quality', {
+            content,
+            rawContent,
+            targetWords,
+            expectStoryTags,
+            finishReason,
+        });
+        if (!result.success || !result.data) return null;
+        return JSON.parse(result.data) as QualityReport;
+    } catch (error) {
+        console.error('Check write quality error:', error);
         return null;
     }
 }

@@ -1,11 +1,11 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, FileText, StopCircle, Brain, X } from 'lucide-react';
+import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, FileText, StopCircle, Brain, X, ShieldCheck, AlertTriangle } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
-import { listSkills, previewChapterContext, type ChapterContextPreview, type SkillMeta } from '../lib/api';
+import { checkWriteQuality, listSkills, previewChapterContext, type ChapterContextPreview, type QualityReport, type SkillMeta } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 
 // 借用大纲页面的类型定义，也可将其抽取为公共类型
@@ -55,6 +55,10 @@ export function Write() {
     const [contextPreview, setContextPreview] = useState<ChapterContextPreview | null>(null);
     const [isLoadingContextPreview, setIsLoadingContextPreview] = useState(false);
     const [contextPreviewError, setContextPreviewError] = useState('');
+    const [qualityReport, setQualityReport] = useState<QualityReport | null>(null);
+    const [isCheckingQuality, setIsCheckingQuality] = useState(false);
+    const [qualityError, setQualityError] = useState('');
+    const [isQualityStale, setIsQualityStale] = useState(false);
 
     // 自动保存 + dirty 标记
     const [isDirty, setIsDirty] = useState(false);
@@ -88,19 +92,82 @@ export function Write() {
         }
     }, [projectPath]);
 
+    const getSelectedChapterIndex = useCallback(() => {
+        if (!selectedChapter) return undefined;
+        const currentVol = outline.find(v => v.id === selectedChapter.volId);
+        const chaptersInVol = currentVol?.children?.filter(c => c.level === 2) || [];
+        const index = chaptersInVol.findIndex(c => c.id === selectedChapter.chapId) + 1;
+        return index > 0 ? index : undefined;
+    }, [outline, selectedChapter]);
+
+    const getQualityTargetWords = useCallback(() => {
+        const target = contextPreview?.chapter_contract?.target_words;
+        return typeof target === 'number' && Number.isFinite(target) && target > 0 ? target : undefined;
+    }, [contextPreview]);
+
+    const runQualityCheck = useCallback(async (options?: {
+        content?: string;
+        rawContent?: string;
+        expectStoryTags?: boolean;
+        finishReason?: string;
+        applyRecoveredStory?: boolean;
+    }) => {
+        if (!selectedChapter) return null;
+        setIsCheckingQuality(true);
+        setQualityError('');
+        try {
+            const report = await checkWriteQuality(
+                options?.content ?? content,
+                options?.rawContent,
+                getQualityTargetWords(),
+                options?.expectStoryTags ?? false,
+                options?.finishReason
+            );
+            if (!report) {
+                setQualityError('质检报告生成失败');
+                return null;
+            }
+            setQualityReport(report);
+            setIsQualityStale(false);
+
+            // 生成流没有捕获到 <story> 时，用后端兜底正文回填，避免编辑器空白。
+            if (options?.applyRecoveredStory && report.story_text && report.story_text.trim()) {
+                const recovered = report.story_text.trim();
+                if (recovered !== content.trim()) {
+                    setContent(recovered);
+                    setIsDirty(true);
+                }
+            }
+
+            if (report.status === 'blocked') {
+                showToast('质检发现阻断项，本章不会自动写入长期记忆', 'warning');
+            }
+            return report;
+        } catch (error) {
+            setQualityError(String(error));
+            return null;
+        } finally {
+            setIsCheckingQuality(false);
+        }
+    }, [content, getQualityTargetWords, selectedChapter]);
+
     // 内容变更处理：标记 dirty + 重置自动保存计时器
     const handleContentChange = useCallback((newContent: string) => {
         setContent(newContent);
         if (newContent !== savedContentRef.current) {
             setIsDirty(true);
         }
+        if (qualityReport) {
+            setIsQualityStale(true);
+        }
+        setQualityError('');
         // 重置自动保存计时器
         if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
         autoSaveTimerRef.current = setTimeout(() => {
             // 触发自动保存
             setAutoSaveStatus('saving');
         }, 30000); // 30秒无操作自动保存
-    }, []);
+    }, [qualityReport]);
 
     // 自动保存执行
     useEffect(() => {
@@ -177,6 +244,9 @@ export function Write() {
         setLocalCustomReqs(chap.custom_requirements || '');
         setContextPreview(null);
         setContextPreviewError('');
+        setQualityReport(null);
+        setQualityError('');
+        setIsQualityStale(false);
         setIsDirty(false);
         if (!projectPath) return;
 
@@ -236,6 +306,10 @@ export function Write() {
             const volTitle = selectedChapter.volTitle;
             const filename = `${chap.title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
             const volname = volTitle.replace(/[\\/:*?"<>|]/g, '_');
+            const latestQuality = (!qualityReport || isQualityStale)
+                ? await runQualityCheck({ content, expectStoryTags: false })
+                : qualityReport;
+            const canExtractKnowledge = latestQuality?.status !== 'blocked';
 
             await invoke('save_chapter', {
                 projectPath,
@@ -246,10 +320,19 @@ export function Write() {
 
             savedContentRef.current = content;
             setIsDirty(false);
-            showToast('章节已保存，正在提取知识...', 'success');
+            showToast(
+                canExtractKnowledge
+                    ? '章节已保存，正在提取知识...'
+                    : '章节已保存，但质检存在阻断项，已跳过知识提取',
+                canExtractKnowledge ? 'success' : 'warning'
+            );
 
             // 更新大纲中章节状态为"已完成"
             await updateChapterStatus(chap, 'completed');
+
+            if (!canExtractKnowledge) {
+                return;
+            }
 
             // 手动保存后触发自动化知识提取（自动保存不会触发此流程）
             setIsExtracting(true);
@@ -311,9 +394,7 @@ export function Write() {
 
     const handlePreviewContext = useCallback(async () => {
         if (!projectPath || !selectedChapter) return;
-        const currentVol = outline.find(v => v.id === selectedChapter.volId);
-        const chaptersInVol = currentVol?.children?.filter(c => c.level === 2) || [];
-        const chapIndex = chaptersInVol.findIndex(c => c.id === selectedChapter.chapId) + 1;
+        const chapIndex = getSelectedChapterIndex();
         setIsLoadingContextPreview(true);
         setContextPreviewError('');
         try {
@@ -321,7 +402,7 @@ export function Write() {
                 projectPath,
                 selectedChapter.volTitle,
                 selectedChapter.node.title,
-                chapIndex > 0 ? chapIndex : undefined,
+                chapIndex,
                 selectedChapter.node.characters_involved || [],
                 llmLongContextEnabled
             );
@@ -337,7 +418,7 @@ export function Write() {
         } finally {
             setIsLoadingContextPreview(false);
         }
-    }, [projectPath, selectedChapter, outline, llmLongContextEnabled]);
+    }, [projectPath, selectedChapter, getSelectedChapterIndex, llmLongContextEnabled]);
 
     const handleGenerateArcSummary = async () => {
         if (!selectedChapter || !projectPath) return;
@@ -403,6 +484,9 @@ export function Write() {
         setIsGenerating(true);
         setContent(''); // 清空准备写入
         setAgentActions([]); // 清空思考日志
+        setQualityReport(null);
+        setQualityError('');
+        setIsQualityStale(false);
 
         // 更新大纲中章节状态为"进行中"
         await updateChapterStatus(selectedChapter.node, 'in_progress');
@@ -513,7 +597,7 @@ ${localCustomReqs.trim() ? `## ⚠️ 本章特别要求（最高优先级，必
             });
 
             // 触发 AI Agent 带有自主思考和查阅能力的流式生成
-            await invoke('agent_write', {
+            const result = await invoke<any>('agent_write', {
                 projectPath,
                 endpoint: fallbackEndpoint,
                 apiKey: llmApiKey || '',
@@ -573,12 +657,39 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                 skillIds: activeSkillIds.length > 0 ? activeSkillIds : null
             });
 
+            if (result?.success && typeof result.data === 'string') {
+                await runQualityCheck({
+                    content: '',
+                    rawContent: result.data,
+                    expectStoryTags: true,
+                    finishReason: 'ok',
+                    applyRecoveredStory: true,
+                });
+            } else if (result?.error) {
+                setQualityError(`生成失败，未运行质检：${result.error}`);
+            }
+
         } catch (err) {
             console.error('生成失败', err);
             setIsGenerating(false);
             setContent(prev => prev + '\n\n[AI 生成发生错误: ' + err + ']');
         }
     };
+
+    const qualityStatusText = qualityReport?.status === 'pass'
+        ? '质检通过'
+        : qualityReport?.status === 'warning'
+            ? '质检提醒'
+            : qualityReport?.status === 'blocked'
+                ? '质检阻断'
+                : '未质检';
+    const qualityStatusClass = qualityReport?.status === 'pass'
+        ? 'text-green-500 bg-green-500/10 border-green-500/20'
+        : qualityReport?.status === 'warning'
+            ? 'text-amber-500 bg-amber-500/10 border-amber-500/20'
+            : qualityReport?.status === 'blocked'
+                ? 'text-red-500 bg-red-500/10 border-red-500/20'
+                : 'text-muted-foreground bg-muted/30 border-border/50';
 
     return (
         <div className="h-full flex overflow-hidden w-full relative">
@@ -665,6 +776,11 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                         {isDirty && <span className="text-xs ml-2 text-amber-500 font-medium">未保存</span>}
                         {autoSaveStatus === 'saved' && <span className="text-xs ml-2 text-green-500 font-medium">已自动保存（手动保存以更新知识库）</span>}
                         {autoSaveStatus === 'saving' && <span className="text-xs ml-2 text-primary font-medium animate-pulse">自动保存中...</span>}
+                        {qualityReport && (
+                            <span className={`text-xs ml-2 px-2 py-0.5 rounded-md border font-medium ${qualityStatusClass}`}>
+                                {qualityStatusText}{isQualityStale ? ' · 已过期' : ''}
+                            </span>
+                        )}
                     </div>
                     <div className="flex items-center space-x-2">
                         <button onClick={() => setIsSidebarOpen(!isSidebarOpen)} className="p-2 hover:bg-muted/50 rounded-lg transition-colors text-muted-foreground" title="切换右侧 AI 助手面板">
@@ -958,6 +1074,88 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                         </div>
                                     ) : (
                                         <p className="text-xs text-muted-foreground">生成前可先刷新上下文，检查本章契约、前文承接、缺口和预算。</p>
+                                    )}
+                                </div>
+
+                                <div className="space-y-2 pt-4 border-t border-border/50">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <h4 className="font-bold text-foreground text-xs flex items-center">
+                                            <ShieldCheck className="w-3 h-3 mr-1 text-green-500" />
+                                            质检报告
+                                        </h4>
+                                        <button
+                                            onClick={() => runQualityCheck({ content, expectStoryTags: false })}
+                                            disabled={isCheckingQuality || !content.trim()}
+                                            className="flex items-center px-2 py-1 bg-primary/10 text-primary rounded-md hover:bg-primary/20 transition-colors text-[11px] font-medium disabled:opacity-50"
+                                        >
+                                            <RefreshCw className={`w-3 h-3 mr-1 ${isCheckingQuality ? 'animate-spin' : ''}`} />
+                                            重新质检
+                                        </button>
+                                    </div>
+                                    {qualityError && (
+                                        <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg p-2">
+                                            {qualityError}
+                                        </div>
+                                    )}
+                                    {qualityReport ? (
+                                        <div className="space-y-2">
+                                            <div className={`rounded-lg border p-3 space-y-2 ${qualityStatusClass}`}>
+                                                <div className="flex items-center justify-between">
+                                                    <div className="text-xs font-semibold">{qualityStatusText}</div>
+                                                    {isQualityStale && (
+                                                        <span className="text-[10px] opacity-80">内容已修改</span>
+                                                    )}
+                                                </div>
+                                                <div className="grid grid-cols-3 gap-2 text-[11px]">
+                                                    <div>
+                                                        <div className="opacity-70">有效字数</div>
+                                                        <div className="font-semibold">{qualityReport.metrics.non_whitespace_chars}</div>
+                                                    </div>
+                                                    <div>
+                                                        <div className="opacity-70">段落</div>
+                                                        <div className="font-semibold">{qualityReport.metrics.paragraph_count}</div>
+                                                    </div>
+                                                    <div>
+                                                        <div className="opacity-70">标签</div>
+                                                        <div className="font-semibold">{qualityReport.metrics.story_tag_state}</div>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                            {qualityReport.issues.length > 0 ? (
+                                                <div className="space-y-2">
+                                                    {qualityReport.issues.slice(0, 6).map((issue, idx) => (
+                                                        <div
+                                                            key={`${issue.code}-${idx}`}
+                                                            className={`rounded-lg border p-3 ${issue.severity === 'blocked' ? 'border-red-500/20 bg-red-500/10' : 'border-amber-500/20 bg-amber-500/10'}`}
+                                                        >
+                                                            <div className={`flex items-center text-xs font-semibold ${issue.severity === 'blocked' ? 'text-red-500' : 'text-amber-500'}`}>
+                                                                <AlertTriangle className="w-3 h-3 mr-1" />
+                                                                {issue.severity === 'blocked' ? '阻断' : '提醒'} · {issue.code}
+                                                            </div>
+                                                            <p className="text-xs text-foreground/80 leading-relaxed mt-1">{issue.message}</p>
+                                                            {issue.evidence && (
+                                                                <p className="text-[11px] text-muted-foreground leading-relaxed mt-1 break-words">
+                                                                    {issue.evidence}
+                                                                </p>
+                                                            )}
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            ) : (
+                                                <p className="text-xs text-green-500 bg-green-500/10 border border-green-500/20 rounded-lg p-2">
+                                                    没有发现空白、截断、复读或工程提示泄漏。
+                                                </p>
+                                            )}
+                                            {qualityReport.status === 'blocked' && (
+                                                <p className="text-[11px] text-red-500 bg-red-500/10 border border-red-500/20 rounded-lg p-2">
+                                                    阻断项不会阻止手动保存，但会阻止自动知识提取，避免污染长期记忆。
+                                                </p>
+                                            )}
+                                        </div>
+                                    ) : (
+                                        <p className="text-xs text-muted-foreground">
+                                            生成完成后会自动质检；也可以在编辑正文后手动重新质检。
+                                        </p>
                                     )}
                                 </div>
 

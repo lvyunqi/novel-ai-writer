@@ -25,6 +25,7 @@ pub fn run() {
             commands::chapter::read_chapter,
             commands::chapter::save_chapter,
             commands::agent_context::preview_chapter_context,
+            commands::write_quality::check_write_quality,
             commands::knowledge::list_knowledge_entries,
             commands::knowledge::search_knowledge,
             commands::knowledge::add_knowledge_entry,

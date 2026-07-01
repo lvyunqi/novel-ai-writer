@@ -2,6 +2,7 @@ pub mod common;
 pub mod project;
 pub mod llm_shared;
 pub mod agent_context;
+pub mod write_quality;
 pub mod llm;
 pub mod config;
 pub mod stats;
