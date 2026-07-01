@@ -149,6 +149,12 @@ export interface StateDeltaCandidate {
     source_chapter: string;
     evidence: string;
     confidence: number;
+    validation_status: 'valid' | 'warning' | 'blocked';
+    validation_issues: Array<{
+        code: string;
+        severity: 'warning' | 'blocked';
+        message: string;
+    }>;
 }
 
 export interface StateDeltaReport {
@@ -156,6 +162,9 @@ export interface StateDeltaReport {
     chapter_ref: string;
     candidates: StateDeltaCandidate[];
     warnings: string[];
+    blocked_count: number;
+    warning_count: number;
+    valid_count: number;
     raw_model_text: string;
 }
 

@@ -9,6 +9,28 @@ use super::llm_shared::{
     normalize_chat_url, LlmDebugConfig, LlmProxyConfig, DEFAULT_LLM_MAX_TOKENS,
 };
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DeltaValidationStatus {
+    Valid,
+    Warning,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DeltaIssueSeverity {
+    Warning,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeltaValidationIssue {
+    pub code: String,
+    pub severity: DeltaIssueSeverity,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateDeltaCandidate {
     pub category: String,
@@ -25,6 +47,10 @@ pub struct StateDeltaCandidate {
     pub evidence: String,
     #[serde(default)]
     pub confidence: f32,
+    #[serde(default = "default_validation_status")]
+    pub validation_status: DeltaValidationStatus,
+    #[serde(default)]
+    pub validation_issues: Vec<DeltaValidationIssue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,11 +59,51 @@ pub struct StateDeltaReport {
     pub chapter_ref: String,
     pub candidates: Vec<StateDeltaCandidate>,
     pub warnings: Vec<String>,
+    pub blocked_count: usize,
+    pub warning_count: usize,
+    pub valid_count: usize,
     pub raw_model_text: String,
+}
+
+fn default_validation_status() -> DeltaValidationStatus {
+    DeltaValidationStatus::Valid
 }
 
 fn truncate_chars(input: &str, limit: usize) -> String {
     input.chars().take(limit).collect()
+}
+
+fn allowed_categories() -> &'static [&'static str] {
+    &[
+        "character",
+        "relationship",
+        "location",
+        "item",
+        "plot_thread",
+        "timeline",
+        "faction",
+    ]
+}
+
+fn allowed_change_types() -> &'static [&'static str] {
+    &[
+        "created",
+        "updated",
+        "moved",
+        "revealed",
+        "planted",
+        "advanced",
+        "resolved",
+        "regressed",
+    ]
+}
+
+fn make_delta_issue(code: &str, severity: DeltaIssueSeverity, message: &str) -> DeltaValidationIssue {
+    DeltaValidationIssue {
+        code: code.to_string(),
+        severity,
+        message: message.to_string(),
+    }
 }
 
 fn build_existing_state_context(project_path: &str) -> String {
@@ -80,7 +146,7 @@ fn build_existing_state_context(project_path: &str) -> String {
     lines.join("\n")
 }
 
-fn normalize_candidate(mut candidate: StateDeltaCandidate, chapter_ref: &str) -> Option<StateDeltaCandidate> {
+fn normalize_candidate(mut candidate: StateDeltaCandidate, chapter_ref: &str) -> StateDeltaCandidate {
     candidate.category = candidate.category.trim().to_string();
     candidate.name = candidate.name.trim().to_string();
     candidate.change_type = candidate.change_type.trim().to_string();
@@ -93,17 +159,134 @@ fn normalize_candidate(mut candidate: StateDeltaCandidate, chapter_ref: &str) ->
         candidate.confidence = 0.5;
     }
     candidate.confidence = candidate.confidence.clamp(0.0, 1.0);
+    candidate.validation_status = DeltaValidationStatus::Valid;
+    candidate.validation_issues.clear();
+    candidate
+}
 
-    if candidate.category.is_empty()
-        || candidate.name.is_empty()
-        || candidate.change_type.is_empty()
-        || candidate.summary.is_empty()
-        || candidate.evidence.is_empty()
-    {
-        return None;
+fn validate_candidate(candidate: &mut StateDeltaCandidate, chapter_ref: &str) {
+    if candidate.category.is_empty() {
+        candidate.validation_issues.push(make_delta_issue(
+            "missing_category",
+            DeltaIssueSeverity::Blocked,
+            "候选变化缺少 category。",
+        ));
+    } else if !allowed_categories().contains(&candidate.category.as_str()) {
+        candidate.validation_issues.push(make_delta_issue(
+            "unknown_category",
+            DeltaIssueSeverity::Blocked,
+            "候选变化 category 不在允许列表中。",
+        ));
     }
 
-    Some(candidate)
+    if candidate.change_type.is_empty() {
+        candidate.validation_issues.push(make_delta_issue(
+            "missing_change_type",
+            DeltaIssueSeverity::Blocked,
+            "候选变化缺少 change_type。",
+        ));
+    } else if !allowed_change_types().contains(&candidate.change_type.as_str()) {
+        candidate.validation_issues.push(make_delta_issue(
+            "unknown_change_type",
+            DeltaIssueSeverity::Blocked,
+            "候选变化 change_type 不在允许列表中。",
+        ));
+    }
+
+    if candidate.name.is_empty() {
+        candidate.validation_issues.push(make_delta_issue(
+            "missing_name",
+            DeltaIssueSeverity::Blocked,
+            "候选变化缺少实体或事件名。",
+        ));
+    }
+    if candidate.summary.is_empty() {
+        candidate.validation_issues.push(make_delta_issue(
+            "missing_summary",
+            DeltaIssueSeverity::Blocked,
+            "候选变化缺少摘要。",
+        ));
+    }
+    if candidate.source_chapter.trim().is_empty() {
+        candidate.validation_issues.push(make_delta_issue(
+            "missing_source_chapter",
+            DeltaIssueSeverity::Blocked,
+            "候选变化缺少来源章节。",
+        ));
+    } else if candidate.source_chapter != chapter_ref {
+        candidate.validation_issues.push(make_delta_issue(
+            "source_chapter_mismatch",
+            DeltaIssueSeverity::Warning,
+            "候选变化来源章节与当前章节不一致。",
+        ));
+    }
+    if candidate.evidence.chars().count() < 4 {
+        candidate.validation_issues.push(make_delta_issue(
+            "missing_evidence",
+            DeltaIssueSeverity::Blocked,
+            "候选变化缺少有效原文证据。",
+        ));
+    }
+    if candidate.confidence < 0.35 {
+        candidate.validation_issues.push(make_delta_issue(
+            "low_confidence",
+            DeltaIssueSeverity::Warning,
+            "候选变化置信度偏低，需人工确认。",
+        ));
+    }
+
+    candidate.validation_status = if candidate
+        .validation_issues
+        .iter()
+        .any(|issue| issue.severity == DeltaIssueSeverity::Blocked)
+    {
+        DeltaValidationStatus::Blocked
+    } else if candidate.validation_issues.is_empty() {
+        DeltaValidationStatus::Valid
+    } else {
+        DeltaValidationStatus::Warning
+    };
+}
+
+fn mark_duplicate_candidates(candidates: &mut [StateDeltaCandidate]) {
+    use std::collections::HashMap;
+
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for idx in 0..candidates.len() {
+        let key = format!(
+            "{}::{}::{}::{}",
+            candidates[idx].category,
+            candidates[idx].name,
+            candidates[idx].change_type,
+            candidates[idx].summary
+        )
+        .to_lowercase();
+        if let Some(first_idx) = seen.get(&key).copied() {
+            candidates[idx].validation_issues.push(make_delta_issue(
+                "duplicate_candidate",
+                DeltaIssueSeverity::Warning,
+                "候选变化疑似重复。",
+            ));
+            candidates[first_idx].validation_issues.push(make_delta_issue(
+                "duplicate_candidate",
+                DeltaIssueSeverity::Warning,
+                "候选变化疑似重复。",
+            ));
+        } else {
+            seen.insert(key, idx);
+        }
+    }
+
+    for candidate in candidates {
+        if candidate.validation_status != DeltaValidationStatus::Blocked
+            && candidate
+                .validation_issues
+                .iter()
+                .any(|issue| issue.severity == DeltaIssueSeverity::Warning)
+        {
+            candidate.validation_status = DeltaValidationStatus::Warning;
+        }
+    }
 }
 
 fn parse_state_delta_report(raw: &str, chapter_ref: &str) -> StateDeltaReport {
@@ -123,11 +306,9 @@ fn parse_state_delta_report(raw: &str, chapter_ref: &str) -> StateDeltaReport {
                 for item in items {
                     match serde_json::from_value::<StateDeltaCandidate>(item.clone()) {
                         Ok(candidate) => {
-                            if let Some(candidate) = normalize_candidate(candidate, chapter_ref) {
-                                candidates.push(candidate);
-                            } else {
-                                warnings.push("跳过缺少 category/name/summary/evidence 的候选变化。".to_string());
-                            }
+                            let mut candidate = normalize_candidate(candidate, chapter_ref);
+                            validate_candidate(&mut candidate, chapter_ref);
+                            candidates.push(candidate);
                         }
                         Err(err) => warnings.push(format!("跳过无法解析的候选变化: {}", err)),
                     }
@@ -147,11 +328,28 @@ fn parse_state_delta_report(raw: &str, chapter_ref: &str) -> StateDeltaReport {
         Err(err) => warnings.push(format!("模型输出不是合法 JSON: {}", err)),
     }
 
+    mark_duplicate_candidates(&mut candidates);
+    let blocked_count = candidates
+        .iter()
+        .filter(|candidate| candidate.validation_status == DeltaValidationStatus::Blocked)
+        .count();
+    let warning_count = candidates
+        .iter()
+        .filter(|candidate| candidate.validation_status == DeltaValidationStatus::Warning)
+        .count();
+    let valid_count = candidates
+        .iter()
+        .filter(|candidate| candidate.validation_status == DeltaValidationStatus::Valid)
+        .count();
+
     StateDeltaReport {
         version: 1,
         chapter_ref: chapter_ref.to_string(),
         candidates,
         warnings,
+        blocked_count,
+        warning_count,
+        valid_count,
         raw_model_text: raw.to_string(),
     }
 }
@@ -375,8 +573,60 @@ mod tests {
 
         let report = parse_state_delta_report(raw, "第一卷 - 第一章");
         assert_eq!(report.version, 1);
-        assert_eq!(report.candidates.len(), 1);
+        assert_eq!(report.candidates.len(), 2);
         assert_eq!(report.candidates[0].source_chapter, "第一卷 - 第一章");
-        assert_eq!(report.warnings.len(), 2);
+        assert_eq!(report.valid_count, 1);
+        assert_eq!(report.blocked_count, 1);
+        assert_eq!(report.warnings.len(), 1);
+        assert_eq!(report.candidates[1].validation_status, DeltaValidationStatus::Blocked);
+    }
+
+    #[test]
+    fn marks_duplicate_and_unknown_delta_candidates() {
+        let raw = r#"{
+          "candidates": [
+            {
+              "category": "magic",
+              "name": "铜符",
+              "change_type": "invented",
+              "summary": "铜符突然升级",
+              "source_chapter": "第一卷 - 第一章",
+              "evidence": "铜符发亮",
+              "confidence": 0.2
+            },
+            {
+              "category": "item",
+              "name": "铜符",
+              "change_type": "updated",
+              "summary": "铜符发亮",
+              "source_chapter": "第一卷 - 第一章",
+              "evidence": "铜符发亮",
+              "confidence": 0.8
+            },
+            {
+              "category": "item",
+              "name": "铜符",
+              "change_type": "updated",
+              "summary": "铜符发亮",
+              "source_chapter": "第一卷 - 第一章",
+              "evidence": "铜符发亮",
+              "confidence": 0.8
+            }
+          ],
+          "warnings": []
+        }"#;
+
+        let report = parse_state_delta_report(raw, "第一卷 - 第一章");
+        assert_eq!(report.candidates.len(), 3);
+        assert_eq!(report.blocked_count, 1);
+        assert_eq!(report.warning_count, 2);
+        assert!(report.candidates[0]
+            .validation_issues
+            .iter()
+            .any(|issue| issue.code == "unknown_category"));
+        assert!(report.candidates[1]
+            .validation_issues
+            .iter()
+            .any(|issue| issue.code == "duplicate_candidate"));
     }
 }

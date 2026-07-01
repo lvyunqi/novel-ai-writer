@@ -1307,7 +1307,10 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                     {stateDeltaReport && (
                                         <div className="space-y-2">
                                             <div className="rounded-lg border border-indigo-500/20 bg-indigo-500/10 p-3 text-xs text-indigo-300">
-                                                {stateDeltaReport.chapter_ref} · {stateDeltaReport.candidates.length} 条候选
+                                                <div className="font-medium">{stateDeltaReport.chapter_ref}</div>
+                                                <div className="mt-1 text-[11px] text-indigo-300/80">
+                                                    {stateDeltaReport.candidates.length} 条候选 · 可用 {stateDeltaReport.valid_count} · 提醒 {stateDeltaReport.warning_count} · 阻断 {stateDeltaReport.blocked_count}
+                                                </div>
                                             </div>
                                             {stateDeltaReport.warnings.length > 0 && (
                                                 <div className="rounded-lg border border-amber-500/20 bg-amber-500/10 p-3 space-y-1">
@@ -1320,9 +1323,17 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                             )}
                                             <div className="space-y-2">
                                                 {stateDeltaReport.candidates.slice(0, 6).map((candidate, idx) => (
-                                                    <div key={`${candidate.category}-${candidate.name}-${idx}`} className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                                                    <div
+                                                        key={`${candidate.category}-${candidate.name}-${idx}`}
+                                                        className={`rounded-lg border p-3 ${candidate.validation_status === 'blocked'
+                                                            ? 'border-red-500/20 bg-red-500/10'
+                                                            : candidate.validation_status === 'warning'
+                                                                ? 'border-amber-500/20 bg-amber-500/10'
+                                                                : 'border-border/50 bg-muted/20'
+                                                            }`}
+                                                    >
                                                         <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                                                            <span>{candidate.category} · {candidate.change_type}</span>
+                                                            <span>{candidate.category} · {candidate.change_type} · {candidate.validation_status}</span>
                                                             <span>{Math.round(candidate.confidence * 100)}%</span>
                                                         </div>
                                                         <div className="text-xs font-semibold text-foreground mt-1">{candidate.name}</div>
@@ -1331,6 +1342,15 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                                             <p className="text-[11px] text-foreground/70 leading-relaxed mt-2 border-l-2 border-indigo-500/30 pl-2">
                                                                 {candidate.evidence}
                                                             </p>
+                                                        )}
+                                                        {candidate.validation_issues.length > 0 && (
+                                                            <div className="mt-2 space-y-1">
+                                                                {candidate.validation_issues.slice(0, 3).map((issue, issueIdx) => (
+                                                                    <div key={`${issue.code}-${issueIdx}`} className={`text-[11px] leading-relaxed ${issue.severity === 'blocked' ? 'text-red-500' : 'text-amber-500'}`}>
+                                                                        {issue.code}: {issue.message}
+                                                                    </div>
+                                                                ))}
+                                                            </div>
                                                         )}
                                                     </div>
                                                 ))}
