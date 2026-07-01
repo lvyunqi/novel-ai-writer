@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use tauri::Manager;
 
 use super::common::GenericResult;
-use super::llm_shared::{build_chat_completion_body, normalize_chat_url};
+use super::llm_shared::{build_chat_completion_body, build_http_client, normalize_chat_url, LlmProxyConfig};
 
 // ============================================================
 // Data Models
@@ -1236,7 +1236,12 @@ fn models_dev_mutex() -> &'static tokio::sync::Mutex<Option<(std::time::Instant,
 /// Query model context window from models.dev API.
 /// Returns { context: number, output: number, model_name: string, provider: string } or error.
 #[tauri::command]
-pub async fn query_model_context(model: String) -> Result<serde_json::Value, String> {
+pub async fn query_model_context(
+    model: String,
+    proxy_enabled: Option<bool>,
+    proxy_url: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     // Fetch with 15-min cache
     let data = {
         let mut guard = models_dev_mutex().lock().await;
@@ -1245,12 +1250,12 @@ pub async fn query_model_context(model: String) -> Result<serde_json::Value, Str
             if now.duration_since(ts).as_secs() < 900 {
                 cached.clone()
             } else {
-                let fetched = fetch_models_dev().await?;
+                let fetched = fetch_models_dev(&proxy_config).await?;
                 *guard = Some((now, fetched.clone()));
                 fetched
             }
         } else {
-            let fetched = fetch_models_dev().await?;
+            let fetched = fetch_models_dev(&proxy_config).await?;
             *guard = Some((now, fetched.clone()));
             fetched
         }
@@ -1303,11 +1308,8 @@ fn build_model_info(provider: &str, model_id: &str, data: &serde_json::Value) ->
     })
 }
 
-async fn fetch_models_dev() -> Result<serde_json::Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("创建HTTP客户端失败: {}", e))?;
+async fn fetch_models_dev(proxy_config: &LlmProxyConfig) -> Result<serde_json::Value, String> {
+    let client = build_http_client(Some(std::time::Duration::from_secs(15)), proxy_config)?;
     let resp = client.get("https://models.dev/api.json")
         .send().await
         .map_err(|e| format!("请求 models.dev 失败: {}", e))?;
@@ -1346,7 +1348,10 @@ pub async fn start_skill_analysis(
     api_key: String,
     model: String,
     context_length: Option<usize>,  // model context window in tokens (from models.dev)
+    proxy_enabled: Option<bool>,
+    proxy_url: Option<String>,
 ) -> Result<GenericResult, String> {
+    let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     let skill_dir = get_skill_dir(&app, &skill_id)?;
     let mut meta = read_skill_meta(&skill_dir)?;
 
@@ -1535,6 +1540,7 @@ pub async fn start_skill_analysis(
         .filter(|r| completed_batches.contains(&r.batch_index))
         .collect();
     let results: Arc<Mutex<Vec<BatchAnalysisResult>>> = Arc::new(Mutex::new(cached_for_results));
+    let proxy_config_clone = proxy_config.clone();
 
     tokio::spawn(async move {
         let all_cached = work_queue.lock().await.is_empty();
@@ -1547,7 +1553,7 @@ pub async fn start_skill_analysis(
 
         let api_url = normalize_chat_url(&endpoint);
         // Use streaming client (no global timeout — streaming can take a long time)
-        let client = match super::llm_shared::build_streaming_client() {
+        let client = match super::llm_shared::build_streaming_client(&proxy_config_clone) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("[skill_analysis] Failed to build client: {}", e);

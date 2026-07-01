@@ -67,7 +67,7 @@ const INSPIRATION_SYSTEM_PROMPT = `你是一个知识渊博、富有创造力的
 你的目标是成为作者大脑的延伸，不仅提供答案，更要激发灵感。`;
 
 export function Inspiration() {
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, setLlmModel } = useAppStore()
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, setLlmModel } = useAppStore()
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint)
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint)
     const [sessions, setSessions] = useState<InspirationSession[]>([])
@@ -178,7 +178,7 @@ export function Inspiration() {
         if (!fallbackEndpoint || !llmApiKey) return
         setIsFetchingModels(true)
         try {
-            const res = await invoke<any>('fetch_models', { endpoint: fallbackEndpoint, apiKey: llmApiKey })
+            const res = await invoke<any>('fetch_models', { endpoint: fallbackEndpoint, apiKey: llmApiKey, proxyEnabled: llmProxyEnabled, proxyUrl: llmProxyUrl })
             if (res && res.models) {
                 setAvailableModels(res.models)
                 if (!llmModel && res.models.length > 0) {
@@ -194,7 +194,7 @@ export function Inspiration() {
 
     useEffect(() => {
         fetchModels()
-    }, [fallbackEndpoint, llmApiKey])
+    }, [fallbackEndpoint, llmApiKey, llmProxyEnabled, llmProxyUrl])
 
     useEffect(() => {
         if (messagesContainerRef.current) {
@@ -256,6 +256,8 @@ export function Inspiration() {
                 endpoint: fallbackEndpoint,
                 apiKey: llmApiKey,
                 model: llmModel || fallbackModel,
+                proxyEnabled: llmProxyEnabled,
+                proxyUrl: llmProxyUrl,
                 messages: [
                     { role: 'system', content: INSPIRATION_SYSTEM_PROMPT },
                     ...newMessages.map(m => {
@@ -299,7 +301,7 @@ export function Inspiration() {
             unlistenAction()
             unlistenDone()
         }
-    }, [input, isStreaming, messages, fallbackEndpoint, llmApiKey, llmModel, fallbackModel, projectPath, sessions, currentSessionId])
+    }, [input, isStreaming, messages, fallbackEndpoint, llmApiKey, llmModel, fallbackModel, llmProxyEnabled, llmProxyUrl, projectPath, sessions, currentSessionId])
 
     return (
         <div className="h-full flex gap-4 overflow-hidden">

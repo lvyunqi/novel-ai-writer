@@ -19,9 +19,14 @@ export interface LoadProjectResult {
  * @param endpoint LLM API 接口地址
  * @param apiKey API 密钥
  */
-export async function fetchModels(endpoint: string, apiKey: string): Promise<FetchModelsResult> {
+export async function fetchModels(
+    endpoint: string,
+    apiKey: string,
+    proxyEnabled?: boolean,
+    proxyUrl?: string
+): Promise<FetchModelsResult> {
     try {
-        return await invoke<FetchModelsResult>('fetch_models', { endpoint, apiKey });
+        return await invoke<FetchModelsResult>('fetch_models', { endpoint, apiKey, proxyEnabled, proxyUrl });
     } catch (error) {
         console.error('Fetch models error:', error);
         return { success: false, models: [], error: String(error) };
@@ -369,10 +374,12 @@ export async function startSkillAnalysis(
     batchSize?: number,
     maxWorkers?: number,
     dimensions?: string[],
-    contextLength?: number
+    contextLength?: number,
+    proxyEnabled?: boolean,
+    proxyUrl?: string
 ): Promise<GenericResult> {
     try {
-        return await invoke<GenericResult>('start_skill_analysis', { skillId, novelId, batchSize, maxWorkers, dimensions, endpoint, apiKey, model, contextLength });
+        return await invoke<GenericResult>('start_skill_analysis', { skillId, novelId, batchSize, maxWorkers, dimensions, endpoint, apiKey, model, contextLength, proxyEnabled, proxyUrl });
     } catch (error) {
         return { success: false, error: String(error) };
     }
@@ -387,9 +394,13 @@ export interface ModelContextInfo {
 }
 
 /** 查询模型上下文窗口信息 (from models.dev) */
-export async function queryModelContext(model: string): Promise<ModelContextInfo | null> {
+export async function queryModelContext(
+    model: string,
+    proxyEnabled?: boolean,
+    proxyUrl?: string
+): Promise<ModelContextInfo | null> {
     try {
-        return await invoke<ModelContextInfo>('query_model_context', { model });
+        return await invoke<ModelContextInfo>('query_model_context', { model, proxyEnabled, proxyUrl });
     } catch (error) {
         console.error('Query model context error:', error);
         return null;

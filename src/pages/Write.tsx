@@ -29,7 +29,7 @@ interface OutlineData {
 }
 
 export function Write() {
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds } = useAppStore();
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
 
@@ -268,7 +268,9 @@ export function Write() {
                     chapterTitle: chap.title,
                     endpoint: fallbackEndpoint,
                     apiKey: llmApiKey,
-                    model: llmModel || fallbackModel
+                    model: llmModel || fallbackModel,
+                    proxyEnabled: llmProxyEnabled,
+                    proxyUrl: llmProxyUrl,
                 });
             } finally {
                 unlistenKb();
@@ -343,6 +345,8 @@ export function Write() {
                 endpoint: fallbackEndpoint,
                 apiKey: llmApiKey || '',
                 model: llmModel || fallbackModel,
+                proxyEnabled: llmProxyEnabled,
+                proxyUrl: llmProxyUrl,
             });
 
             if (result) {
@@ -479,6 +483,8 @@ ${localCustomReqs.trim() ? `## ⚠️ 本章特别要求（最高优先级，必
                 endpoint: fallbackEndpoint,
                 apiKey: llmApiKey || '',
                 model: llmModel || fallbackModel,
+                proxyEnabled: llmProxyEnabled,
+                proxyUrl: llmProxyUrl,
                 systemPrompt: `你是一个顶级网文作家 AI Agent，你拥有以下工具帮助你进行写作：
 
 【可用工具】

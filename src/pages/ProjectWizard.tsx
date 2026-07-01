@@ -64,7 +64,7 @@ JSON 结构如下（请严格遵循此结构，不要增减顶层字段）：
 \`\`\``;
 
 export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
-    const { llmProvider, llmEndpoint, llmApiKey, llmModel, setProjectPath, setActivePanel } = useAppStore();
+    const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, setProjectPath, setActivePanel } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
 
@@ -129,6 +129,8 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
                 endpoint: fallbackEndpoint,
                 apiKey: llmApiKey,
                 model: llmModel || fallbackModel,
+                proxyEnabled: llmProxyEnabled,
+                proxyUrl: llmProxyUrl,
                 messages: [{ role: 'user', content: prompt }],
                 temperature: 0.7,
                 maxTokens: 4096,

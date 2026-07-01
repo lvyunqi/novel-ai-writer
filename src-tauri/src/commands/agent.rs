@@ -7,17 +7,22 @@ use super::common::GenericResult;
 use super::summaries::{read_summary_store, write_summary_store, TieredSummary};
 use super::knowledge::search_knowledge;
 use super::llm_shared::{
-    normalize_chat_url, build_streaming_client, send_streaming_request,
+    normalize_chat_url, build_http_client, build_streaming_client, send_streaming_request,
     build_standard_tools, build_assistant_tool_message, execute_tool,
-    emit_llm_error, build_chat_completion_body, build_tool_result_message,
+    emit_llm_error, build_chat_completion_body, build_tool_result_message, LlmProxyConfig,
 };
 use super::skill::{query_writing_skill_internal, get_writing_style_guide_internal};
 
 // 内部辅助：调用 LLM 获取 JSON（仅用于 generate_tiered_summary 的非流式请求）
-async fn call_llm_json(endpoint: &str, api_key: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+async fn call_llm_json(
+    endpoint: &str,
+    api_key: &str,
+    body: &serde_json::Value,
+    proxy_config: &LlmProxyConfig,
+) -> Result<serde_json::Value, String> {
     let api_url = normalize_chat_url(endpoint);
 
-    let client = reqwest::Client::new();
+    let client = build_http_client(Some(std::time::Duration::from_secs(120)), proxy_config)?;
     let res = client.post(&api_url)
         .header("Authorization", format!("Bearer {}", api_key))
         .json(body)
@@ -46,7 +51,10 @@ pub async fn generate_tiered_summary(
     endpoint: String,
     api_key: String,
     model: String,
+    proxy_enabled: Option<bool>,
+    proxy_url: Option<String>,
 ) -> Result<GenericResult, String> {
+    let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     // 1. 收集素材
     let mut source_content = String::new();
 
@@ -201,7 +209,7 @@ pub async fn generate_tiered_summary(
             ]);
         body["tool_choice"] = serde_json::json!("auto");
 
-        let response_json = match call_llm_json(&endpoint, &api_key, &body).await {
+        let response_json = match call_llm_json(&endpoint, &api_key, &body, &proxy_config).await {
             Ok(json) => json,
             Err(e) => {
                 emit_llm_error(&app, &e);
@@ -295,7 +303,10 @@ pub async fn agent_write(
     max_tokens: Option<u32>,
     _max_tool_rounds: Option<u32>,
     skill_ids: Option<Vec<String>>,
+    proxy_enabled: Option<bool>,
+    proxy_url: Option<String>,
 ) -> Result<GenericResult, String> {
+    let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     let mut messages = vec![
         serde_json::json!({"role": "system", "content": system_prompt}),
         serde_json::json!({"role": "user", "content": user_prompt}),
@@ -344,7 +355,7 @@ pub async fn agent_write(
 
     let api_url = normalize_chat_url(&endpoint);
     eprintln!("[agent_write] 开始，URL={}, model={}, safety_cap={}", api_url, model, safety_cap);
-    let client = build_streaming_client()?;
+    let client = build_streaming_client(&proxy_config)?;
     let mut final_content = String::new();
     let mut round: u32 = 0;
 

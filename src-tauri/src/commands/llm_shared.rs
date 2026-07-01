@@ -18,6 +18,28 @@ pub struct OpenAiCompatibleEndpoint {
     pub models_url: String,
 }
 
+/// LLM HTTP 请求代理配置。
+///
+/// 当前代理配置由前端设置页持久化，并随每次模型请求传入后端；仅影响应用内部
+/// 的模型/API HTTP 请求，不修改系统代理环境。
+#[derive(Debug, Clone)]
+pub struct LlmProxyConfig {
+    pub enabled: bool,
+    pub url: Option<String>,
+}
+
+impl LlmProxyConfig {
+    pub fn new(enabled: Option<bool>, url: Option<String>) -> Self {
+        Self {
+            enabled: enabled.unwrap_or(false),
+            url: url.and_then(|u| {
+                let trimmed = u.trim().to_string();
+                if trimmed.is_empty() { None } else { Some(trimmed) }
+            }),
+        }
+    }
+}
+
 /// 解析 API 错误响应并通过 `llm-error` 事件推送给前端展示
 pub fn emit_llm_error(app: &tauri::AppHandle, raw_error: &str) {
     // 尝试从错误文本中提取 JSON error.message
@@ -103,12 +125,49 @@ pub fn build_chat_completion_body(
     body
 }
 
-/// 创建流式请求 HTTP 客户端（无全局超时，仅靠连接超时保护）
-pub fn build_streaming_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(30))
+/// 根据用户设置为 reqwest 客户端附加代理。
+///
+/// reqwest 支持 `http://`、`https://`、`socks5://` 等 URL；这里保留原始错误，
+/// 便于前端提示代理格式或连接问题。
+fn apply_proxy(
+    builder: reqwest::ClientBuilder,
+    proxy_config: &LlmProxyConfig,
+) -> Result<reqwest::ClientBuilder, String> {
+    if !proxy_config.enabled {
+        return Ok(builder);
+    }
+
+    let proxy_url = proxy_config
+        .url
+        .as_deref()
+        .ok_or_else(|| "已启用代理，但代理地址为空".to_string())?;
+
+    let proxy = reqwest::Proxy::all(proxy_url)
+        .map_err(|e| format!("代理配置无效: {}", e))?;
+    Ok(builder.proxy(proxy))
+}
+
+/// 创建可配置代理的 HTTP 客户端。
+pub fn build_http_client(
+    timeout: Option<std::time::Duration>,
+    proxy_config: &LlmProxyConfig,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30));
+
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
+    }
+
+    let builder = apply_proxy(builder, proxy_config)?;
+    builder
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))
+}
+
+/// 创建流式请求 HTTP 客户端（无全局超时，仅靠连接超时保护）
+pub fn build_streaming_client(proxy_config: &LlmProxyConfig) -> Result<reqwest::Client, String> {
+    build_http_client(None, proxy_config)
 }
 
 /// 发送流式请求并解析 SSE 响应，通过 Tauri 事件逐 token 推送。

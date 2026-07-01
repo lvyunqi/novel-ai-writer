@@ -37,7 +37,7 @@ DIMENSIONS.forEach(d => { dimNameMap[d.id] = d.name; });
 type SkillView = 'list' | 'detail' | 'import' | 'analysis';
 
 export function Skills() {
-    const { llmProvider, llmEndpoint, llmApiKey, llmModel } = useAppStore();
+    const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const effectiveModel = llmModel || fallbackModel;
@@ -202,7 +202,9 @@ export function Skills() {
             selectedSkillId, importResult.novel_id,
             fallbackEndpoint, llmApiKey, effectiveModel,
             importBatchSize, importWorkers, importDimensions,
-            modelContext?.context
+            modelContext?.context,
+            llmProxyEnabled,
+            llmProxyUrl
         );
         if (result.success) {
             setView('analysis');
@@ -227,7 +229,10 @@ export function Skills() {
         }
         const result = await startSkillAnalysis(
             selectedSkillId, novelId,
-            fallbackEndpoint, llmApiKey, effectiveModel
+            fallbackEndpoint, llmApiKey, effectiveModel,
+            undefined, undefined, undefined, undefined,
+            llmProxyEnabled,
+            llmProxyUrl
         );
         if (result.success) {
             setView('analysis');
@@ -263,12 +268,12 @@ export function Skills() {
     useEffect(() => {
         if (importStep === 2 && effectiveModel && !modelContext) {
             setModelContextLoading(true);
-            queryModelContext(effectiveModel).then(info => {
+            queryModelContext(effectiveModel, llmProxyEnabled, llmProxyUrl).then(info => {
                 setModelContext(info);
                 setModelContextLoading(false);
             }).catch(() => setModelContextLoading(false));
         }
-    }, [importStep, effectiveModel, modelContext]);
+    }, [importStep, effectiveModel, modelContext, llmProxyEnabled, llmProxyUrl]);
 
     // Helper: calculate batch char budget from context tokens
     const calcBatchCharBudget = (contextTokens: number) => {

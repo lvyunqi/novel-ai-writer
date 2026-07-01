@@ -18,6 +18,8 @@ export function Settings() {
         llmEndpoint, setLlmEndpoint,
         llmApiKey, setLlmApiKey,
         llmModel, setLlmModel,
+        llmProxyEnabled, setLlmProxyEnabled,
+        llmProxyUrl, setLlmProxyUrl,
     } = useAppStore();
 
     // 本地编辑态
@@ -25,6 +27,8 @@ export function Settings() {
     const [endpoint, setEndpoint] = useState(llmEndpoint);
     const [apiKey, setApiKey] = useState(llmApiKey);
     const [selectedModel, setSelectedModel] = useState(llmModel);
+    const [proxyEnabled, setProxyEnabled] = useState(llmProxyEnabled);
+    const [proxyUrl, setProxyUrl] = useState(llmProxyUrl);
     const [loading, setLoading] = useState(false);
     const [models, setModels] = useState<string[]>([]);
     const [showKey, setShowKey] = useState(false);
@@ -42,7 +46,9 @@ export function Settings() {
         setEndpoint(llmEndpoint);
         setApiKey(llmApiKey);
         setSelectedModel(llmModel);
-    }, [llmProvider, llmEndpoint, llmApiKey, llmModel]);
+        setProxyEnabled(llmProxyEnabled);
+        setProxyUrl(llmProxyUrl);
+    }, [llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl]);
 
     // 自动保存：每次本地编辑态变化后 1.5 秒自动同步到 store
     const scheduleAutoSave = useCallback(() => {
@@ -52,15 +58,17 @@ export function Settings() {
             setLlmEndpoint(endpoint);
             setLlmApiKey(apiKey);
             setLlmModel(selectedModel);
+            setLlmProxyEnabled(proxyEnabled);
+            setLlmProxyUrl(proxyUrl);
             setAutoSaved(true);
             setTimeout(() => setAutoSaved(false), 2500);
         }, 1500);
-    }, [provider, endpoint, apiKey, selectedModel, setLlmProvider, setLlmEndpoint, setLlmApiKey, setLlmModel]);
+    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, setLlmProvider, setLlmEndpoint, setLlmApiKey, setLlmModel, setLlmProxyEnabled, setLlmProxyUrl]);
 
     useEffect(() => {
         scheduleAutoSave();
         return () => { if (autoSaveRef.current) clearTimeout(autoSaveRef.current); };
-    }, [provider, endpoint, apiKey, selectedModel, scheduleAutoSave]);
+    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, scheduleAutoSave]);
 
     const handleProviderChange = (nextProvider: LlmProvider) => {
         const preset = getProviderPreset(nextProvider);
@@ -89,7 +97,7 @@ export function Settings() {
         }
         setLoading(true);
 
-        const result = await fetchModels(endpoint, apiKey);
+        const result = await fetchModels(endpoint, apiKey, proxyEnabled, proxyUrl);
         if (result.success) {
             setModels(result.models);
             showToast(`成功获取 ${result.models.length} 个模型`, 'success');
@@ -109,7 +117,7 @@ export function Settings() {
         }
         setTestStatus('testing');
         try {
-            const result = await fetchModels(endpoint, apiKey);
+            const result = await fetchModels(endpoint, apiKey, proxyEnabled, proxyUrl);
             if (result.success) {
                 setTestStatus('success');
                 showToast('连接成功，API 可用', 'success');
@@ -215,6 +223,41 @@ export function Settings() {
                             自定义兼容端需要支持 OpenAI Chat Completions 协议、Bearer Key、/models 与 SSE 流式响应。
                         </div>
                     )}
+
+                    <div className="space-y-3 rounded-xl border border-border/50 bg-background/30 p-4">
+                        <div className="flex items-center justify-between gap-4">
+                            <div>
+                                <label className="text-sm font-medium text-muted-foreground">模型请求代理</label>
+                                <p className="text-xs text-muted-foreground mt-1">
+                                    仅影响本应用发起的模型、模型列表和模型上下文请求。
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setProxyEnabled(!proxyEnabled)}
+                                className={cn(
+                                    "relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors",
+                                    proxyEnabled ? "bg-primary" : "bg-muted-foreground/30"
+                                )}
+                                title={proxyEnabled ? '关闭代理' : '启用代理'}
+                            >
+                                <span
+                                    className={cn(
+                                        "pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition",
+                                        proxyEnabled ? "translate-x-5" : "translate-x-0"
+                                    )}
+                                />
+                            </button>
+                        </div>
+                        <input
+                            type="text"
+                            value={proxyUrl}
+                            onChange={(e) => setProxyUrl(e.target.value)}
+                            disabled={!proxyEnabled}
+                            placeholder="socks5://127.0.0.1:10808 或 http://127.0.0.1:7890"
+                            className="w-full bg-background border border-border/50 rounded-lg px-4 py-2.5 focus:outline-none focus:ring-2 focus:ring-primary/50 transition-shadow disabled:opacity-50"
+                        />
+                    </div>
 
                     <div className="space-y-2">
                         <div className="flex justify-between items-end">

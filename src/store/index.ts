@@ -62,6 +62,10 @@ interface AppState {
     llmApiKey: string
     /** 默认使用的模型名称 */
     llmModel: string
+    /** 是否为模型请求启用代理 */
+    llmProxyEnabled: boolean
+    /** 模型请求代理地址，支持 http/https/socks5 */
+    llmProxyUrl: string
 
     /** 最近打开的项目路径列表 (最多5个) */
     recentProjects: string[]
@@ -84,6 +88,8 @@ interface AppState {
     setLlmEndpoint: (endpoint: string) => void
     setLlmApiKey: (key: string) => void
     setLlmModel: (model: string) => void
+    setLlmProxyEnabled: (enabled: boolean) => void
+    setLlmProxyUrl: (url: string) => void
     addRecentProject: (path: string) => void
     setActiveSkillIds: (ids: string[]) => void
 }
@@ -106,6 +112,8 @@ export const useAppStore = create<AppState>()(
             llmEndpoint: 'https://api.openai.com/v1',
             llmApiKey: '',
             llmModel: '',
+            llmProxyEnabled: false,
+            llmProxyUrl: 'socks5://127.0.0.1:10808',
 
             recentProjects: [],
             pendingChapterId: null,
@@ -122,6 +130,8 @@ export const useAppStore = create<AppState>()(
             setLlmEndpoint: (endpoint) => set({ llmEndpoint: endpoint }),
             setLlmApiKey: (key) => set({ llmApiKey: key }),
             setLlmModel: (model) => set({ llmModel: model }),
+            setLlmProxyEnabled: (enabled) => set({ llmProxyEnabled: enabled }),
+            setLlmProxyUrl: (url) => set({ llmProxyUrl: url }),
             setActiveSkillIds: (ids) => set({ activeSkillIds: ids }),
             addRecentProject: (path) => set((state) => {
                 const filtered = state.recentProjects.filter(p => p !== path)
@@ -141,6 +151,8 @@ export const useAppStore = create<AppState>()(
                 llmEndpoint: state.llmEndpoint,
                 llmApiKey: state.llmApiKey,
                 llmModel: state.llmModel,
+                llmProxyEnabled: state.llmProxyEnabled,
+                llmProxyUrl: state.llmProxyUrl,
                 recentProjects: state.recentProjects,
                 activeSkillIds: state.activeSkillIds,
             }),

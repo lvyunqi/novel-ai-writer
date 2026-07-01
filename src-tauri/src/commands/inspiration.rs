@@ -5,7 +5,7 @@ use super::common::GenericResult;
 use super::llm_shared::{
     normalize_chat_url, build_streaming_client, send_streaming_request,
     build_standard_tools, build_assistant_tool_message, execute_tool,
-    build_chat_completion_body, build_tool_result_message,
+    build_chat_completion_body, build_tool_result_message, LlmProxyConfig,
 };
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -55,8 +55,11 @@ pub async fn agent_chat(
     temperature: Option<f64>,
     max_tokens: Option<u32>,
     max_tool_rounds: Option<u32>,
+    proxy_enabled: Option<bool>,
+    proxy_url: Option<String>,
 ) -> Result<GenericResult, String> {
     use tauri::Emitter;
+    let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     let mut messages = messages.clone();
     let rounds = max_tool_rounds.unwrap_or(5);
 
@@ -66,7 +69,7 @@ pub async fn agent_chat(
 
     let api_url = normalize_chat_url(&endpoint);
     eprintln!("[agent_chat] URL={}, model={}", api_url, model);
-    let client = build_streaming_client()?;
+    let client = build_streaming_client(&proxy_config)?;
     let mut final_content = String::new();
 
     for _round in 0..rounds {

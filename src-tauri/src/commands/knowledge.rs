@@ -7,7 +7,7 @@ use chrono::Local;
 
 use super::common::GenericResult;
 use super::outline::{load_outline, OutlineData};
-use super::llm_shared::{build_chat_completion_body, emit_llm_error, normalize_chat_url};
+use super::llm_shared::{build_chat_completion_body, build_http_client, emit_llm_error, normalize_chat_url, LlmProxyConfig};
 use super::character_state::{CharacterStateSnapshot, CharacterStateDetail, read_all_character_states, batch_save_character_states};
 
 /// 搜索知识库条目 (名称 / 描述部分匹配，按相关性排序)
@@ -235,7 +235,10 @@ pub async fn refine_knowledge_from_outline(
     endpoint: String,
     api_key: String,
     model: String,
+    proxy_enabled: Option<bool>,
+    proxy_url: Option<String>,
 ) -> Result<GenericResult, String> {
+    let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     // 1. 获取现有大纲并提取指定卷的内容
     let outline_res = load_outline(project_path.clone()).await;
     let outline_json_str = outline_res.map_err(|e| format!("加载大纲失败: {}", e))?.data.unwrap_or_default();
@@ -387,10 +390,13 @@ pub async fn refine_knowledge_from_outline(
             Some(serde_json::json!({ "type": "json_object" })),
         );
 
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
-            .build()
-            .unwrap();
+        let client = match build_http_client(Some(std::time::Duration::from_secs(120)), &proxy_config) {
+            Ok(client) => client,
+            Err(e) => {
+                emit_llm_error(&app, &e);
+                return Ok(GenericResult { success: false, data: None, error: Some(e) });
+            }
+        };
 
         let response = match client
             .post(&api_url)
@@ -583,7 +589,10 @@ pub async fn extract_knowledge_from_chapter(
     endpoint: String,
     api_key: String,
     model: String,
+    proxy_enabled: Option<bool>,
+    proxy_url: Option<String>,
 ) -> Result<GenericResult, String> {
+    let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     if content.trim().is_empty() {
         return Ok(GenericResult { success: true, data: Some("章节内容为空，跳过提取".to_string()), error: None });
     }
@@ -729,10 +738,13 @@ r#"你是专业的小说知识库管理员。请分析以下章节内容，提�
         Some(serde_json::json!({ "type": "json_object" })),
     );
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(180))
-        .build()
-        .unwrap();
+    let client = match build_http_client(Some(std::time::Duration::from_secs(180)), &proxy_config) {
+        Ok(client) => client,
+        Err(e) => {
+            emit_llm_error(&app, &e);
+            return Ok(GenericResult { success: false, data: None, error: Some(e) });
+        }
+    };
 
     let response = match client
         .post(&api_url)

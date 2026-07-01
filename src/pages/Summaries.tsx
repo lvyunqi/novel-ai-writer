@@ -38,7 +38,7 @@ interface OutlineNode {
 }
 
 export default function Summaries() {
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel } = useAppStore()
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl } = useAppStore()
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint)
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint)
     const [summaries, setSummaries] = useState<TieredSummary[]>([])
@@ -161,7 +161,9 @@ export default function Summaries() {
                         subSummaryIds: [],
                         endpoint: fallbackEndpoint,
                         apiKey: llmApiKey,
-                        model: llmModel || fallbackModel
+                        model: llmModel || fallbackModel,
+                        proxyEnabled: llmProxyEnabled,
+                        proxyUrl: llmProxyUrl
                     })
                     // 重新加载并更新局部数据缓存
                     const updated = await invoke<TieredSummary[]>('list_summaries', { projectPath })
@@ -188,7 +190,9 @@ export default function Summaries() {
                         subSummaryIds: t1Ids,
                         endpoint: fallbackEndpoint,
                         apiKey: llmApiKey,
-                        model: llmModel || fallbackModel
+                        model: llmModel || fallbackModel,
+                        proxyEnabled: llmProxyEnabled,
+                        proxyUrl: llmProxyUrl
                     })
                     const updated = await invoke<TieredSummary[]>('list_summaries', { projectPath })
                     currentSummaries = updated
@@ -214,7 +218,9 @@ export default function Summaries() {
                         subSummaryIds: t2Ids,
                         endpoint: fallbackEndpoint,
                         apiKey: llmApiKey,
-                        model: llmModel || fallbackModel
+                        model: llmModel || fallbackModel,
+                        proxyEnabled: llmProxyEnabled,
+                        proxyUrl: llmProxyUrl
                     })
                     const updated = await invoke<TieredSummary[]>('list_summaries', { projectPath })
                     currentSummaries = updated

@@ -308,7 +308,7 @@ function SectionHeader({ title }: { title: string }) {
 // ======================== 主组件 ========================
 
 export function KnowledgeBase() {
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel } = useAppStore();
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const [activeTab, setActiveTab] = useState('character');
@@ -554,7 +554,9 @@ export function KnowledgeBase() {
                 volumeIds: selectedVolIds,
                 endpoint: fallbackEndpoint,
                 apiKey: llmApiKey || '',
-                model: llmModel || fallbackModel
+                model: llmModel || fallbackModel,
+                proxyEnabled: llmProxyEnabled,
+                proxyUrl: llmProxyUrl,
             });
 
             if (res.success) {

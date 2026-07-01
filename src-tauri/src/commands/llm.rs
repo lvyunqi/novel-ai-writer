@@ -3,8 +3,8 @@ use tauri::Emitter;
 
 use super::common::GenericResult;
 use super::llm_shared::{
-    build_chat_completion_body, build_streaming_client, normalize_chat_url,
-    normalize_openai_compatible_endpoint, send_streaming_request,
+    build_chat_completion_body, build_http_client, build_streaming_client, normalize_chat_url,
+    normalize_openai_compatible_endpoint, send_streaming_request, LlmProxyConfig,
 };
 
 /// 获取可用模型列表的结果
@@ -24,9 +24,15 @@ pub struct ChatMessage {
 
 /// 获取可用模型列表
 #[tauri::command]
-pub async fn fetch_models(endpoint: String, api_key: String) -> Result<FetchModelsResult, String> {
+pub async fn fetch_models(
+    endpoint: String,
+    api_key: String,
+    proxy_enabled: Option<bool>,
+    proxy_url: Option<String>,
+) -> Result<FetchModelsResult, String> {
     let endpoint = normalize_openai_compatible_endpoint(&endpoint);
-    let client = reqwest::Client::new();
+    let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
+    let client = build_http_client(Some(std::time::Duration::from_secs(60)), &proxy_config)?;
 
     match client
         .get(&endpoint.models_url)
@@ -80,9 +86,12 @@ pub async fn chat_stream(
     messages: Vec<ChatMessage>,
     temperature: Option<f64>,
     max_tokens: Option<u32>,
+    proxy_enabled: Option<bool>,
+    proxy_url: Option<String>,
 ) -> Result<GenericResult, String> {
     let api_url = normalize_chat_url(&endpoint);
     eprintln!("[chat_stream] URL={}, model={}", api_url, model);
+    let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
 
     let body = build_chat_completion_body(
         model,
@@ -93,7 +102,7 @@ pub async fn chat_stream(
         None,
     );
 
-    let client = build_streaming_client()?;
+    let client = build_streaming_client(&proxy_config)?;
 
     match send_streaming_request(&app, &client, &api_url, &api_key, &body).await {
         Ok(result) => {
