@@ -3,6 +3,7 @@
 ## Current State
 - Writing Agent four-stage modernization is locally implemented and verified: provider capabilities, strict tool schemas, staged tool state machine, deterministic context pack, and model-specific fallbacks.
 - Frontend writing flow now passes chapter location and involved characters into `agent_write`, and prompts prefer the backend context pack before optional fine-grained lookup.
+- Long-form writing optimization has a concrete TODO in `docs/WRITING_SYSTEM_OPTIMIZATION_TODO.md`: ContextPackV2, writing contract, quality gate, serial state update, coherent skill reading, and UI observability.
 - Project initialization wizard now prefers compact JSON-only generation and can recover a confirmation draft from Markdown prose when a model omits/truncates JSON.
 - Long context mode is available in Settings: it recommends official 1M-capable models and expands writing context packs without sending non-standard API parameters.
 - Model max output tokens are configurable in Settings, defaulting to 32000, and are shared by chat, initialization, writing, summaries, knowledge extraction, and skill analysis calls.
@@ -10,6 +11,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added detailed writing system optimization TODO with defect map, missing-risk audit, phased implementation tasks, and acceptance criteria.
 - Added global max output tokens setting: default 32000, persisted in Settings, normalized before requests, and wired through frontend/backend LLM call paths.
 - Decoupled long context mode from output budget so long context only controls context-pack strategy while max_tokens / max_completion_tokens comes from the new setting.
 - Added long context mode based on official model capability behavior: settings toggle, recommended OpenAI/DeepSeek long-context models, and expanded writing context packs.
@@ -18,7 +20,7 @@
 - Hardened `ProjectWizard` parsing with fenced/balanced JSON extraction, output repair, alias normalization, and default structure filling for missing arrays/volumes.
 
 ## Next Step
-- Test the Settings max output tokens field in the running dev app and confirm debug logs show the configured request body value.
+- Implement ContextPackV2 schema and a `preview_chapter_context` command as the first optimization slice.
 
 ## Verification Baseline
 - `npm run build` passed for configurable max output tokens with the existing large Vite chunk warning.
