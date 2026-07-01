@@ -39,6 +39,19 @@ export type ActivePanel =
     | 'skills'
     | 'about'
 
+export interface LlmDebugLog {
+    id: string
+    timestamp: string
+    label: string
+    phase: 'request' | 'response' | 'error' | 'stream_complete' | string
+    method: string
+    url: string
+    status?: number | null
+    duration_ms?: number | null
+    request_body?: unknown
+    detail?: unknown
+}
+
 interface AppState {
     /** 当前加载的小说项目路径 */
     projectPath: string | null
@@ -66,6 +79,10 @@ interface AppState {
     llmProxyEnabled: boolean
     /** 模型请求代理地址，支持 http/https/socks5 */
     llmProxyUrl: string
+    /** 是否开启模型请求调试日志 */
+    llmDebugEnabled: boolean
+    /** 最近的模型请求调试日志，仅保存在内存中 */
+    llmDebugLogs: LlmDebugLog[]
 
     /** 最近打开的项目路径列表 (最多5个) */
     recentProjects: string[]
@@ -90,6 +107,9 @@ interface AppState {
     setLlmModel: (model: string) => void
     setLlmProxyEnabled: (enabled: boolean) => void
     setLlmProxyUrl: (url: string) => void
+    setLlmDebugEnabled: (enabled: boolean) => void
+    addLlmDebugLog: (log: LlmDebugLog) => void
+    clearLlmDebugLogs: () => void
     addRecentProject: (path: string) => void
     setActiveSkillIds: (ids: string[]) => void
 }
@@ -114,6 +134,8 @@ export const useAppStore = create<AppState>()(
             llmModel: '',
             llmProxyEnabled: false,
             llmProxyUrl: 'socks5://127.0.0.1:10808',
+            llmDebugEnabled: false,
+            llmDebugLogs: [],
 
             recentProjects: [],
             pendingChapterId: null,
@@ -132,6 +154,11 @@ export const useAppStore = create<AppState>()(
             setLlmModel: (model) => set({ llmModel: model }),
             setLlmProxyEnabled: (enabled) => set({ llmProxyEnabled: enabled }),
             setLlmProxyUrl: (url) => set({ llmProxyUrl: url }),
+            setLlmDebugEnabled: (enabled) => set({ llmDebugEnabled: enabled }),
+            addLlmDebugLog: (log) => set((state) => ({
+                llmDebugLogs: [log, ...state.llmDebugLogs].slice(0, 80)
+            })),
+            clearLlmDebugLogs: () => set({ llmDebugLogs: [] }),
             setActiveSkillIds: (ids) => set({ activeSkillIds: ids }),
             addRecentProject: (path) => set((state) => {
                 const filtered = state.recentProjects.filter(p => p !== path)
@@ -153,6 +180,7 @@ export const useAppStore = create<AppState>()(
                 llmModel: state.llmModel,
                 llmProxyEnabled: state.llmProxyEnabled,
                 llmProxyUrl: state.llmProxyUrl,
+                llmDebugEnabled: state.llmDebugEnabled,
                 recentProjects: state.recentProjects,
                 activeSkillIds: state.activeSkillIds,
             }),

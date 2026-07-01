@@ -91,7 +91,7 @@ interface OutlineData {
 }
 
 export function OutlineEditor() {
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, setActivePanel, setPendingChapterId } = useAppStore();
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, setActivePanel, setPendingChapterId } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const [outline, setOutline] = useState<OutlineNode[]>([]);
@@ -221,6 +221,7 @@ export function OutlineEditor() {
                 model: llmModel || fallbackModel,
                 proxyEnabled: llmProxyEnabled,
                 proxyUrl: llmProxyUrl,
+                llmDebugEnabled,
                 messages: [{ role: 'user', content: prompt }],
                 temperature: 0.7,
                 maxTokens: 2048,
@@ -280,6 +281,7 @@ export function OutlineEditor() {
                 model: llmModel || fallbackModel,
                 proxyEnabled: llmProxyEnabled,
                 proxyUrl: llmProxyUrl,
+                llmDebugEnabled,
                 messages: [{ role: 'user', content: prompt }],
                 temperature: 0.7,
                 maxTokens: 3000,
@@ -435,6 +437,7 @@ ${previousSummariesContext ? `前序章节回顾：\n${previousSummariesContext}
                         model: llmModel || fallbackModel,
                         proxyEnabled: llmProxyEnabled,
                         proxyUrl: llmProxyUrl,
+                        llmDebugEnabled,
                         messages: [
                             { role: 'system', content: '你是一个小说策划助手。你必须直接输出合法的原始 JSON 数组，禁止使用 Markdown 格式、代码围栏或任何非 JSON 文字。' },
                             { role: 'user', content: prompt }
@@ -546,6 +549,7 @@ ${chapterList}
                         model: llmModel || fallbackModel,
                         proxyEnabled: llmProxyEnabled,
                         proxyUrl: llmProxyUrl,
+                        llmDebugEnabled,
                         messages: [
                             { role: 'system', content: '你是一个小说命名助手。你必须直接输出合法的原始 JSON 数组，禁止使用 Markdown 格式、代码围栏或任何非 JSON 文字。' },
                             { role: 'user', content: prompt }

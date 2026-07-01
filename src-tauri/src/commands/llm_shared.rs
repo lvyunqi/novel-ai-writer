@@ -1,5 +1,6 @@
 use futures_util::StreamExt;
 use std::collections::HashMap;
+use std::time::Instant;
 use tauri::Emitter;
 
 use super::agent_context::{prepare_chapter_context, ChapterContextRequest};
@@ -168,6 +169,84 @@ pub struct StreamRoundResult {
     pub tool_calls: Vec<ToolCallTracker>,
 }
 
+/// 模型请求调试配置。默认关闭；开启后仅向前端事件发送日志，不写入磁盘。
+#[derive(Debug, Clone)]
+pub struct LlmDebugConfig {
+    pub enabled: bool,
+    pub label: String,
+}
+
+impl LlmDebugConfig {
+    pub fn new(enabled: Option<bool>, label: impl Into<String>) -> Self {
+        Self {
+            enabled: enabled.unwrap_or(false),
+            label: label.into(),
+        }
+    }
+
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            label: String::new(),
+        }
+    }
+}
+
+fn redact_url(raw_url: &str) -> String {
+    let Some((base, query)) = raw_url.split_once('?') else {
+        return raw_url.to_string();
+    };
+    let redacted_query = query
+        .split('&')
+        .map(|part| {
+            let key = part.split('=').next().unwrap_or("");
+            let key_lower = key.to_ascii_lowercase();
+            if key_lower.contains("key")
+                || key_lower.contains("token")
+                || key_lower.contains("secret")
+                || key_lower.contains("password")
+            {
+                format!("{}=***", key)
+            } else {
+                part.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{}?{}", base, redacted_query)
+}
+
+/// 向前端发送模型调试日志。Authorization/API Key 不进入 payload。
+pub fn emit_llm_debug_log(
+    app: &tauri::AppHandle,
+    debug: &LlmDebugConfig,
+    phase: &str,
+    method: &str,
+    url: &str,
+    body: Option<&serde_json::Value>,
+    status: Option<u16>,
+    duration_ms: Option<u128>,
+    detail: Option<serde_json::Value>,
+) {
+    if !debug.enabled {
+        return;
+    }
+
+    let payload = serde_json::json!({
+        "id": format!("llm-{}", uuid::Uuid::new_v4()),
+        "timestamp": chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+        "label": debug.label,
+        "phase": phase,
+        "method": method,
+        "url": redact_url(url),
+        "status": status,
+        "duration_ms": duration_ms,
+        "request_body": body,
+        "detail": detail,
+    });
+    let _ = app.emit("llm-debug-log", payload);
+}
+
 /// 规范化 OpenAI-compatible 端点。
 ///
 /// 支持用户填写 base URL、`/v1`、`/chat` 或完整 `/chat/completions`。
@@ -293,10 +372,11 @@ pub fn build_streaming_client(proxy_config: &LlmProxyConfig) -> Result<reqwest::
 }
 
 /// 控制流式解析时是否把模型输出转发给前端。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct StreamEmitOptions {
     pub emit_content: bool,
     pub emit_reasoning: bool,
+    pub debug: LlmDebugConfig,
 }
 
 impl Default for StreamEmitOptions {
@@ -304,28 +384,9 @@ impl Default for StreamEmitOptions {
         Self {
             emit_content: true,
             emit_reasoning: true,
+            debug: LlmDebugConfig::disabled(),
         }
     }
-}
-
-/// 发送流式请求并解析 SSE 响应，通过 Tauri 事件逐 token 推送。
-/// 返回累积的 content、reasoning_content 及工具调用列表。
-pub async fn send_streaming_request(
-    app: &tauri::AppHandle,
-    client: &reqwest::Client,
-    api_url: &str,
-    api_key: &str,
-    body: &serde_json::Value,
-) -> Result<StreamRoundResult, String> {
-    send_streaming_request_with_options(
-        app,
-        client,
-        api_url,
-        api_key,
-        body,
-        StreamEmitOptions::default(),
-    )
-    .await
 }
 
 /// 发送流式请求并解析 SSE 响应；工具规划阶段可关闭正文 token 转发，避免污染编辑器。
@@ -338,6 +399,18 @@ pub async fn send_streaming_request_with_options(
     emit_options: StreamEmitOptions,
 ) -> Result<StreamRoundResult, String> {
     eprintln!("[llm_shared] send_streaming_request -> POST {}", api_url);
+    let started_at = Instant::now();
+    emit_llm_debug_log(
+        app,
+        &emit_options.debug,
+        "request",
+        "POST",
+        api_url,
+        Some(body),
+        None,
+        None,
+        None,
+    );
 
     let response = client
         .post(api_url)
@@ -349,17 +422,50 @@ pub async fn send_streaming_request_with_options(
         .map_err(|e| {
             eprintln!("[llm_shared] 连接失败: {}", e);
             let msg = format!("请求失败: {}", e);
+            emit_llm_debug_log(
+                app,
+                &emit_options.debug,
+                "error",
+                "POST",
+                api_url,
+                Some(body),
+                None,
+                Some(started_at.elapsed().as_millis()),
+                Some(serde_json::json!({ "error": msg })),
+            );
             emit_llm_error(app, &msg);
             msg
         })?;
 
     eprintln!("[llm_shared] HTTP 状态: {}", response.status());
+    emit_llm_debug_log(
+        app,
+        &emit_options.debug,
+        "response",
+        "POST",
+        api_url,
+        Some(body),
+        Some(response.status().as_u16()),
+        Some(started_at.elapsed().as_millis()),
+        None,
+    );
 
     if !response.status().is_success() {
         let status = response.status();
         let body_text = response.text().await.unwrap_or_default();
         let err = format!("API 错误 HTTP {}: {}", status, body_text);
         eprintln!("[llm_shared] API 报错: {} - {}", status, body_text);
+        emit_llm_debug_log(
+            app,
+            &emit_options.debug,
+            "error",
+            "POST",
+            api_url,
+            Some(body),
+            Some(status.as_u16()),
+            Some(started_at.elapsed().as_millis()),
+            Some(serde_json::json!({ "error": err, "response_body": body_text })),
+        );
         emit_llm_error(app, &body_text);
         return Err(err);
     }
@@ -486,6 +592,28 @@ pub async fn send_streaming_request_with_options(
             call
         })
         .collect();
+
+    emit_llm_debug_log(
+        app,
+        &emit_options.debug,
+        "stream_complete",
+        "POST",
+        api_url,
+        Some(body),
+        Some(200),
+        Some(started_at.elapsed().as_millis()),
+        Some(serde_json::json!({
+            "content_chars": content.chars().count(),
+            "reasoning_chars": reasoning_content.chars().count(),
+            "tool_calls": tool_calls.iter().map(|call| {
+                serde_json::json!({
+                    "id": call.id,
+                    "name": call.name,
+                    "arguments_chars": call.arguments.chars().count(),
+                })
+            }).collect::<Vec<_>>()
+        })),
+    );
 
     Ok(StreamRoundResult {
         content,

@@ -3,9 +3,9 @@ use std::path::Path;
 
 use super::common::GenericResult;
 use super::llm_shared::{
-    normalize_chat_url, build_streaming_client, send_streaming_request,
-    build_standard_tools, build_assistant_tool_message, execute_tool,
-    build_chat_completion_body, build_tool_result_message, LlmProxyConfig,
+    build_assistant_tool_message, build_chat_completion_body, build_standard_tools,
+    build_streaming_client, build_tool_result_message, execute_tool, normalize_chat_url,
+    send_streaming_request_with_options, LlmDebugConfig, LlmProxyConfig, StreamEmitOptions,
 };
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -57,9 +57,11 @@ pub async fn agent_chat(
     max_tool_rounds: Option<u32>,
     proxy_enabled: Option<bool>,
     proxy_url: Option<String>,
+    llm_debug_enabled: Option<bool>,
 ) -> Result<GenericResult, String> {
     use tauri::Emitter;
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
+    let debug = LlmDebugConfig::new(llm_debug_enabled, "agent_chat");
     let mut messages = messages.clone();
     let rounds = max_tool_rounds.unwrap_or(5);
 
@@ -85,7 +87,20 @@ pub async fn agent_chat(
         );
         body["tools"] = tools.clone();
 
-        let result = match send_streaming_request(&app, &client, &api_url, &api_key, &body).await {
+        let result = match send_streaming_request_with_options(
+            &app,
+            &client,
+            &api_url,
+            &api_key,
+            &body,
+            StreamEmitOptions {
+                emit_content: true,
+                emit_reasoning: true,
+                debug: debug.clone(),
+            },
+        )
+        .await
+        {
             Ok(r) => r,
             Err(e) => {
                 let _ = app.emit("chat-done", e.clone());

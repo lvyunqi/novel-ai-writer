@@ -3,8 +3,9 @@ use tauri::Emitter;
 
 use super::common::GenericResult;
 use super::llm_shared::{
-    build_chat_completion_body, build_http_client, build_streaming_client, normalize_chat_url,
-    normalize_openai_compatible_endpoint, send_streaming_request, LlmProxyConfig,
+    build_chat_completion_body, build_http_client, build_streaming_client, emit_llm_debug_log,
+    normalize_chat_url, normalize_openai_compatible_endpoint, send_streaming_request_with_options,
+    LlmDebugConfig, LlmProxyConfig, StreamEmitOptions,
 };
 
 /// 获取可用模型列表的结果
@@ -25,14 +26,30 @@ pub struct ChatMessage {
 /// 获取可用模型列表
 #[tauri::command]
 pub async fn fetch_models(
+    app: tauri::AppHandle,
     endpoint: String,
     api_key: String,
     proxy_enabled: Option<bool>,
     proxy_url: Option<String>,
+    llm_debug_enabled: Option<bool>,
 ) -> Result<FetchModelsResult, String> {
     let endpoint = normalize_openai_compatible_endpoint(&endpoint);
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
+    let debug = LlmDebugConfig::new(llm_debug_enabled, "fetch_models");
     let client = build_http_client(Some(std::time::Duration::from_secs(60)), &proxy_config)?;
+    let started_at = std::time::Instant::now();
+
+    emit_llm_debug_log(
+        &app,
+        &debug,
+        "request",
+        "GET",
+        &endpoint.models_url,
+        None,
+        None,
+        None,
+        None,
+    );
 
     match client
         .get(&endpoint.models_url)
@@ -42,6 +59,17 @@ pub async fn fetch_models(
     {
         Ok(response) => {
             let status = response.status();
+            emit_llm_debug_log(
+                &app,
+                &debug,
+                "response",
+                "GET",
+                &endpoint.models_url,
+                None,
+                Some(status.as_u16()),
+                Some(started_at.elapsed().as_millis()),
+                None,
+            );
             if status.is_success() {
                 if let Ok(json) = response.json::<serde_json::Value>().await {
                     if let Some(data) = json.get("data").and_then(|d| d.as_array()) {
@@ -68,11 +96,24 @@ pub async fn fetch_models(
                 error: Some(format!("HTTP Error: {}", status)),
             })
         }
-        Err(e) => Ok(FetchModelsResult {
-            success: false,
-            models: vec![],
-            error: Some(e.to_string()),
-        }),
+        Err(e) => {
+            emit_llm_debug_log(
+                &app,
+                &debug,
+                "error",
+                "GET",
+                &endpoint.models_url,
+                None,
+                None,
+                Some(started_at.elapsed().as_millis()),
+                Some(serde_json::json!({ "error": e.to_string() })),
+            );
+            Ok(FetchModelsResult {
+                success: false,
+                models: vec![],
+                error: Some(e.to_string()),
+            })
+        }
     }
 }
 
@@ -88,6 +129,7 @@ pub async fn chat_stream(
     max_tokens: Option<u32>,
     proxy_enabled: Option<bool>,
     proxy_url: Option<String>,
+    llm_debug_enabled: Option<bool>,
 ) -> Result<GenericResult, String> {
     let api_url = normalize_chat_url(&endpoint);
     eprintln!("[chat_stream] URL={}, model={}", api_url, model);
@@ -104,7 +146,20 @@ pub async fn chat_stream(
 
     let client = build_streaming_client(&proxy_config)?;
 
-    match send_streaming_request(&app, &client, &api_url, &api_key, &body).await {
+    match send_streaming_request_with_options(
+        &app,
+        &client,
+        &api_url,
+        &api_key,
+        &body,
+        StreamEmitOptions {
+            emit_content: true,
+            emit_reasoning: true,
+            debug: LlmDebugConfig::new(llm_debug_enabled, "chat_stream"),
+        },
+    )
+    .await
+    {
         Ok(result) => {
             let _ = app.emit("chat-done", "ok");
             Ok(GenericResult {

@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { fetchModels } from '../lib/api';
-import { RefreshCw, Moon, Sun, CheckCircle2, Eye, EyeOff, Wifi, WifiOff, Loader2 } from 'lucide-react';
+import { RefreshCw, Moon, Sun, CheckCircle2, Eye, EyeOff, Wifi, WifiOff, Loader2, Bug, Trash2, Copy } from 'lucide-react';
 import { useAppStore } from '../store';
 import { cn } from '../lib/utils';
 import { showToast } from '../components/ui/ToastContainer';
@@ -20,6 +20,8 @@ export function Settings() {
         llmModel, setLlmModel,
         llmProxyEnabled, setLlmProxyEnabled,
         llmProxyUrl, setLlmProxyUrl,
+        llmDebugEnabled, setLlmDebugEnabled,
+        llmDebugLogs, clearLlmDebugLogs,
     } = useAppStore();
 
     // 本地编辑态
@@ -29,6 +31,7 @@ export function Settings() {
     const [selectedModel, setSelectedModel] = useState(llmModel);
     const [proxyEnabled, setProxyEnabled] = useState(llmProxyEnabled);
     const [proxyUrl, setProxyUrl] = useState(llmProxyUrl);
+    const [debugEnabled, setDebugEnabled] = useState(llmDebugEnabled);
     const [loading, setLoading] = useState(false);
     const [models, setModels] = useState<string[]>([]);
     const [showKey, setShowKey] = useState(false);
@@ -48,7 +51,8 @@ export function Settings() {
         setSelectedModel(llmModel);
         setProxyEnabled(llmProxyEnabled);
         setProxyUrl(llmProxyUrl);
-    }, [llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl]);
+        setDebugEnabled(llmDebugEnabled);
+    }, [llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled]);
 
     // 自动保存：每次本地编辑态变化后 1.5 秒自动同步到 store
     const scheduleAutoSave = useCallback(() => {
@@ -60,15 +64,16 @@ export function Settings() {
             setLlmModel(selectedModel);
             setLlmProxyEnabled(proxyEnabled);
             setLlmProxyUrl(proxyUrl);
+            setLlmDebugEnabled(debugEnabled);
             setAutoSaved(true);
             setTimeout(() => setAutoSaved(false), 2500);
         }, 1500);
-    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, setLlmProvider, setLlmEndpoint, setLlmApiKey, setLlmModel, setLlmProxyEnabled, setLlmProxyUrl]);
+    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, setLlmProvider, setLlmEndpoint, setLlmApiKey, setLlmModel, setLlmProxyEnabled, setLlmProxyUrl, setLlmDebugEnabled]);
 
     useEffect(() => {
         scheduleAutoSave();
         return () => { if (autoSaveRef.current) clearTimeout(autoSaveRef.current); };
-    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, scheduleAutoSave]);
+    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, scheduleAutoSave]);
 
     const handleProviderChange = (nextProvider: LlmProvider) => {
         const preset = getProviderPreset(nextProvider);
@@ -97,7 +102,7 @@ export function Settings() {
         }
         setLoading(true);
 
-        const result = await fetchModels(endpoint, apiKey, proxyEnabled, proxyUrl);
+        const result = await fetchModels(endpoint, apiKey, proxyEnabled, proxyUrl, debugEnabled);
         if (result.success) {
             setModels(result.models);
             showToast(`成功获取 ${result.models.length} 个模型`, 'success');
@@ -117,7 +122,7 @@ export function Settings() {
         }
         setTestStatus('testing');
         try {
-            const result = await fetchModels(endpoint, apiKey, proxyEnabled, proxyUrl);
+            const result = await fetchModels(endpoint, apiKey, proxyEnabled, proxyUrl, debugEnabled);
             if (result.success) {
                 setTestStatus('success');
                 showToast('连接成功，API 可用', 'success');
@@ -130,6 +135,17 @@ export function Settings() {
             showToast('连接异常', 'error');
         }
         setTimeout(() => setTestStatus('idle'), 5000);
+    };
+
+    const formatDebugJson = (value: unknown) => {
+        if (value === undefined || value === null) return '';
+        const text = JSON.stringify(value, null, 2);
+        return text.length > 20000 ? `${text.slice(0, 20000)}\n\n...已截断显示，复制日志可获取当前内存中的完整对象。` : text;
+    };
+
+    const handleCopyLog = async (log: unknown) => {
+        await navigator.clipboard.writeText(JSON.stringify(log, null, 2));
+        showToast('已复制调试日志', 'success');
     };
 
     return (
@@ -257,6 +273,113 @@ export function Settings() {
                             placeholder="socks5://127.0.0.1:10808 或 http://127.0.0.1:7890"
                             className="w-full bg-background border border-border/50 rounded-lg px-4 py-2.5 focus:outline-none focus:ring-2 focus:ring-primary/50 transition-shadow disabled:opacity-50"
                         />
+                    </div>
+
+                    <div className="space-y-3 rounded-xl border border-border/50 bg-background/30 p-4">
+                        <div className="flex items-center justify-between gap-4">
+                            <div>
+                                <label className="text-sm font-medium text-muted-foreground flex items-center">
+                                    <Bug className="w-4 h-4 mr-2" />
+                                    模型调试模式
+                                </label>
+                                <p className="text-xs text-muted-foreground mt-1">
+                                    打开后记录模型请求 URL、状态、耗时和完整请求体；不会记录 API Key。
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setDebugEnabled(!debugEnabled)}
+                                className={cn(
+                                    "relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors",
+                                    debugEnabled ? "bg-primary" : "bg-muted-foreground/30"
+                                )}
+                                title={debugEnabled ? '关闭调试模式' : '启用调试模式'}
+                            >
+                                <span
+                                    className={cn(
+                                        "pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition",
+                                        debugEnabled ? "translate-x-5" : "translate-x-0"
+                                    )}
+                                />
+                            </button>
+                        </div>
+
+                        <div className="rounded-lg border border-border/40 bg-background/50">
+                            <div className="flex items-center justify-between px-4 py-3 border-b border-border/40">
+                                <div className="text-xs text-muted-foreground">
+                                    最近日志 {llmDebugLogs.length} 条
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={clearLlmDebugLogs}
+                                    disabled={llmDebugLogs.length === 0}
+                                    className="inline-flex items-center text-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
+                                >
+                                    <Trash2 className="w-3.5 h-3.5 mr-1" />
+                                    清空
+                                </button>
+                            </div>
+                            <div className="max-h-96 overflow-y-auto custom-scrollbar divide-y divide-border/30">
+                                {llmDebugLogs.length === 0 ? (
+                                    <div className="px-4 py-6 text-sm text-muted-foreground text-center">
+                                        暂无模型请求日志
+                                    </div>
+                                ) : llmDebugLogs.map((log) => (
+                                    <details key={log.id} className="group">
+                                        <summary className="cursor-pointer list-none px-4 py-3 hover:bg-muted/30">
+                                            <div className="flex items-center justify-between gap-3">
+                                                <div className="min-w-0">
+                                                    <div className="flex items-center gap-2 text-sm">
+                                                        <span className={cn(
+                                                            "px-2 py-0.5 rounded text-[10px] font-bold uppercase",
+                                                            log.phase === 'error' ? "bg-destructive/10 text-destructive" :
+                                                                log.phase === 'request' ? "bg-blue-500/10 text-blue-400" :
+                                                                    "bg-green-500/10 text-green-400"
+                                                        )}>
+                                                            {log.phase}
+                                                        </span>
+                                                        <span className="font-medium">{log.label}</span>
+                                                        {log.status && <span className="text-xs text-muted-foreground">HTTP {log.status}</span>}
+                                                        {log.duration_ms !== null && log.duration_ms !== undefined && (
+                                                            <span className="text-xs text-muted-foreground">{log.duration_ms}ms</span>
+                                                        )}
+                                                    </div>
+                                                    <div className="text-xs text-muted-foreground truncate mt-1">
+                                                        {log.timestamp} · {log.method} {log.url}
+                                                    </div>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={(event) => { event.preventDefault(); handleCopyLog(log); }}
+                                                    className="p-1.5 rounded-md hover:bg-muted text-muted-foreground hover:text-foreground"
+                                                    title="复制日志 JSON"
+                                                >
+                                                    <Copy className="w-3.5 h-3.5" />
+                                                </button>
+                                            </div>
+                                        </summary>
+                                        <div className="px-4 pb-4 space-y-3">
+                                            {log.request_body !== undefined && (
+                                                <div>
+                                                    <div className="text-xs font-medium text-muted-foreground mb-1">Request Body</div>
+                                                    <pre className="max-h-80 overflow-auto rounded-lg bg-black/40 border border-border/40 p-3 text-xs leading-relaxed whitespace-pre-wrap custom-scrollbar">
+                                                        {formatDebugJson(log.request_body)}
+                                                    </pre>
+                                                </div>
+                                            )}
+                                            {log.detail !== undefined && (
+                                                <div>
+                                                    <div className="text-xs font-medium text-muted-foreground mb-1">Detail</div>
+                                                    <pre className="max-h-56 overflow-auto rounded-lg bg-black/40 border border-border/40 p-3 text-xs leading-relaxed whitespace-pre-wrap custom-scrollbar">
+                                                        {formatDebugJson(log.detail)}
+                                                    </pre>
+                                                </div>
+                                            )}
+                                        </div>
+                                    </details>
+                                ))}
+                            </div>
+                        </div>
                     </div>
 
                     <div className="space-y-2">

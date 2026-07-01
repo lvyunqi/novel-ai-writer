@@ -23,10 +23,11 @@ export async function fetchModels(
     endpoint: string,
     apiKey: string,
     proxyEnabled?: boolean,
-    proxyUrl?: string
+    proxyUrl?: string,
+    llmDebugEnabled?: boolean
 ): Promise<FetchModelsResult> {
     try {
-        return await invoke<FetchModelsResult>('fetch_models', { endpoint, apiKey, proxyEnabled, proxyUrl });
+        return await invoke<FetchModelsResult>('fetch_models', { endpoint, apiKey, proxyEnabled, proxyUrl, llmDebugEnabled });
     } catch (error) {
         console.error('Fetch models error:', error);
         return { success: false, models: [], error: String(error) };

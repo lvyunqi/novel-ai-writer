@@ -10,8 +10,9 @@ use super::llm_shared::{
     attach_tools_to_body, build_assistant_tool_message, build_chat_completion_body,
     build_chat_completion_body_with_capabilities, build_function_tool, build_http_client,
     build_standard_tools, build_streaming_client, build_tool_result_message, emit_llm_error,
-    execute_tool, filter_tools_by_names, normalize_chat_url, object_schema, send_streaming_request,
-    send_streaming_request_with_options, LlmProviderCapabilities, LlmProxyConfig, StreamEmitOptions,
+    execute_tool, filter_tools_by_names, normalize_chat_url, object_schema,
+    send_streaming_request_with_options, LlmDebugConfig, LlmProviderCapabilities, LlmProxyConfig,
+    StreamEmitOptions,
 };
 use super::skill::{get_writing_style_guide_internal, query_writing_skill_internal};
 use super::summaries::{read_summary_store, write_summary_store, TieredSummary};
@@ -469,8 +470,10 @@ pub async fn agent_write(
     involved_characters: Option<Vec<String>>,
     proxy_enabled: Option<bool>,
     proxy_url: Option<String>,
+    llm_debug_enabled: Option<bool>,
 ) -> Result<GenericResult, String> {
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
+    let debug = LlmDebugConfig::new(llm_debug_enabled, "agent_write");
     let capabilities = LlmProviderCapabilities::detect(&endpoint, &model);
     let mut messages = vec![
         serde_json::json!({"role": "system", "content": system_prompt}),
@@ -608,6 +611,7 @@ pub async fn agent_write(
                     StreamEmitOptions {
                         emit_content: false,
                         emit_reasoning: true,
+                        debug: debug.clone(),
                     },
                 )
                 .await
@@ -843,7 +847,20 @@ pub async fn agent_write(
     let mut final_success = false;
     let mut final_last_err = String::new();
     for attempt in 1..=3u32 {
-        match send_streaming_request(&app, &client, &api_url, &api_key, &final_body).await {
+        match send_streaming_request_with_options(
+            &app,
+            &client,
+            &api_url,
+            &api_key,
+            &final_body,
+            StreamEmitOptions {
+                emit_content: true,
+                emit_reasoning: true,
+                debug: debug.clone(),
+            },
+        )
+        .await
+        {
             Ok(r) => {
                 eprintln!(
                     "[agent_write] 最终无工具请求完成（第{}次），content_len={}",

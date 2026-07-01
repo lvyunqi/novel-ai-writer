@@ -27,7 +27,7 @@ export function Terminal() {
             timestamp: new Date().toLocaleTimeString()
         }
     ]);
-    const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl } = useAppStore();
+    const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const [input, setInput] = useState('');
@@ -142,6 +142,7 @@ export function Terminal() {
                 model: llmModel || fallbackModel,
                 proxyEnabled: llmProxyEnabled,
                 proxyUrl: llmProxyUrl,
+                llmDebugEnabled,
                 messages: chatHistory,
                 temperature: 0.7,
                 maxTokens: 4096,

@@ -16,6 +16,8 @@ import { About } from './pages/About'
 import { Skills } from './pages/Skills'
 import { message } from '@tauri-apps/plugin-dialog'
 import { exit } from '@tauri-apps/plugin-process'
+import { listen } from '@tauri-apps/api/event'
+import type { LlmDebugLog } from './store'
 
 // 设置过期时间：2026年10月31日23时
 const EXPIRATION_DATE = new Date('2026-10-31T23:00:00Z').getTime();
@@ -25,7 +27,26 @@ const EXPIRATION_DATE = new Date('2026-10-31T23:00:00Z').getTime();
  * 控制基于 activePanel 的页面切换
  */
 function App() {
-  const { activePanel, isDarkMode, themeColor } = useAppStore()
+  const { activePanel, isDarkMode, themeColor, addLlmDebugLog } = useAppStore()
+
+  useEffect(() => {
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    listen<LlmDebugLog>('llm-debug-log', (event) => {
+      addLlmDebugLog(event.payload)
+    }).then((dispose) => {
+      if (disposed) {
+        dispose()
+      } else {
+        unlisten = dispose
+      }
+    })
+
+    return () => {
+      disposed = true
+      if (unlisten) unlisten()
+    }
+  }, [addLlmDebugLog])
 
   // 监听主题颜色和暗色模式变化并同步到 DOM Root
   useEffect(() => {

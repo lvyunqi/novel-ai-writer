@@ -67,7 +67,7 @@ const INSPIRATION_SYSTEM_PROMPT = `你是一个知识渊博、富有创造力的
 你的目标是成为作者大脑的延伸，不仅提供答案，更要激发灵感。`;
 
 export function Inspiration() {
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, setLlmModel } = useAppStore()
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, setLlmModel } = useAppStore()
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint)
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint)
     const [sessions, setSessions] = useState<InspirationSession[]>([])
@@ -178,7 +178,7 @@ export function Inspiration() {
         if (!fallbackEndpoint || !llmApiKey) return
         setIsFetchingModels(true)
         try {
-            const res = await invoke<any>('fetch_models', { endpoint: fallbackEndpoint, apiKey: llmApiKey, proxyEnabled: llmProxyEnabled, proxyUrl: llmProxyUrl })
+            const res = await invoke<any>('fetch_models', { endpoint: fallbackEndpoint, apiKey: llmApiKey, proxyEnabled: llmProxyEnabled, proxyUrl: llmProxyUrl, llmDebugEnabled })
             if (res && res.models) {
                 setAvailableModels(res.models)
                 if (!llmModel && res.models.length > 0) {
@@ -258,6 +258,7 @@ export function Inspiration() {
                 model: llmModel || fallbackModel,
                 proxyEnabled: llmProxyEnabled,
                 proxyUrl: llmProxyUrl,
+                llmDebugEnabled,
                 messages: [
                     { role: 'system', content: INSPIRATION_SYSTEM_PROMPT },
                     ...newMessages.map(m => {
