@@ -5,7 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
-import { listSkills, type SkillMeta } from '../lib/api';
+import { listSkills, previewChapterContext, type ChapterContextPreview, type SkillMeta } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 
 // 借用大纲页面的类型定义，也可将其抽取为公共类型
@@ -52,6 +52,9 @@ export function Write() {
     // 写作技能
     const [availableSkills, setAvailableSkills] = useState<SkillMeta[]>([]);
     const [showSkillPicker, setShowSkillPicker] = useState(false);
+    const [contextPreview, setContextPreview] = useState<ChapterContextPreview | null>(null);
+    const [isLoadingContextPreview, setIsLoadingContextPreview] = useState(false);
+    const [contextPreviewError, setContextPreviewError] = useState('');
 
     // 自动保存 + dirty 标记
     const [isDirty, setIsDirty] = useState(false);
@@ -172,6 +175,8 @@ export function Write() {
         setSelectedChapter({ volId: vol.id, chapId: chap.id, node: chap, volTitle: vol.title });
         setLocalKeyEvents(chap.key_events?.join('\n') || '');
         setLocalCustomReqs(chap.custom_requirements || '');
+        setContextPreview(null);
+        setContextPreviewError('');
         setIsDirty(false);
         if (!projectPath) return;
 
@@ -303,6 +308,36 @@ export function Write() {
     };
 
     const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
+
+    const handlePreviewContext = useCallback(async () => {
+        if (!projectPath || !selectedChapter) return;
+        const currentVol = outline.find(v => v.id === selectedChapter.volId);
+        const chaptersInVol = currentVol?.children?.filter(c => c.level === 2) || [];
+        const chapIndex = chaptersInVol.findIndex(c => c.id === selectedChapter.chapId) + 1;
+        setIsLoadingContextPreview(true);
+        setContextPreviewError('');
+        try {
+            const preview = await previewChapterContext(
+                projectPath,
+                selectedChapter.volTitle,
+                selectedChapter.node.title,
+                chapIndex > 0 ? chapIndex : undefined,
+                selectedChapter.node.characters_involved || [],
+                llmLongContextEnabled
+            );
+            if (!preview) {
+                setContextPreview(null);
+                setContextPreviewError('上下文预览生成失败');
+                return;
+            }
+            setContextPreview(preview);
+        } catch (error) {
+            setContextPreview(null);
+            setContextPreviewError(String(error));
+        } finally {
+            setIsLoadingContextPreview(false);
+        }
+    }, [projectPath, selectedChapter, outline, llmLongContextEnabled]);
 
     const handleGenerateArcSummary = async () => {
         if (!selectedChapter || !projectPath) return;
@@ -860,6 +895,70 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                 <div className="space-y-2">
                                     <h4 className="font-bold text-foreground">生成选项</h4>
                                     <p className="text-xs text-muted-foreground">Agent 模式：AI 会自主调用工具查阅知识库、大纲、前文等资料后再写作</p>
+                                </div>
+
+                                <div className="space-y-2 pt-4 border-t border-border/50">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <h4 className="font-bold text-foreground text-xs">上下文预览</h4>
+                                        <button
+                                            onClick={handlePreviewContext}
+                                            disabled={isLoadingContextPreview}
+                                            className="flex items-center px-2 py-1 bg-primary/10 text-primary rounded-md hover:bg-primary/20 transition-colors text-[11px] font-medium disabled:opacity-50"
+                                        >
+                                            <RefreshCw className={`w-3 h-3 mr-1 ${isLoadingContextPreview ? 'animate-spin' : ''}`} />
+                                            刷新
+                                        </button>
+                                    </div>
+                                    {contextPreviewError && (
+                                        <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg p-2">
+                                            {contextPreviewError}
+                                        </div>
+                                    )}
+                                    {contextPreview ? (
+                                        <div className="space-y-2">
+                                            <div className="rounded-lg border border-border/50 bg-muted/25 p-3 space-y-2">
+                                                <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                                                    <span>v{contextPreview.context_pack_version} · {contextPreview.budget?.estimated_tokens || 0} tokens</span>
+                                                    <span className="font-mono">{contextPreview.budget?.hash?.slice(0, 8)}</span>
+                                                </div>
+                                                <div>
+                                                    <div className="text-xs font-semibold text-foreground mb-1">本章契约</div>
+                                                    <p className="text-xs text-muted-foreground leading-relaxed line-clamp-3">
+                                                        {contextPreview.chapter_contract?.scene_function || '暂无契约'}
+                                                    </p>
+                                                </div>
+                                                {(contextPreview.chapter_contract?.required_beats || []).length > 0 && (
+                                                    <div className="space-y-1">
+                                                        {(contextPreview.chapter_contract?.required_beats || []).slice(0, 3).map((beat, idx) => (
+                                                            <div key={idx} className="text-[11px] text-foreground/80 bg-background/40 rounded px-2 py-1 line-clamp-2">
+                                                                {beat}
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                )}
+                                            </div>
+                                            <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                                                <div className="text-xs font-semibold text-foreground mb-1">前文承接</div>
+                                                <p className="text-xs text-muted-foreground leading-relaxed line-clamp-4">
+                                                    {contextPreview.opening_bridge?.available
+                                                        ? contextPreview.opening_bridge.previous_tail_excerpt
+                                                        : contextPreview.opening_bridge?.gap || '没有上一章承接信息'}
+                                                </p>
+                                            </div>
+                                            {(contextPreview.context_gaps || []).length > 0 && (
+                                                <div className="rounded-lg border border-amber-500/20 bg-amber-500/10 p-3 space-y-1">
+                                                    <div className="text-xs font-semibold text-amber-500">缺口提示</div>
+                                                    {(contextPreview.context_gaps || []).slice(0, 4).map((gap, idx) => (
+                                                        <div key={idx} className="text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                                                            {String(gap.message || gap.kind || '未知缺口')}
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
+                                        </div>
+                                    ) : (
+                                        <p className="text-xs text-muted-foreground">生成前可先刷新上下文，检查本章契约、前文承接、缺口和预算。</p>
+                                    )}
                                 </div>
 
                                 {/* 写作技能选择器 */}

@@ -77,36 +77,36 @@
 
 ### TODO
 
-- [ ] 新增 `ContextPackV2` schema，保留 `context_pack_version` 并兼容 v1。
-- [ ] 新增 `ChapterContract`：
-  - [ ] `volume_title`
-  - [ ] `chapter_title`
-  - [ ] `chapter_index`
-  - [ ] `target_words`
-  - [ ] `scene_function`
-  - [ ] `emotional_target`
-  - [ ] `required_beats`
-  - [ ] `forbidden_moves`
-  - [ ] `ending_hook`
-- [ ] 新增 `OpeningBridge`：
-  - [ ] 上一章结尾地点
-  - [ ] 上一章结尾动作
-  - [ ] 当前在场人物
-  - [ ] 情绪余波
-  - [ ] 必须自然承接的句意
-- [ ] 新增 `ContinuityFacts`：
-  - [ ] 角色状态事实
+- [x] 新增 `ContextPackV2` schema，保留 `context_pack_version` 并兼容 v1。
+- [x] 新增 `ChapterContract`：
+  - [x] `volume_title`
+  - [x] `chapter_title`
+  - [x] `chapter_index`
+  - [x] `target_words`
+  - [x] `scene_function`
+  - [x] `emotional_target`
+  - [x] `required_beats`
+  - [x] `forbidden_moves`
+  - [x] `ending_hook`
+- [x] 新增 `OpeningBridge`：
+  - [x] 上一章结尾地点
+  - [x] 上一章结尾动作
+  - [x] 当前在场人物
+  - [x] 情绪余波
+  - [x] 必须自然承接的句意
+- [x] 新增 `ContinuityFacts`：
+  - [x] 角色状态事实
   - [ ] 关系事实
-  - [ ] 伏笔状态
-  - [ ] 时间线事实
-  - [ ] 来源章节/文件名
-  - [ ] 可信度与冲突标记
-- [ ] 新增 `ContextGaps`：
-  - [ ] 缺失角色状态
-  - [ ] 缺失前文
-  - [ ] 大纲无法定位
+  - [x] 伏笔状态
+  - [x] 时间线事实
+  - [x] 来源章节/文件名
+  - [x] 可信度与冲突标记
+- [x] 新增 `ContextGaps`：
+  - [x] 缺失角色状态
+  - [x] 缺失前文
+  - [x] 大纲无法定位
   - [ ] 知识库冲突
-  - [ ] 模型不得自行补完的事项
+  - [x] 模型不得自行补完的事项
 - [ ] 新增 `StyleDirectives`：
   - [ ] 来自 skill 的本章可执行文风规则
   - [ ] 禁用句式
@@ -124,23 +124,23 @@
 
 ### 验收
 
-- [ ] 对任意章节能生成合法 JSON v2。
-- [ ] 无大纲、无知识库、无上一章时也能输出带 gap 的上下文包，而不是空白失败。
-- [ ] 工具路径和非工具路径拿到同一份后端上下文。
-- [ ] 有单元测试覆盖章节定位、卷名匹配、上下文截断、gap 输出。
+- [x] 对任意章节能生成合法 JSON v2。
+- [x] 无大纲、无知识库、无上一章时也能输出带 gap 的上下文包，而不是空白失败。
+- [x] 工具路径和非工具路径拿到同一份后端上下文。
+- [ ] ???????????????????????gap ??????? v2 fallback/gap/hash?????????????????
 
 ## P1. 写作前上下文预览与契约确认
 
 ### TODO
 
-- [ ] 新增后端命令 `preview_chapter_context`，只生成上下文包，不调用写作模型。
-- [ ] 前端写作页新增“上下文预览”面板：
-  - [ ] 本章契约
-  - [ ] 上一章承接
-  - [ ] 角色状态
-  - [ ] 伏笔/时间线
+- [x] 新增后端命令 `preview_chapter_context`，只生成上下文包，不调用写作模型。
+- [x] 前端写作页新增“上下文预览”面板：
+  - [x] 本章契约
+  - [x] 上一章承接
+  - [x] 角色状态
+  - [x] 伏笔/时间线
   - [ ] 缺口和冲突
-  - [ ] 预计 token/字符预算
+  - [x] 预计 token/字符预算
 - [ ] 前端允许用户在生成前编辑或补充：
   - [ ] 本章目标
   - [ ] 必须事件
@@ -157,7 +157,7 @@
 
 ### 验收
 
-- [ ] 用户可以在不调用写作模型的情况下检查本章上下文。
+- [x] 用户可以在不调用写作模型的情况下检查本章上下文。
 - [ ] 生成请求 debug log 能看到用户确认后的契约。
 - [ ] 上下文过期时前端提示重新预览。
 

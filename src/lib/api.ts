@@ -61,6 +61,44 @@ export interface ChapterEntry {
     volume: string;
 }
 
+export interface ChapterContextPreview {
+    context_pack_version: number;
+    schema?: string;
+    current_chapter?: Record<string, unknown>;
+    chapter_contract?: {
+        volume_title?: string;
+        chapter_title?: string;
+        chapter_index?: number;
+        target_words?: number;
+        scene_function?: string;
+        emotional_target?: string;
+        required_beats?: string[];
+        forbidden_moves?: string[];
+        ending_hook?: string;
+        outline_status?: Record<string, unknown>;
+    };
+    opening_bridge?: {
+        available?: boolean;
+        gap?: string;
+        must_continue_from?: string;
+        previous_tail_excerpt?: string;
+        source?: Record<string, unknown>;
+    };
+    continuity_facts?: Array<Record<string, unknown>>;
+    context_gaps?: Array<Record<string, unknown>>;
+    source_refs?: Record<string, unknown>;
+    budget?: {
+        estimated_chars?: number;
+        estimated_tokens?: number;
+        long_context?: boolean;
+        hash?: string;
+    };
+    previous_chapters?: Array<Record<string, unknown>>;
+    characters?: Array<Record<string, unknown>>;
+    active_plot_threads?: Array<Record<string, unknown>>;
+    timelines?: Array<Record<string, unknown>>;
+}
+
 /** 读取项目配置 YAML */
 export async function readConfig(projectPath: string): Promise<GenericResult> {
     try {
@@ -104,6 +142,32 @@ export async function saveChapter(projectPath: string, volume: string, filename:
         return await invoke<GenericResult>('save_chapter', { projectPath, volume, filename, content });
     } catch (error) {
         return { success: false, error: String(error) };
+    }
+}
+
+/** 预览当前章节写作上下文包，不调用模型 */
+export async function previewChapterContext(
+    projectPath: string,
+    volumeTitle?: string,
+    chapterTitle?: string,
+    chapterIndex?: number,
+    involvedCharacters?: string[],
+    llmLongContextEnabled?: boolean
+): Promise<ChapterContextPreview | null> {
+    try {
+        const result = await invoke<GenericResult>('preview_chapter_context', {
+            projectPath,
+            volumeTitle,
+            chapterTitle,
+            chapterIndex,
+            involvedCharacters,
+            llmLongContextEnabled,
+        });
+        if (!result.success || !result.data) return null;
+        return JSON.parse(result.data) as ChapterContextPreview;
+    } catch (error) {
+        console.error('Preview chapter context error:', error);
+        return null;
     }
 }
 

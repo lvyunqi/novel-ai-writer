@@ -5,8 +5,9 @@ use std::path::Path;
 
 use super::chapter::{list_chapters, read_chapter};
 use super::character_state::get_latest_character_state;
+use super::common::GenericResult;
 use super::knowledge::read_all_knowledge_entries;
-use super::outline::OutlineData;
+use super::outline::{OutlineData, OutlineNodeData};
 use super::summaries::read_summary_store;
 
 /// 写作上下文包请求。字段来自前端章节定位，也可以由模型工具调用时显式传入。
@@ -161,6 +162,249 @@ fn load_outline_data(project_path: &str) -> Option<OutlineData> {
     serde_yaml::from_str::<OutlineData>(&content).ok()
 }
 
+fn string_array_from_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|line| {
+            line.trim()
+                .trim_start_matches(|c| c == '-' || c == '*' || c == '•')
+                .trim()
+                .to_string()
+        })
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+fn get_json_string(value: &serde_json::Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn estimate_tokens_from_chars(chars: usize) -> usize {
+    ((chars as f64) / 1.5).ceil() as usize
+}
+
+fn stable_hash_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in input.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
+}
+
+fn find_volume<'a>(
+    outline: &'a OutlineData,
+    volume_title: &str,
+    volume_folder: &str,
+) -> Option<&'a OutlineNodeData> {
+    outline.volumes.iter().find(|volume| {
+        volume.title == volume_title
+            || sanitize_fs_name(&volume.title) == volume_folder
+            || (!volume_title.is_empty()
+                && (volume.title.contains(volume_title) || volume_title.contains(&volume.title)))
+    })
+}
+
+fn find_outline_chapter<'a>(
+    volume: &'a OutlineNodeData,
+    chapter_title: &str,
+    chapter_index: Option<usize>,
+) -> Option<(usize, &'a OutlineNodeData)> {
+    volume
+        .children
+        .iter()
+        .enumerate()
+        .find(|(_, chapter)| {
+            chapter.title == chapter_title
+                || (!chapter_title.is_empty()
+                    && (chapter.title.contains(chapter_title)
+                        || chapter_title.contains(&chapter.title)))
+        })
+        .or_else(|| {
+            chapter_index
+                .and_then(|idx| idx.checked_sub(1))
+                .and_then(|idx| volume.children.get(idx).map(|chapter| (idx, chapter)))
+        })
+}
+
+fn build_chapter_contract(
+    outline: Option<&OutlineData>,
+    request: &ChapterContextRequest,
+    volume_folder: &str,
+    gaps: &mut Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let volume_title = request.volume_title.as_deref().unwrap_or("");
+    let chapter_title = request.chapter_title.as_deref().unwrap_or("");
+    let mut required_beats = Vec::new();
+    let mut scene_function = String::new();
+    let mut emotional_target = "根据本章细纲自然推进人物情绪，不额外编造设定".to_string();
+    let mut ending_hook = String::new();
+    let mut outline_status = serde_json::Value::Null;
+
+    if let Some(outline) = outline {
+        if let Some(volume) = find_volume(outline, volume_title, volume_folder) {
+            if let Some((idx, chapter)) =
+                find_outline_chapter(volume, chapter_title, request.chapter_index)
+            {
+                scene_function = if chapter.summary.trim().is_empty() {
+                    format!("承接《{}》并推进本章剧情", volume.title)
+                } else {
+                    chapter.summary.clone()
+                };
+                required_beats.extend(chapter.key_events.iter().cloned());
+                if required_beats.is_empty() && !chapter.summary.trim().is_empty() {
+                    required_beats.push(chapter.summary.clone());
+                }
+                let custom_lines = string_array_from_lines(&chapter.custom_requirements);
+                if !custom_lines.is_empty() {
+                    required_beats.extend(custom_lines.clone());
+                    emotional_target = custom_lines.join("；");
+                }
+                if let Some(next) = volume.children.get(idx + 1) {
+                    ending_hook = format!("自然推向下一章《{}》：{}", next.title, next.summary);
+                }
+                outline_status = json!({
+                    "matched": true,
+                    "volume_title": volume.title,
+                    "chapter_title": chapter.title,
+                    "chapter_position": idx + 1,
+                    "total_chapters_in_volume": volume.children.len(),
+                    "status": chapter.status,
+                });
+            } else {
+                gaps.push(json!({
+                    "kind": "outline_chapter_missing",
+                    "severity": "warning",
+                    "message": "大纲中没有精确匹配当前章节，已使用卷级信息和用户输入构建写作契约。",
+                    "must_not_invent": true,
+                }));
+                scene_function = format!("根据当前卷《{}》的主线推进本章", volume.title);
+                outline_status = json!({
+                    "matched": false,
+                    "volume_title": volume.title,
+                    "reason": "chapter_not_found",
+                });
+            }
+        } else {
+            gaps.push(json!({
+                "kind": "outline_volume_missing",
+                "severity": "warning",
+                "message": "大纲中没有精确匹配当前卷，写作时只能参考全局大纲和已有正文。",
+                "must_not_invent": true,
+            }));
+        }
+    } else {
+        gaps.push(json!({
+            "kind": "outline_missing",
+            "severity": "warning",
+            "message": "未找到或无法解析 outline.yaml，无法生成完整章节契约。",
+            "must_not_invent": true,
+        }));
+    }
+
+    if required_beats.is_empty() {
+        required_beats.push("围绕当前章节标题和前文状态推进剧情，不自行补设定。".to_string());
+    }
+    if scene_function.trim().is_empty() {
+        scene_function = "承接前文，完成当前章节的剧情推进。".to_string();
+    }
+    if ending_hook.trim().is_empty() {
+        ending_hook =
+            "在合适的情节点自然收束，并保留下一章可承接的动作、问题或情绪余波。".to_string();
+    }
+
+    json!({
+        "volume_title": request.volume_title,
+        "chapter_title": request.chapter_title,
+        "chapter_index": request.chapter_index,
+        "target_words": if request.long_context { 4000 } else { 3000 },
+        "scene_function": scene_function,
+        "emotional_target": emotional_target,
+        "required_beats": required_beats,
+        "forbidden_moves": [
+            "不得改写已确认角色状态、关系、伏笔和时间线。",
+            "不得把缺失信息自行补成新设定。",
+            "不得在正文中输出提纲、分析、工具调用记录或写作说明。"
+        ],
+        "ending_hook": ending_hook,
+        "outline_status": outline_status,
+    })
+}
+
+fn build_opening_bridge(previous: &[serde_json::Value]) -> serde_json::Value {
+    let Some(last) = previous.last() else {
+        return json!({
+            "available": false,
+            "gap": "没有可读取的上一章正文，开头需要依据大纲和角色状态自然起笔。",
+            "must_continue_from": "",
+        });
+    };
+
+    let tail = get_json_string(last, "tail_excerpt");
+    let bridge_excerpt = tail_excerpt(&tail, 900);
+    json!({
+        "available": true,
+        "source": {
+            "volume": get_json_string(last, "volume"),
+            "filename": get_json_string(last, "filename"),
+            "title": get_json_string(last, "title"),
+        },
+        "previous_tail_excerpt": bridge_excerpt,
+        "must_continue_from": "本章开头必须优先承接上一章末尾的地点、动作、人物情绪和未完成问题。",
+    })
+}
+
+fn build_continuity_facts(
+    characters: &[serde_json::Value],
+    active_plot_threads: &[serde_json::Value],
+    timelines: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    let mut facts = Vec::new();
+
+    for character in characters {
+        let profile = character.get("profile").cloned().unwrap_or_default();
+        let latest_state = character.get("latest_state").cloned().unwrap_or_default();
+        facts.push(json!({
+            "kind": "character_state",
+            "name": profile.get("name").and_then(|v| v.as_str()).unwrap_or("未知角色"),
+            "fact": {
+                "profile": profile,
+                "latest_state": latest_state,
+            },
+            "source_ref": profile.get("first_appearance").and_then(|v| v.as_str()).unwrap_or("knowledge/characters.yaml"),
+            "confidence": "confirmed",
+            "conflict": false,
+        }));
+    }
+
+    for thread in active_plot_threads {
+        facts.push(json!({
+            "kind": "plot_thread",
+            "name": thread.get("name").and_then(|v| v.as_str()).unwrap_or("未命名伏笔"),
+            "fact": thread,
+            "source_ref": "knowledge/plot_threads.yaml",
+            "confidence": "confirmed",
+            "conflict": false,
+        }));
+    }
+
+    for timeline in timelines {
+        facts.push(json!({
+            "kind": "timeline",
+            "name": timeline.get("name").and_then(|v| v.as_str()).unwrap_or("时间线"),
+            "fact": timeline,
+            "source_ref": "knowledge/timelines.yaml",
+            "confidence": "confirmed",
+            "conflict": false,
+        }));
+    }
+
+    facts
+}
+
 fn compact_outline_focus(
     outline: &OutlineData,
     volume_title: Option<&str>,
@@ -248,8 +492,11 @@ fn compact_outline_focus(
     }
 }
 
-/// 构建确定性的写作上下文包，减少模型自行摸索工具造成的漏读、乱读和上下文膨胀。
-pub async fn prepare_chapter_context(project_path: &str, request: ChapterContextRequest) -> String {
+/// 构建旧版上下文包，供 v2 包装层复用并保持旧字段兼容。
+async fn build_legacy_chapter_context_pack(
+    project_path: &str,
+    request: ChapterContextRequest,
+) -> String {
     let volume_title = request.volume_title.as_deref().unwrap_or("");
     let volume_folder = sanitize_fs_name(volume_title);
     let chapter_title = request.chapter_title.as_deref().unwrap_or("");
@@ -460,4 +707,252 @@ pub async fn prepare_chapter_context(project_path: &str, request: ChapterContext
     });
 
     serde_json::to_string_pretty(&context).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// 构建 ContextPackV2：在旧字段基础上增加章节契约、前文承接、缺口、来源和预算信息。
+pub async fn build_chapter_context_pack(
+    project_path: &str,
+    request: ChapterContextRequest,
+) -> serde_json::Value {
+    let legacy_text = build_legacy_chapter_context_pack(project_path, request.clone()).await;
+    let legacy: serde_json::Value =
+        serde_json::from_str(&legacy_text).unwrap_or_else(|_| json!({}));
+    let volume_title = request.volume_title.as_deref().unwrap_or("");
+    let volume_folder = sanitize_fs_name(volume_title);
+    let previous = legacy
+        .get("previous_chapters")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let summaries = legacy
+        .get("tiered_summaries")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let characters = legacy
+        .get("characters")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let active_plot_threads = legacy
+        .get("active_plot_threads")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let timelines = legacy
+        .get("timelines")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut gaps = Vec::new();
+    if previous.is_empty() {
+        gaps.push(json!({
+            "kind": "previous_chapters_missing",
+            "severity": "warning",
+            "message": "未读取到上一章正文，开头承接只能依赖大纲、摘要和角色状态。",
+            "must_not_invent": true,
+        }));
+    }
+    for character in &characters {
+        let profile = character.get("profile").cloned().unwrap_or_default();
+        let name = profile
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("未知角色");
+        if profile.get("warning").is_some() {
+            gaps.push(json!({
+                "kind": "character_profile_missing",
+                "severity": "warning",
+                "name": name,
+                "message": format!("知识库中缺少角色「{}」的精确档案，写作时不得补设定。", name),
+                "must_not_invent": true,
+            }));
+        }
+        if character.get("latest_state").is_none()
+            || character.get("latest_state") == Some(&serde_json::Value::Null)
+        {
+            gaps.push(json!({
+                "kind": "character_state_missing",
+                "severity": "warning",
+                "name": name,
+                "message": format!("角色「{}」缺少最新状态快照，写作时应保守承接。", name),
+                "must_not_invent": true,
+            }));
+        }
+    }
+
+    let outline_data = load_outline_data(project_path);
+    let chapter_contract =
+        build_chapter_contract(outline_data.as_ref(), &request, &volume_folder, &mut gaps);
+    let opening_bridge = build_opening_bridge(&previous);
+    let continuity_facts = build_continuity_facts(&characters, &active_plot_threads, &timelines);
+    let source_refs = json!({
+        "outline": if outline_data.is_some() { json!("outline.yaml") } else { serde_json::Value::Null },
+        "previous_chapters": previous.iter().map(|item| {
+            json!({
+                "volume": item.get("volume"),
+                "filename": item.get("filename"),
+                "title": item.get("title"),
+            })
+        }).collect::<Vec<_>>(),
+        "knowledge_categories": ["character", "plot_thread", "timeline"],
+        "summaries": summaries.iter().map(|item| {
+            json!({
+                "id": item.get("id"),
+                "title": item.get("title"),
+                "tier": item.get("tier"),
+                "range": item.get("range"),
+            })
+        }).collect::<Vec<_>>(),
+    });
+    let style_directives = json!({
+        "status": "pending_skill_integration",
+        "rules": [
+            "句子、节奏和视角必须服务于本章契约。",
+            "优先保持项目既有风格；缺少 skill 时不要模仿未知作者。",
+            "正文中不得出现提纲、分析、工具调用记录或写作说明。"
+        ],
+        "source_skill_entries": [],
+    });
+    let estimated_chars = legacy_text.chars().count();
+    let context_hash = stable_hash_hex(&legacy_text);
+
+    let mut context = legacy.as_object().cloned().unwrap_or_default();
+    context.insert("context_pack_version".to_string(), json!(2));
+    context.insert(
+        "schema".to_string(),
+        json!("novel_ai_writer.context_pack.v2"),
+    );
+    context.insert("chapter_contract".to_string(), chapter_contract);
+    context.insert("opening_bridge".to_string(), opening_bridge);
+    context.insert("continuity_facts".to_string(), json!(continuity_facts));
+    context.insert("context_gaps".to_string(), json!(gaps));
+    context.insert("style_directives".to_string(), style_directives);
+    context.insert("source_refs".to_string(), source_refs);
+    context.insert(
+        "budget".to_string(),
+        json!({
+            "estimated_chars": estimated_chars,
+            "estimated_tokens": estimate_tokens_from_chars(estimated_chars),
+            "long_context": request.long_context,
+            "hash": context_hash,
+        }),
+    );
+    context.insert("legacy".to_string(), legacy);
+    context.insert(
+        "usage_instruction".to_string(),
+        json!("写作前请优先读取 chapter_contract 与 opening_bridge；continuity_facts 是不可违背事实源；context_gaps 中标记 must_not_invent 的信息不得自行补设定。旧字段保留在 legacy 和同名顶层字段中用于兼容。"),
+    );
+
+    serde_json::Value::Object(context)
+}
+
+/// 构建确定性的写作上下文包，供模型工具调用和非工具模型降级路径使用。
+pub async fn prepare_chapter_context(project_path: &str, request: ChapterContextRequest) -> String {
+    let context = build_chapter_context_pack(project_path, request).await;
+    serde_json::to_string_pretty(&context).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// 仅预览当前章节上下文，不调用模型。前端用它在生成前展示契约、缺口和预算。
+#[tauri::command]
+pub async fn preview_chapter_context(
+    project_path: String,
+    volume_title: Option<String>,
+    chapter_title: Option<String>,
+    chapter_index: Option<usize>,
+    involved_characters: Option<Vec<String>>,
+    llm_long_context_enabled: Option<bool>,
+) -> Result<GenericResult, String> {
+    let long_context = llm_long_context_enabled.unwrap_or(false);
+    let request = ChapterContextRequest {
+        volume_title,
+        chapter_title,
+        chapter_index,
+        involved_characters: involved_characters.unwrap_or_default(),
+        max_previous_chapters: if long_context {
+            if chapter_index.unwrap_or(1) > 10 {
+                12
+            } else {
+                4
+            }
+        } else if chapter_index.unwrap_or(1) > 2 {
+            3
+        } else {
+            1
+        },
+        include_summaries: true,
+        long_context,
+    };
+
+    let context = build_chapter_context_pack(&project_path, request).await;
+    Ok(GenericResult {
+        success: true,
+        data: Some(serde_json::to_string_pretty(&context).unwrap_or_else(|_| "{}".to_string())),
+        error: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_project_dir() -> std::path::PathBuf {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("novel-ai-writer-context-test-{}", suffix))
+    }
+
+    #[test]
+    fn opening_bridge_reports_gap_without_previous_chapter() {
+        let bridge = build_opening_bridge(&[]);
+
+        assert_eq!(bridge["available"], json!(false));
+        assert!(bridge["gap"].as_str().unwrap_or("").contains("上一章"));
+    }
+
+    #[test]
+    fn context_hash_is_stable_for_same_input() {
+        let first = stable_hash_hex("same context");
+        let second = stable_hash_hex("same context");
+        let different = stable_hash_hex("other context");
+
+        assert_eq!(first, second);
+        assert_ne!(first, different);
+    }
+
+    #[tokio::test]
+    async fn context_pack_v2_keeps_legacy_fields_and_reports_gaps() {
+        let dir = temp_project_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let request = ChapterContextRequest {
+            volume_title: Some("第一卷".to_string()),
+            chapter_title: Some("第一章".to_string()),
+            chapter_index: Some(1),
+            max_previous_chapters: 1,
+            include_summaries: true,
+            ..Default::default()
+        };
+
+        let context = build_chapter_context_pack(dir.to_str().unwrap(), request).await;
+        let gaps = context["context_gaps"].as_array().unwrap();
+
+        assert_eq!(context["context_pack_version"], json!(2));
+        assert_eq!(context["schema"], json!("novel_ai_writer.context_pack.v2"));
+        assert!(context.get("previous_chapters").is_some());
+        assert!(context.get("legacy").is_some());
+        assert!(context.get("chapter_contract").is_some());
+        assert!(context.get("opening_bridge").is_some());
+        assert!(context.get("budget").is_some());
+        assert!(gaps.iter().any(|gap| gap["kind"] == "outline_missing"));
+        assert!(gaps
+            .iter()
+            .any(|gap| gap["kind"] == "previous_chapters_missing"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
