@@ -2,6 +2,7 @@ use chrono::Local;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -156,7 +157,36 @@ pub struct ImportResult {
     pub total_chapters: usize,
     pub first_chapter_title: String,
     pub last_chapter_title: String,
+    pub boundary_table: ChapterBoundaryTable,
     pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct ChapterBoundaryTable {
+    pub schema_version: u32,
+    pub novel_id: String,
+    pub source_file: String,
+    pub status: String, // "detected" | "confirmed"
+    pub detection_method: String,
+    pub confidence: f64,
+    pub total_chapters: usize,
+    pub total_chars: usize,
+    pub chapters: Vec<ChapterBoundary>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct ChapterBoundary {
+    pub chapter_id: String,
+    pub filename: String,
+    pub chapter_index: usize,
+    pub title: String,
+    pub char_count: usize,
+    pub start_offset: usize,
+    pub end_offset: usize,
+    pub confidence: f64,
+    pub content_hash: String,
 }
 
 // ============================================================
@@ -195,7 +225,7 @@ struct AnalysisState {
 #[derive(Clone)]
 struct WorkItem {
     batch_index: usize,
-    chapter_texts: Vec<(usize, String)>, // (chapter_num, text)
+    chapter_texts: Vec<(ChapterBoundary, String)>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -341,6 +371,143 @@ fn write_skill_summary(skill_dir: &Path, summary: &SkillSummary) -> Result<(), S
     let path = skill_dir.join("summary.yaml");
     let content = serde_yaml::to_string(summary).map_err(|e| format!("序列化总结失败: {}", e))?;
     std::fs::write(&path, content).map_err(|e| format!("写入总结失败: {}", e))
+}
+
+fn boundary_table_path(skill_dir: &Path, novel_id: &str) -> PathBuf {
+    skill_dir
+        .join("novels")
+        .join(novel_id)
+        .join("chapter_boundaries.yaml")
+}
+
+fn read_chapter_boundaries(skill_dir: &Path, novel_id: &str) -> Option<ChapterBoundaryTable> {
+    let content = std::fs::read_to_string(boundary_table_path(skill_dir, novel_id)).ok()?;
+    serde_yaml::from_str(&content).ok()
+}
+
+fn write_chapter_boundaries(
+    skill_dir: &Path,
+    novel_id: &str,
+    table: &ChapterBoundaryTable,
+) -> Result<(), String> {
+    let path = boundary_table_path(skill_dir, novel_id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建章节边界目录失败: {}", e))?;
+    }
+    let content =
+        serde_yaml::to_string(table).map_err(|e| format!("序列化章节边界表失败: {}", e))?;
+    std::fs::write(path, content).map_err(|e| format!("写入章节边界表失败: {}", e))
+}
+
+fn stable_content_hash(text: &str) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+fn make_chapter_id(index: usize, title: &str, content: &str) -> String {
+    let normalized_title = title
+        .chars()
+        .filter(|c| {
+            c.is_ascii_alphanumeric()
+                || *c == '_'
+                || *c == '-'
+                || ('\u{4e00}'..='\u{9fff}').contains(c)
+        })
+        .take(24)
+        .collect::<String>();
+    let title_part = if normalized_title.is_empty() {
+        "chapter".to_string()
+    } else {
+        normalized_title
+    };
+    format!(
+        "ch_{:04}_{}_{}",
+        index,
+        title_part,
+        &stable_content_hash(content)[..8]
+    )
+}
+
+fn chapter_boundary_confidence(
+    title: &str,
+    content: &str,
+    detection_method: &str,
+    total_chapters: usize,
+) -> f64 {
+    let mut score: f64 = if detection_method == "custom_regex" {
+        0.86
+    } else {
+        0.78
+    };
+    if title != "全文" && !title.trim().is_empty() {
+        score += 0.06;
+    }
+    if content.chars().count() >= 500 {
+        score += 0.04;
+    }
+    if total_chapters >= 5 {
+        score += 0.04;
+    }
+    score.clamp(0.35, 0.98)
+}
+
+fn build_chapter_boundary_table(
+    novel_id: &str,
+    source_file: &str,
+    chapters: &[(String, String)],
+    detection_method: &str,
+    status: &str,
+) -> ChapterBoundaryTable {
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut cursor = 0usize;
+    let total_chapters = chapters.len();
+    let boundaries: Vec<ChapterBoundary> = chapters
+        .iter()
+        .enumerate()
+        .map(|(i, (title, content))| {
+            let chapter_index = i + 1;
+            let char_count = content.chars().count();
+            let start_offset = cursor;
+            cursor += char_count;
+            let end_offset = cursor;
+            ChapterBoundary {
+                chapter_id: make_chapter_id(chapter_index, title, content),
+                filename: format!("{:03}.txt", chapter_index),
+                chapter_index,
+                title: title.clone(),
+                char_count,
+                start_offset,
+                end_offset,
+                confidence: chapter_boundary_confidence(
+                    title,
+                    content,
+                    detection_method,
+                    total_chapters,
+                ),
+                content_hash: stable_content_hash(content),
+            }
+        })
+        .collect();
+    let confidence = if boundaries.is_empty() {
+        0.0
+    } else {
+        boundaries.iter().map(|b| b.confidence).sum::<f64>() / boundaries.len() as f64
+    };
+
+    ChapterBoundaryTable {
+        schema_version: 1,
+        novel_id: novel_id.to_string(),
+        source_file: source_file.to_string(),
+        status: status.to_string(),
+        detection_method: detection_method.to_string(),
+        confidence,
+        total_chapters,
+        total_chars: boundaries.iter().map(|b| b.char_count).sum(),
+        chapters: boundaries,
+        created_at: now.clone(),
+        updated_at: now,
+    }
 }
 
 /// Read all KB entries across all dimension categories for a skill
@@ -1087,8 +1254,7 @@ fn split_by_regex(text: &str, re: &regex::Regex) -> Vec<(String, String)> {
     }
 }
 
-/// Auto-detect the best chapter splitting strategy
-fn auto_split_chapters(text: &str) -> Vec<(String, String)> {
+fn auto_split_chapters_with_method(text: &str) -> (Vec<(String, String)>, String) {
     let candidates = chapter_candidate_patterns();
     let text_len = text.len();
 
@@ -1136,11 +1302,11 @@ fn auto_split_chapters(text: &str) -> Vec<(String, String)> {
     }
 
     match best {
-        Some((_, chapters, _)) => chapters,
+        Some((_, chapters, name)) => (chapters, name.to_string()),
         None => {
             // Last resort: try splitting by blank-line separated blocks if they look like chapters
             // Or just return the whole text
-            vec![("全文".into(), text.to_string())]
+            (vec![("全文".into(), text.to_string())], "全文".into())
         }
     }
 }
@@ -1226,7 +1392,14 @@ pub async fn preview_novel_chapters(
     }
 
     // Auto-detect result
-    let auto_chapters = auto_split_chapters(&raw);
+    let (auto_chapters, auto_method) = auto_split_chapters_with_method(&raw);
+    let preview_boundary_table = build_chapter_boundary_table(
+        "preview",
+        &file_path,
+        &auto_chapters,
+        &auto_method,
+        "detected",
+    );
 
     Ok(serde_json::json!({
         "total_chars": total_chars,
@@ -1237,6 +1410,8 @@ pub async fn preview_novel_chapters(
         "pattern_results": pattern_results,
         "auto_detected_chapters": auto_chapters.len(),
         "auto_first_5_titles": auto_chapters.iter().take(5).map(|(t, _)| t.clone()).collect::<Vec<_>>(),
+        "auto_detection_method": auto_method,
+        "boundary_table": preview_boundary_table,
     }))
 }
 
@@ -1270,14 +1445,15 @@ pub async fn import_novel_to_skill(
     };
 
     // Chapter splitting: use user pattern or auto-detect
-    let chapters: Vec<(String, String)> = if let Some(ref custom) = chapter_pattern {
-        // User-provided custom regex
-        let re = regex::Regex::new(custom).map_err(|e| format!("章节正则无效: {}", e))?;
-        split_by_regex(&raw, &re)
-    } else {
-        // Auto-detect: try multiple common patterns, pick the one that gives best results
-        auto_split_chapters(&raw)
-    };
+    let (chapters, detection_method): (Vec<(String, String)>, String) =
+        if let Some(ref custom) = chapter_pattern {
+            // User-provided custom regex
+            let re = regex::Regex::new(custom).map_err(|e| format!("章节正则无效: {}", e))?;
+            (split_by_regex(&raw, &re), "custom_regex".into())
+        } else {
+            // Auto-detect: try multiple common patterns, pick the one that gives best results
+            auto_split_chapters_with_method(&raw)
+        };
 
     // Write each chapter
     for (i, (_, content)) in chapters.iter().enumerate() {
@@ -1289,6 +1465,14 @@ pub async fn import_novel_to_skill(
     let total = chapters.len();
     let first_title = chapters.first().map(|(t, _)| t.clone()).unwrap_or_default();
     let last_title = chapters.last().map(|(t, _)| t.clone()).unwrap_or_default();
+    let boundary_table = build_chapter_boundary_table(
+        &novel_id,
+        &file_path,
+        &chapters,
+        &detection_method,
+        "confirmed",
+    );
+    write_chapter_boundaries(&skill_dir, &novel_id, &boundary_table)?;
 
     // Save novel metadata
     let novel = SourceNovel {
@@ -1316,6 +1500,7 @@ pub async fn import_novel_to_skill(
         total_chapters: total,
         first_chapter_title: first_title,
         last_chapter_title: last_title,
+        boundary_table,
         error: None,
     })
 }
@@ -1537,11 +1722,65 @@ pub async fn start_skill_analysis(
         });
     }
 
-    // Read all chapter texts (no truncation — full content preserved)
-    let mut chapter_texts: Vec<(usize, String)> = Vec::new();
+    // Read all chapter texts with Stage 0 boundary metadata.
+    let boundary_table = read_chapter_boundaries(&skill_dir, &novel_id).unwrap_or_else(|| {
+        let fallback_chapters: Vec<(String, String)> = chapter_files
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let title = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("chapter")
+                    .to_string();
+                let text = std::fs::read_to_string(path).unwrap_or_default();
+                (format!("第{}章 {}", i + 1, title), text)
+            })
+            .collect();
+        build_chapter_boundary_table(
+            &novel_id,
+            "",
+            &fallback_chapters,
+            "existing_chapter_files",
+            "detected",
+        )
+    });
+    let boundary_by_filename: HashMap<String, ChapterBoundary> = boundary_table
+        .chapters
+        .iter()
+        .cloned()
+        .map(|b| (b.filename.clone(), b))
+        .collect();
+    let mut chapter_texts: Vec<(ChapterBoundary, String)> = Vec::new();
     for (i, path) in chapter_files.iter().enumerate() {
         let text = std::fs::read_to_string(path).unwrap_or_default();
-        chapter_texts.push((i + 1, text));
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let boundary = boundary_by_filename
+            .get(&filename)
+            .cloned()
+            .unwrap_or_else(|| {
+                let chapter_index = i + 1;
+                ChapterBoundary {
+                    chapter_id: make_chapter_id(chapter_index, &filename, &text),
+                    filename,
+                    chapter_index,
+                    title: path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("chapter")
+                        .to_string(),
+                    char_count: text.chars().count(),
+                    start_offset: 0,
+                    end_offset: text.chars().count(),
+                    confidence: 0.55,
+                    content_hash: stable_content_hash(&text),
+                }
+            });
+        chapter_texts.push((boundary, text));
     }
 
     // Dynamic batching: group chapters so each batch's total char count stays
@@ -1552,12 +1791,12 @@ pub async fn start_skill_analysis(
     let batch_char_budget = context_length
         .map(|ctx| calc_batch_char_budget(ctx))
         .unwrap_or(60_000);
-    let batches: Vec<Vec<(usize, String)>> = {
-        let mut result: Vec<Vec<(usize, String)>> = Vec::new();
-        let mut current_batch: Vec<(usize, String)> = Vec::new();
+    let batches: Vec<Vec<(ChapterBoundary, String)>> = {
+        let mut result: Vec<Vec<(ChapterBoundary, String)>> = Vec::new();
+        let mut current_batch: Vec<(ChapterBoundary, String)> = Vec::new();
         let mut current_chars: usize = 0;
 
-        for (idx, text) in &chapter_texts {
+        for (boundary, text) in &chapter_texts {
             let ch_chars = text.chars().count();
 
             // If adding this chapter would exceed budget AND batch is non-empty, start a new batch
@@ -1569,7 +1808,7 @@ pub async fn start_skill_analysis(
             }
 
             current_chars += ch_chars;
-            current_batch.push((*idx, text.clone()));
+            current_batch.push((boundary.clone(), text.clone()));
         }
 
         if !current_batch.is_empty() {
@@ -1763,8 +2002,16 @@ pub async fn start_skill_analysis(
                         None => break, // Queue empty
                     };
 
-                    let start_ch = item.chapter_texts.first().map(|(n, _)| *n).unwrap_or(0);
-                    let end_ch = item.chapter_texts.last().map(|(n, _)| *n).unwrap_or(0);
+                    let start_ch = item
+                        .chapter_texts
+                        .first()
+                        .map(|(b, _)| b.chapter_index)
+                        .unwrap_or(0);
+                    let end_ch = item
+                        .chapter_texts
+                        .last()
+                        .map(|(b, _)| b.chapter_index)
+                        .unwrap_or(0);
                     let ch_count = item.chapter_texts.len();
 
                     // Update worker status
@@ -1783,8 +2030,16 @@ pub async fn start_skill_analysis(
 
                     // Build chapter text
                     let mut chapters_text = String::new();
-                    for (num, text) in &item.chapter_texts {
-                        chapters_text.push_str(&format!("\n\n--- 第{}章 ---\n{}", num, text));
+                    for (boundary, text) in &item.chapter_texts {
+                        chapters_text.push_str(&format!(
+                            "\n\n--- 第{}章 | {} | file={} | chapter_id={} | hash={} ---\n{}",
+                            boundary.chapter_index,
+                            boundary.title,
+                            boundary.filename,
+                            boundary.chapter_id,
+                            boundary.content_hash,
+                            text
+                        ));
                     }
 
                     // Streaming LLM call for ALL dimensions
@@ -2808,5 +3063,33 @@ mod tests {
             ANALYSIS_MODE_COHERENT_SERIAL
         );
         assert_eq!(normalize_analysis_mode(None), ANALYSIS_MODE_COHERENT_SERIAL);
+    }
+
+    #[test]
+    fn chapter_boundary_table_records_stage_zero_metadata() {
+        let chapters = vec![
+            (
+                "第一章 开端".to_string(),
+                "第一章 开端\n正文内容一".repeat(40),
+            ),
+            (
+                "第二章 转折".to_string(),
+                "第二章 转折\n正文内容二".repeat(40),
+            ),
+        ];
+
+        let table =
+            build_chapter_boundary_table("novel-1", "book.txt", &chapters, "第X章", "confirmed");
+
+        assert_eq!(table.schema_version, 1);
+        assert_eq!(table.status, "confirmed");
+        assert_eq!(table.total_chapters, 2);
+        assert_eq!(table.chapters[0].filename, "001.txt");
+        assert_eq!(table.chapters[0].chapter_index, 1);
+        assert_eq!(table.chapters[0].title, "第一章 开端");
+        assert!(table.chapters[0].char_count > 0);
+        assert_eq!(table.chapters[1].start_offset, table.chapters[0].end_offset);
+        assert!(table.chapters[0].confidence >= 0.78);
+        assert!(table.chapters[0].chapter_id.starts_with("ch_0001_"));
     }
 }

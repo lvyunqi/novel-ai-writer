@@ -14,7 +14,7 @@ import {
     listSkills, getSkill, createSkill, deleteSkill,
     importNovelToSkill, startSkillAnalysis, getAnalysisProgress, cancelSkillAnalysis,
     listSkillKBEntries, deleteSkillKBEntry, previewNovelChapters, queryModelContext,
-    type SkillMeta, type SkillKBEntry, type AnalysisProgress, type ImportResult, type ModelContextInfo, type AnalysisMode
+    type SkillMeta, type SkillKBEntry, type AnalysisProgress, type ImportResult, type ModelContextInfo, type AnalysisMode, type ChapterBoundaryTable
 } from '../lib/api';
 
 // Dimension metadata
@@ -698,6 +698,7 @@ export function Skills() {
 
     const renderImportView = () => {
         const patternResults = (previewData?.pattern_results as Array<{name: string; matches: number; first_5: string[]}>) || [];
+        const boundaryPreview = previewData?.boundary_table as ChapterBoundaryTable | undefined;
 
         return (
         <div className="h-full flex flex-col">
@@ -826,6 +827,32 @@ export function Skills() {
                             </div>
                         )}
 
+                        {boundaryPreview && (
+                            <div className="glass-panel border border-blue-500/20 rounded-lg p-4">
+                                <div className="flex items-center gap-2 text-blue-400 mb-2">
+                                    <BookOpen className="w-4 h-4" />
+                                    <span className="text-sm font-medium">章节边界表预览</span>
+                                </div>
+                                <p className="text-xs text-muted-foreground">
+                                    方法: <strong className="text-foreground">{boundaryPreview.detection_method}</strong>
+                                    · 置信度: <strong className="text-foreground">{Math.round(boundaryPreview.confidence * 100)}%</strong>
+                                    · 总字数: <strong className="text-foreground">{boundaryPreview.total_chars.toLocaleString()}</strong>
+                                </p>
+                                <div className="mt-3 max-h-44 overflow-y-auto space-y-1">
+                                    {boundaryPreview.chapters.slice(0, 12).map(ch => (
+                                        <div key={ch.chapter_id} className="grid grid-cols-[3rem_1fr_4rem] gap-2 text-xs">
+                                            <span className="font-mono text-muted-foreground">{ch.filename}</span>
+                                            <span className="truncate text-foreground">{ch.title}</span>
+                                            <span className="text-right text-muted-foreground">{ch.char_count.toLocaleString()}</span>
+                                        </div>
+                                    ))}
+                                    {boundaryPreview.chapters.length > 12 && (
+                                        <div className="text-xs text-muted-foreground">还有 {boundaryPreview.chapters.length - 12} 章将在导入后写入 confirmed 缓存。</div>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+
                         {/* Text preview */}
                         <details className="glass-panel border border-border/30 rounded-lg">
                             <summary className="px-4 py-3 text-sm font-medium cursor-pointer hover:bg-muted/30 transition-colors">
@@ -883,6 +910,10 @@ export function Skills() {
                                 共解析 <strong className="text-foreground">{importResult.total_chapters}</strong> 章
                                 {importResult.first_chapter_title && <> · 首章: {importResult.first_chapter_title}</>}
                                 {importResult.last_chapter_title && <> · 末章: {importResult.last_chapter_title}</>}
+                            </p>
+                            <p className="text-xs text-muted-foreground mt-2">
+                                章节边界已确认并缓存 · 方法 {importResult.boundary_table.detection_method}
+                                · 置信度 {Math.round(importResult.boundary_table.confidence * 100)}%
                             </p>
                         </div>
 

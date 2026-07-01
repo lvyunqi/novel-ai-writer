@@ -14,16 +14,20 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added P5 Stage 0 chapter boundary tables: import/preview now produce filename/index/title/char-count/offset/confidence/hash records, confirmed imports cache `chapter_boundaries.yaml`, skill analysis reads boundary metadata into prompts, and the skill import UI previews/acknowledges boundaries.
 - Added P5 skill analysis mode plumbing: skill meta now records schema version and `analysis_mode`, default analysis is coherent serial with one chapter/worker, fast parallel remains an advanced frontend option, progress reports the active mode, and cancellation explains cached resume behavior.
 - Added StateDelta sync tracking and rollback: confirmed writes now record a chapter content hash, the writing page warns on stale state, and users can re-extract or rollback per-chapter knowledge/state/summary artifacts.
 - Added a chapter-level generation lock to `agent_write` so multiple windows cannot generate the same project/volume/chapter at once, and added lock regression coverage for both generation and StateDelta confirmation.
 - Added deterministic write-after summaries for confirmed StateDelta changes, upserting a Tier 1 chapter status brief that ContextPackV2 can read without another model call.
-- Extended confirmed StateDelta write-in to character state snapshots and added an agent-context regression test proving the next chapter context pack reads the newly written latest state.
 
 ## Next Step
-- Implement Stage 0 chapter boundary table and confirmed boundary cache for skill analysis.
+- Implement Stage 1 coherent thin-read rolling memory outputs for skill analysis.
 
 ## Verification Baseline
+- `cargo test skill::tests` passed for P5 Stage 0 chapter boundaries: 3 tests.
+- `cargo check` passed for P5 Stage 0 with only the existing `UnifiedBatchResult` dead_code warning.
+- `npm run build` passed for P5 Stage 0 UI with the existing large Vite chunk warning.
+- `git diff --check` passed for P5 Stage 0 with only Windows LF-to-CRLF warnings.
 - `cargo test state_delta` passed for StateDelta rollback/resync support: 14 tests.
 - `cargo test agent_context` passed after rollback/resync changes: 4 tests.
 - `cargo check` passed after rollback/resync changes with only the existing `UnifiedBatchResult` dead_code warning.

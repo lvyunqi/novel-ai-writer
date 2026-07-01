@@ -602,7 +602,34 @@ export interface ImportResult {
     total_chapters: number;
     first_chapter_title: string;
     last_chapter_title: string;
+    boundary_table: ChapterBoundaryTable;
     error?: string;
+}
+
+export interface ChapterBoundaryTable {
+    schema_version: number;
+    novel_id: string;
+    source_file: string;
+    status: 'detected' | 'confirmed' | string;
+    detection_method: string;
+    confidence: number;
+    total_chapters: number;
+    total_chars: number;
+    chapters: ChapterBoundary[];
+    created_at: string;
+    updated_at: string;
+}
+
+export interface ChapterBoundary {
+    chapter_id: string;
+    filename: string;
+    chapter_index: number;
+    title: string;
+    char_count: number;
+    start_offset: number;
+    end_offset: number;
+    confidence: number;
+    content_hash: string;
 }
 
 export interface AnalysisProgress {
@@ -687,7 +714,7 @@ export async function importNovelToSkill(
     try {
         return await invoke<ImportResult>('import_novel_to_skill', { skillId, filePath, title, author, chapterPattern });
     } catch (error) {
-        return { success: false, novel_id: '', total_chapters: 0, first_chapter_title: '', last_chapter_title: '', error: String(error) };
+        return { success: false, novel_id: '', total_chapters: 0, first_chapter_title: '', last_chapter_title: '', boundary_table: { schema_version: 1, novel_id: '', source_file: '', status: 'detected', detection_method: '', confidence: 0, total_chapters: 0, total_chars: 0, chapters: [], created_at: '', updated_at: '' }, error: String(error) };
     }
 }
 
