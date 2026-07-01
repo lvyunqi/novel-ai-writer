@@ -1137,6 +1137,32 @@ export function Skills() {
                             </div>
                         </div>
 
+                        {p?.stage_statuses && p.stage_statuses.length > 0 && (
+                            <div className="glass-panel border border-border/30 rounded-lg px-4 py-3">
+                                <h3 className="text-sm font-medium text-muted-foreground mb-3">阶段进度</h3>
+                                <div className="space-y-2">
+                                    {p.stage_statuses.map(stage => (
+                                        <div key={stage.id} className="flex items-start gap-3 text-xs">
+                                            <span className={`mt-0.5 w-2 h-2 rounded-full flex-shrink-0 ${
+                                                stage.status === 'done' ? 'bg-green-400' :
+                                                stage.status === 'running' ? 'bg-yellow-400 animate-pulse' :
+                                                stage.status === 'error' ? 'bg-red-400' :
+                                                stage.status === 'skipped' ? 'bg-muted-foreground/40' :
+                                                'bg-muted'
+                                            }`} />
+                                            <div className="min-w-0 flex-1">
+                                                <div className="flex items-center gap-2">
+                                                    <span className="font-medium text-foreground">{stage.name}</span>
+                                                    <span className="text-muted-foreground">{stage.status}</span>
+                                                </div>
+                                                {stage.detail && <p className="text-muted-foreground mt-0.5">{stage.detail}</p>}
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
+
                         {/* Progress bar */}
                         <div>
                             <div className="flex justify-between text-sm mb-2">

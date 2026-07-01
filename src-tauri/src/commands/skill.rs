@@ -1,5 +1,6 @@
 use chrono::Local;
 use futures_util::StreamExt;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -196,6 +197,7 @@ pub struct ChapterBoundary {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct AnalysisProgress {
     pub analysis_mode: String,
+    pub stage_statuses: Vec<AnalysisStageStatus>,
     pub total_tasks: usize,
     pub completed_tasks: usize,
     pub failed_tasks: usize,
@@ -204,6 +206,15 @@ pub struct AnalysisProgress {
     pub latest_technique: String,
     pub phase: String, // "analyzing" | "synthesizing" | "summarizing" | "done" | "error" | "cancelled"
     pub phase_detail: String, // extra info about current phase
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AnalysisStageStatus {
+    pub id: String,
+    pub name: String,
+    pub status: String, // "pending" | "running" | "done" | "skipped" | "error"
+    pub detail: String,
+    pub artifact_path: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -250,6 +261,61 @@ struct ExtractedPattern {
     pub frequency: String,
     pub applicable_scenes: Vec<String>,
     pub quality_score: f64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+struct ThinReadSummary {
+    pub schema_version: u32,
+    pub novel_id: String,
+    pub mainline_overview: String,
+    pub initial_characters: Vec<String>,
+    pub genre_selling_points: Vec<String>,
+    pub emotion_curve_draft: Vec<String>,
+    pub style_draft: Vec<String>,
+    pub chapter_index: Vec<ThinReadChapterMarker>,
+    pub source_chapters: Vec<usize>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+struct ThinReadChapterMarker {
+    pub chapter_index: usize,
+    pub title: String,
+    pub char_count: usize,
+    pub role_hint: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+struct RollingMemory {
+    pub schema_version: u32,
+    pub novel_id: String,
+    pub processed_chapters: Vec<usize>,
+    pub chapter_summaries: Vec<RollingChapterSummary>,
+    pub style_observations: Vec<String>,
+    pub local_techniques: Vec<String>,
+    pub state_changes: Vec<String>,
+    pub open_questions: Vec<String>,
+    pub updated_at: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+struct RollingChapterSummary {
+    pub chapter_index: usize,
+    pub title: String,
+    pub source_chapter_id: String,
+    pub content_hash: String,
+    pub summary: String,
+    pub mood: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+struct RollingUpdate {
+    pub chapter_summaries: Vec<RollingChapterSummary>,
+    pub style_observations: Vec<String>,
+    pub local_techniques: Vec<String>,
+    pub state_changes: Vec<String>,
+    pub open_questions: Vec<String>,
 }
 
 // ============================================================
@@ -373,11 +439,119 @@ fn write_skill_summary(skill_dir: &Path, summary: &SkillSummary) -> Result<(), S
     std::fs::write(&path, content).map_err(|e| format!("写入总结失败: {}", e))
 }
 
+fn read_yaml_or_default<T>(path: &Path) -> T
+where
+    T: DeserializeOwned + Default,
+{
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|content| serde_yaml::from_str(&content).ok())
+        .unwrap_or_default()
+}
+
+fn write_yaml_file<T: Serialize>(path: &Path, value: &T, label: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建{}目录失败: {}", label, e))?;
+    }
+    let content =
+        serde_yaml::to_string(value).map_err(|e| format!("序列化{}失败: {}", label, e))?;
+    std::fs::write(path, content).map_err(|e| format!("写入{}失败: {}", label, e))
+}
+
 fn boundary_table_path(skill_dir: &Path, novel_id: &str) -> PathBuf {
     skill_dir
         .join("novels")
         .join(novel_id)
         .join("chapter_boundaries.yaml")
+}
+
+fn analysis_stage_path(skill_dir: &Path, novel_id: &str, filename: &str) -> PathBuf {
+    skill_dir
+        .join("novels")
+        .join(novel_id)
+        .join("analysis")
+        .join("stages")
+        .join(filename)
+}
+
+fn thin_read_path(skill_dir: &Path, novel_id: &str) -> PathBuf {
+    analysis_stage_path(skill_dir, novel_id, "stage_1_thin_read.yaml")
+}
+
+fn rolling_memory_path(skill_dir: &Path, novel_id: &str) -> PathBuf {
+    analysis_stage_path(skill_dir, novel_id, "stage_2_rolling_memory.yaml")
+}
+
+fn build_stage_statuses(mode: &str, skill_dir: &Path, novel_id: &str) -> Vec<AnalysisStageStatus> {
+    let stage_path = |filename: &str| {
+        analysis_stage_path(skill_dir, novel_id, filename)
+            .to_string_lossy()
+            .to_string()
+    };
+    let coherent = mode == ANALYSIS_MODE_COHERENT_SERIAL;
+    vec![
+        AnalysisStageStatus {
+            id: "stage_0_boundaries".into(),
+            name: "Stage 0 章节边界".into(),
+            status: "done".into(),
+            detail: "已生成或读取章节边界表".into(),
+            artifact_path: boundary_table_path(skill_dir, novel_id)
+                .to_string_lossy()
+                .to_string(),
+        },
+        AnalysisStageStatus {
+            id: "stage_1_thin_read".into(),
+            name: "Stage 1 全书薄读".into(),
+            status: if coherent { "pending" } else { "skipped" }.into(),
+            detail: if coherent {
+                "等待基于章节边界表生成全书薄读".into()
+            } else {
+                "快速并行模式跳过连贯薄读".into()
+            },
+            artifact_path: stage_path("stage_1_thin_read.yaml"),
+        },
+        AnalysisStageStatus {
+            id: "stage_2_rolling".into(),
+            name: "Stage 2 顺序滚动读章".into(),
+            status: if coherent { "pending" } else { "skipped" }.into(),
+            detail: if coherent {
+                "等待逐章更新 rolling memory".into()
+            } else {
+                "快速并行模式保留旧批处理流程".into()
+            },
+            artifact_path: stage_path("stage_2_rolling_memory.yaml"),
+        },
+        AnalysisStageStatus {
+            id: "stage_3_global".into(),
+            name: "Stage 3 全局综合".into(),
+            status: "pending".into(),
+            detail: "等待合并维度、薄读和滚动记忆".into(),
+            artifact_path: stage_path("stage_3_style_source.yaml"),
+        },
+        AnalysisStageStatus {
+            id: "stage_4_kb".into(),
+            name: "Stage 4 Skill KB".into(),
+            status: "pending".into(),
+            detail: "等待写入技能知识库".into(),
+            artifact_path: skill_dir.join("knowledge").to_string_lossy().to_string(),
+        },
+    ]
+}
+
+fn set_stage_status(
+    progress: &mut AnalysisProgress,
+    stage_id: &str,
+    status: &str,
+    detail: impl Into<String>,
+) {
+    if let Some(stage) = progress
+        .stage_statuses
+        .iter_mut()
+        .find(|s| s.id == stage_id)
+    {
+        stage.status = status.into();
+        stage.detail = detail.into();
+    }
 }
 
 fn read_chapter_boundaries(skill_dir: &Path, novel_id: &str) -> Option<ChapterBoundaryTable> {
@@ -508,6 +682,450 @@ fn build_chapter_boundary_table(
         created_at: now.clone(),
         updated_at: now,
     }
+}
+
+fn json_string_array(value: Option<&serde_json::Value>) -> Vec<String> {
+    value
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_json_value(text: &str) -> Option<serde_json::Value> {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        return Some(value);
+    }
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(&text[start..=end]).ok()
+}
+
+fn compact_text_sample(text: &str, sample_chars: usize) -> String {
+    if sample_chars == 0 {
+        return String::new();
+    }
+    let total = text.chars().count();
+    if total <= sample_chars * 2 {
+        return text.chars().take(sample_chars * 2).collect::<String>();
+    }
+    let head = text.chars().take(sample_chars).collect::<String>();
+    let tail = text
+        .chars()
+        .rev()
+        .take(sample_chars)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect::<String>();
+    format!("{}……{}", head, tail)
+}
+
+fn deterministic_thin_read_summary(
+    novel_id: &str,
+    boundary_table: &ChapterBoundaryTable,
+) -> ThinReadSummary {
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let first = boundary_table
+        .chapters
+        .first()
+        .map(|c| c.title.clone())
+        .unwrap_or_default();
+    let last = boundary_table
+        .chapters
+        .last()
+        .map(|c| c.title.clone())
+        .unwrap_or_default();
+    let mid = boundary_table
+        .chapters
+        .get(boundary_table.chapters.len().saturating_div(2))
+        .map(|c| c.title.clone())
+        .unwrap_or_default();
+    ThinReadSummary {
+        schema_version: 1,
+        novel_id: novel_id.to_string(),
+        mainline_overview: format!(
+            "基于章节边界表完成全书薄读索引：共{}章、约{}字。起点「{}」，中段「{}」，收束「{}」。具体人物与因果需以后续顺序滚动读章为准。",
+            boundary_table.total_chapters, boundary_table.total_chars, first, mid, last
+        ),
+        initial_characters: Vec::new(),
+        genre_selling_points: Vec::new(),
+        emotion_curve_draft: vec![
+            format!("开篇: {}", first),
+            format!("中段: {}", mid),
+            format!("末段: {}", last),
+        ],
+        style_draft: vec!["待 Stage 2 顺序滚动读章确认，不从标题补设定。".into()],
+        chapter_index: boundary_table
+            .chapters
+            .iter()
+            .map(|c| ThinReadChapterMarker {
+                chapter_index: c.chapter_index,
+                title: c.title.clone(),
+                char_count: c.char_count,
+                role_hint: "待滚动读章确认".into(),
+            })
+            .collect(),
+        source_chapters: boundary_table
+            .chapters
+            .iter()
+            .map(|c| c.chapter_index)
+            .collect(),
+        created_at: now.clone(),
+        updated_at: now,
+    }
+}
+
+fn build_thin_read_prompt(
+    boundary_table: &ChapterBoundaryTable,
+    chapters: &[(ChapterBoundary, String)],
+) -> String {
+    let sample_chars = if chapters.len() > 240 {
+        0
+    } else if chapters.len() > 120 {
+        60
+    } else {
+        120
+    };
+    let mut chapter_lines = String::new();
+    for (boundary, text) in chapters {
+        let sample = compact_text_sample(text, sample_chars);
+        chapter_lines.push_str(&format!(
+            "\n- 第{}章 | {} | {}字 | file={} | id={}{}",
+            boundary.chapter_index,
+            boundary.title,
+            boundary.char_count,
+            boundary.filename,
+            boundary.chapter_id,
+            if sample.is_empty() {
+                String::new()
+            } else {
+                format!("\n  样本: {}", sample)
+            }
+        ));
+    }
+
+    format!(
+        r#"请基于章节边界表做“全书薄读”，不要一次性复述全文，不要补设定；无法确认的内容写成待确认缺口。
+
+请只输出 JSON：
+{{
+  "mainline_overview": "全书主线概览，基于可见标题和样本，不能编造",
+  "initial_characters": ["能从薄读确认的人物/势力；不确定则留空"],
+  "genre_selling_points": ["题材/卖点"],
+  "emotion_curve_draft": ["开端/推进/转折/收束的情绪曲线初稿"],
+  "style_draft": ["全书风格初稿，必须是可执行写作观察"]
+}}
+
+章节总数: {}
+总字数: {}
+边界置信度: {:.2}
+章节边界与样本：
+{}"#,
+        boundary_table.total_chapters,
+        boundary_table.total_chars,
+        boundary_table.confidence,
+        chapter_lines
+    )
+}
+
+fn parse_thin_read_summary(
+    novel_id: &str,
+    content: &str,
+    boundary_table: &ChapterBoundaryTable,
+) -> Option<ThinReadSummary> {
+    let value = extract_json_value(content)?;
+    let mut summary = deterministic_thin_read_summary(novel_id, boundary_table);
+    summary.mainline_overview = value
+        .get("mainline_overview")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&summary.mainline_overview)
+        .trim()
+        .to_string();
+    summary.initial_characters = json_string_array(value.get("initial_characters"));
+    summary.genre_selling_points = json_string_array(value.get("genre_selling_points"));
+    summary.emotion_curve_draft = json_string_array(value.get("emotion_curve_draft"));
+    summary.style_draft = json_string_array(value.get("style_draft"));
+    Some(summary)
+}
+
+async fn load_or_generate_thin_read(
+    client: &reqwest::Client,
+    api_url: &str,
+    api_key: &str,
+    model: &str,
+    output_max_tokens: u32,
+    skill_dir: &Path,
+    novel_id: &str,
+    boundary_table: &ChapterBoundaryTable,
+    chapters: &[(ChapterBoundary, String)],
+) -> ThinReadSummary {
+    let path = thin_read_path(skill_dir, novel_id);
+    if path.exists() {
+        let cached: ThinReadSummary = read_yaml_or_default(&path);
+        if cached.schema_version == 1 && !cached.mainline_overview.trim().is_empty() {
+            return cached;
+        }
+    }
+
+    let fallback = deterministic_thin_read_summary(novel_id, boundary_table);
+    let prompt = build_thin_read_prompt(boundary_table, chapters);
+    let body = build_chat_completion_body(
+        model.to_string(),
+        serde_json::json!([
+            {"role": "system", "content": "你是长篇小说结构分析师。你只做可溯源薄读，不编造未在材料中出现的设定。"},
+            {"role": "user", "content": prompt}
+        ]),
+        0.2,
+        output_max_tokens,
+        false,
+        Some(serde_json::json!({"type": "json_object"})),
+    );
+
+    let generated = match tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        client
+            .post(api_url)
+            .header("Authorization", format!("Bearer {}", api_key))
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .send(),
+    )
+    .await
+    {
+        Ok(Ok(r)) if r.status().is_success() => match r.json::<serde_json::Value>().await {
+            Ok(json) => json["choices"][0]["message"]["content"]
+                .as_str()
+                .and_then(|content| parse_thin_read_summary(novel_id, content, boundary_table))
+                .unwrap_or_else(|| fallback.clone()),
+            Err(_) => fallback.clone(),
+        },
+        _ => fallback.clone(),
+    };
+
+    let _ = write_yaml_file(&path, &generated, "全书薄读");
+    generated
+}
+
+fn thin_read_to_prompt(summary: &ThinReadSummary) -> String {
+    format!(
+        "主线概览: {}\n角色初表: {}\n题材/卖点: {}\n情绪曲线: {}\n风格初稿: {}",
+        summary.mainline_overview,
+        summary.initial_characters.join("、"),
+        summary.genre_selling_points.join("、"),
+        summary.emotion_curve_draft.join(" / "),
+        summary.style_draft.join(" / ")
+    )
+}
+
+fn new_rolling_memory(novel_id: &str) -> RollingMemory {
+    RollingMemory {
+        schema_version: 1,
+        novel_id: novel_id.to_string(),
+        updated_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        ..Default::default()
+    }
+}
+
+fn load_rolling_memory(skill_dir: &Path, novel_id: &str) -> RollingMemory {
+    let path = rolling_memory_path(skill_dir, novel_id);
+    let mut memory: RollingMemory = read_yaml_or_default(&path);
+    if memory.schema_version != 1 || memory.novel_id.is_empty() {
+        memory = new_rolling_memory(novel_id);
+    }
+    memory
+}
+
+fn rolling_memory_to_prompt(memory: &RollingMemory) -> String {
+    let recent = memory
+        .chapter_summaries
+        .iter()
+        .rev()
+        .take(5)
+        .map(|s| format!("第{}章 {}: {}", s.chapter_index, s.title, s.summary))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "已处理章节: {:?}\n近期摘要:\n{}\n风格观察: {}\n局部技巧: {}\n状态变化: {}\n缺口: {}",
+        memory.processed_chapters,
+        recent,
+        memory.style_observations.join("；"),
+        memory.local_techniques.join("；"),
+        memory.state_changes.join("；"),
+        memory.open_questions.join("；")
+    )
+}
+
+fn fallback_rolling_update(
+    chapters: &[(ChapterBoundary, String)],
+    batch_results: &[BatchAnalysisResult],
+) -> RollingUpdate {
+    let technique_names: Vec<String> = batch_results
+        .iter()
+        .flat_map(|r| r.patterns.iter().map(|p| p.name.clone()))
+        .filter(|name| !name.trim().is_empty())
+        .collect();
+    RollingUpdate {
+        chapter_summaries: chapters
+            .iter()
+            .map(|(boundary, _)| RollingChapterSummary {
+                chapter_index: boundary.chapter_index,
+                title: boundary.title.clone(),
+                source_chapter_id: boundary.chapter_id.clone(),
+                content_hash: boundary.content_hash.clone(),
+                summary: format!(
+                    "已读第{}章《{}》，本章具体情节以源章节为准。",
+                    boundary.chapter_index, boundary.title
+                ),
+                mood: String::new(),
+            })
+            .collect(),
+        style_observations: Vec::new(),
+        local_techniques: technique_names,
+        state_changes: Vec::new(),
+        open_questions: Vec::new(),
+    }
+}
+
+fn parse_rolling_update(
+    value: &serde_json::Value,
+    chapters: &[(ChapterBoundary, String)],
+    batch_results: &[BatchAnalysisResult],
+) -> RollingUpdate {
+    let Some(obj) = value.get("rolling_update") else {
+        return fallback_rolling_update(chapters, batch_results);
+    };
+
+    let mut update = RollingUpdate {
+        style_observations: json_string_array(obj.get("style_observations")),
+        local_techniques: json_string_array(obj.get("local_techniques")),
+        state_changes: json_string_array(obj.get("state_changes")),
+        open_questions: json_string_array(obj.get("open_questions")),
+        ..Default::default()
+    };
+
+    if let Some(items) = obj.get("chapter_summaries").and_then(|v| v.as_array()) {
+        for (idx, item) in items.iter().enumerate() {
+            let boundary = chapters
+                .get(idx)
+                .map(|(b, _)| b)
+                .or_else(|| chapters.first().map(|(b, _)| b));
+            if let Some(boundary) = boundary {
+                update.chapter_summaries.push(RollingChapterSummary {
+                    chapter_index: item
+                        .get("chapter")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(boundary.chapter_index as u64)
+                        as usize,
+                    title: item
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&boundary.title)
+                        .to_string(),
+                    source_chapter_id: boundary.chapter_id.clone(),
+                    content_hash: boundary.content_hash.clone(),
+                    summary: item
+                        .get("summary")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
+                    mood: item
+                        .get("mood")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                });
+            }
+        }
+    }
+
+    if update.chapter_summaries.is_empty() {
+        update.chapter_summaries =
+            fallback_rolling_update(chapters, batch_results).chapter_summaries;
+    }
+    update
+}
+
+fn push_unique_capped(
+    values: &mut Vec<String>,
+    incoming: impl IntoIterator<Item = String>,
+    cap: usize,
+) {
+    for item in incoming {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !values.iter().any(|v| v == trimmed) {
+            values.push(trimmed.to_string());
+        }
+    }
+    if values.len() > cap {
+        let drop_count = values.len() - cap;
+        values.drain(0..drop_count);
+    }
+}
+
+fn update_rolling_memory(memory: &mut RollingMemory, update: RollingUpdate) {
+    for summary in update.chapter_summaries {
+        if !memory.processed_chapters.contains(&summary.chapter_index) {
+            memory.processed_chapters.push(summary.chapter_index);
+        }
+        if let Some(existing) = memory
+            .chapter_summaries
+            .iter_mut()
+            .find(|s| s.chapter_index == summary.chapter_index)
+        {
+            *existing = summary;
+        } else {
+            memory.chapter_summaries.push(summary);
+        }
+    }
+    memory.processed_chapters.sort_unstable();
+    memory.chapter_summaries.sort_by_key(|s| s.chapter_index);
+    if memory.chapter_summaries.len() > 80 {
+        let drop_count = memory.chapter_summaries.len() - 80;
+        memory.chapter_summaries.drain(0..drop_count);
+    }
+    push_unique_capped(
+        &mut memory.style_observations,
+        update.style_observations,
+        80,
+    );
+    push_unique_capped(&mut memory.local_techniques, update.local_techniques, 120);
+    push_unique_capped(&mut memory.state_changes, update.state_changes, 120);
+    push_unique_capped(&mut memory.open_questions, update.open_questions, 60);
+    memory.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+}
+
+fn build_style_summary_source(
+    thin_read: &ThinReadSummary,
+    rolling_memory: &RollingMemory,
+    all_kb_entries: &[(String, Vec<SkillKBEntry>)],
+) -> String {
+    let mut lines = vec![
+        "## Stage 1 全书薄读".into(),
+        thin_read_to_prompt(thin_read),
+        "\n## Stage 2 Rolling Memory".into(),
+        rolling_memory_to_prompt(rolling_memory),
+        "\n## Stage 4 KB 候选摘录（按维度采样，不再只取前50条）".into(),
+    ];
+    for (dim_id, entries) in all_kb_entries {
+        lines.push(format!("### {}", dim_id));
+        for entry in entries.iter().take(16) {
+            lines.push(format!(
+                "- [{}] {}: {} | 来源章节 {:?}",
+                entry.dimension, entry.name, entry.description, entry.source_chapters
+            ));
+        }
+    }
+    lines.join("\n")
 }
 
 /// Read all KB entries across all dimension categories for a skill
@@ -989,6 +1607,45 @@ fn build_unified_analysis_prompt(dimensions: &[AnalysisDimension]) -> String {
 - 重质量轻数量，宁可少提取也不要凑数"#,
         dim_descriptions.join("\n\n")
     )
+}
+
+fn build_analysis_prompt_for_mode(
+    dimensions: &[AnalysisDimension],
+    analysis_mode: &str,
+    thin_read: Option<&ThinReadSummary>,
+    rolling_context: &str,
+) -> String {
+    let mut prompt = build_unified_analysis_prompt(dimensions);
+    if analysis_mode == ANALYSIS_MODE_COHERENT_SERIAL {
+        prompt.push_str(
+            r#"
+
+## 连贯读文附加要求
+
+- 你正在按章节顺序读完整本书，必须参考 rolling context，避免把单章技巧误判为全书风格。
+- 不确定的人物、设定、因果关系写入 open_questions，不要补设定。
+- 除了 dimensions 外，必须额外输出 rolling_update，用于下一批章节继续阅读。
+
+额外 JSON 字段：
+"rolling_update": {
+  "chapter_summaries": [{"chapter": 1, "title": "章节标题", "summary": "本章摘要", "mood": "情绪/节奏"}],
+  "style_observations": ["可复用的风格观察"],
+  "local_techniques": ["局部技巧"],
+  "state_changes": ["明确发生的状态变化"],
+  "open_questions": ["仍待确认的缺口"]
+}
+"#,
+        );
+        if let Some(summary) = thin_read {
+            prompt.push_str("\n\n## Stage 1 全书薄读\n");
+            prompt.push_str(&thin_read_to_prompt(summary));
+        }
+        if !rolling_context.trim().is_empty() {
+            prompt.push_str("\n\n## Rolling Context\n");
+            prompt.push_str(rolling_context);
+        }
+    }
+    prompt
 }
 
 const PROMPT_STYLE_SUMMARY: &str = r#"你是一位专业的文学评论家。根据以下从一部小说中提取的写作技巧分析，生成一份整体风格概述。
@@ -1817,8 +2474,6 @@ pub async fn start_skill_analysis(
         result
     };
 
-    // Build the unified prompt once (covers all selected dimensions)
-    let unified_prompt = build_unified_analysis_prompt(&selected_dims);
     let dim_ids: Vec<String> = selected_dims.iter().map(|d| d.id.clone()).collect();
 
     // ---- Checkpoint/Resume: load existing analysis results from disk ----
@@ -1902,6 +2557,7 @@ pub async fn start_skill_analysis(
     let state = Arc::new(Mutex::new(AnalysisState {
         progress: AnalysisProgress {
             analysis_mode: active_analysis_mode.clone(),
+            stage_statuses: build_stage_statuses(&active_analysis_mode, &skill_dir, &novel_id),
             total_tasks,
             completed_tasks: resumed_count, // start from cached count
             failed_tasks: 0,
@@ -1943,6 +2599,8 @@ pub async fn start_skill_analysis(
     let results: Arc<Mutex<Vec<BatchAnalysisResult>>> = Arc::new(Mutex::new(cached_for_results));
     let proxy_config_clone = proxy_config.clone();
     let active_analysis_mode_clone = active_analysis_mode.clone();
+    let boundary_table_clone = boundary_table.clone();
+    let chapter_texts_for_stages = chapter_texts.clone();
 
     tokio::spawn(async move {
         let all_cached = work_queue.lock().await.is_empty();
@@ -1966,7 +2624,74 @@ pub async fn start_skill_analysis(
             }
         };
 
+        let thin_read_for_analysis = if active_analysis_mode_clone == ANALYSIS_MODE_COHERENT_SERIAL
+        {
+            {
+                let mut s = state.lock().await;
+                set_stage_status(
+                    &mut s.progress,
+                    "stage_1_thin_read",
+                    "running",
+                    "正在基于章节边界表生成全书薄读...",
+                );
+                s.progress.phase_detail = "Stage 1：正在生成全书薄读...".into();
+                let _ = app_clone.emit(
+                    "skill-analysis-progress",
+                    serde_json::to_string(&s.progress).unwrap_or_default(),
+                );
+            }
+            let summary = load_or_generate_thin_read(
+                &client,
+                &api_url,
+                &api_key,
+                &model,
+                output_max_tokens,
+                &skill_dir_clone,
+                &novel_id_clone,
+                &boundary_table_clone,
+                &chapter_texts_for_stages,
+            )
+            .await;
+            {
+                let mut s = state.lock().await;
+                set_stage_status(
+                    &mut s.progress,
+                    "stage_1_thin_read",
+                    "done",
+                    "全书薄读已写入阶段缓存",
+                );
+                let _ = app_clone.emit(
+                    "skill-analysis-progress",
+                    serde_json::to_string(&s.progress).unwrap_or_default(),
+                );
+            }
+            Some(summary)
+        } else {
+            None
+        };
+        let rolling_memory: Arc<Mutex<Option<RollingMemory>>> = Arc::new(Mutex::new(
+            if active_analysis_mode_clone == ANALYSIS_MODE_COHERENT_SERIAL {
+                Some(load_rolling_memory(&skill_dir_clone, &novel_id_clone))
+            } else {
+                None
+            },
+        ));
+
         if !all_cached {
+            if active_analysis_mode_clone == ANALYSIS_MODE_COHERENT_SERIAL {
+                let mut s = state.lock().await;
+                set_stage_status(
+                    &mut s.progress,
+                    "stage_2_rolling",
+                    "running",
+                    "正在逐章滚动更新记忆...",
+                );
+                s.progress.phase_detail = "Stage 2：正在顺序滚动读章...".into();
+                let _ = app_clone.emit(
+                    "skill-analysis-progress",
+                    serde_json::to_string(&s.progress).unwrap_or_default(),
+                );
+            }
             // Spawn workers — each worker picks batches from the queue and analyzes ALL dimensions at once
             let mut handles = Vec::new();
             for worker_id in 0..workers {
@@ -1981,9 +2706,12 @@ pub async fn start_skill_analysis(
                 let app = app_clone.clone();
                 let skill_dir = skill_dir_clone.clone();
                 let novel_id = novel_id_clone.clone();
-                let unified_prompt = unified_prompt.clone();
                 let dim_ids = dim_ids.clone();
                 let output_max_tokens = output_max_tokens;
+                let active_analysis_mode = active_analysis_mode_clone.clone();
+                let thin_read = thin_read_for_analysis.clone();
+                let rolling_memory = rolling_memory.clone();
+                let selected_dims = selected_dims.clone();
 
                 handles.push(tokio::spawn(async move {
                 loop {
@@ -2041,6 +2769,24 @@ pub async fn start_skill_analysis(
                             text
                         ));
                     }
+
+                    let rolling_context = if active_analysis_mode == ANALYSIS_MODE_COHERENT_SERIAL
+                    {
+                        rolling_memory
+                            .lock()
+                            .await
+                            .as_ref()
+                            .map(rolling_memory_to_prompt)
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let unified_prompt = build_analysis_prompt_for_mode(
+                        &selected_dims,
+                        &active_analysis_mode,
+                        thin_read.as_ref(),
+                        &rolling_context,
+                    );
 
                     // Streaming LLM call for ALL dimensions
                     let body = build_chat_completion_body(
@@ -2221,9 +2967,11 @@ pub async fn start_skill_analysis(
                     // Parse unified result — extract per-dimension patterns
                     let mut total_techniques = 0usize;
                     let mut latest_name = String::new();
+                    let mut parsed_value: Option<serde_json::Value> = None;
+                    let mut batch_results_for_memory: Vec<BatchAnalysisResult> = Vec::new();
 
                     if succeeded {
-                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&accumulated_content) {
+                        if let Some(parsed) = extract_json_value(&accumulated_content) {
                             let dims_obj = parsed.get("dimensions").and_then(|d| d.as_object());
 
                             for dim_id in &dim_ids {
@@ -2252,8 +3000,37 @@ pub async fn start_skill_analysis(
                                     let _ = std::fs::write(&batch_file, yaml);
                                 }
 
+                                batch_results_for_memory.push(batch_result.clone());
                                 results.lock().await.push(batch_result);
                             }
+                            parsed_value = Some(parsed);
+                        }
+                    }
+
+                    if active_analysis_mode == ANALYSIS_MODE_COHERENT_SERIAL {
+                        let update = parsed_value
+                            .as_ref()
+                            .map(|value| {
+                                parse_rolling_update(
+                                    value,
+                                    &item.chapter_texts,
+                                    &batch_results_for_memory,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                fallback_rolling_update(
+                                    &item.chapter_texts,
+                                    &batch_results_for_memory,
+                                )
+                            });
+                        let mut guard = rolling_memory.lock().await;
+                        if let Some(memory) = guard.as_mut() {
+                            update_rolling_memory(memory, update);
+                            let _ = write_yaml_file(
+                                &rolling_memory_path(&skill_dir, &novel_id),
+                                memory,
+                                "滚动记忆",
+                            );
                         }
                     }
 
@@ -2303,6 +3080,20 @@ pub async fn start_skill_analysis(
                 }
             }
 
+            if active_analysis_mode_clone == ANALYSIS_MODE_COHERENT_SERIAL {
+                let mut s = state.lock().await;
+                set_stage_status(
+                    &mut s.progress,
+                    "stage_2_rolling",
+                    "done",
+                    "rolling memory 已写入阶段缓存",
+                );
+                let _ = app_clone.emit(
+                    "skill-analysis-progress",
+                    serde_json::to_string(&s.progress).unwrap_or_default(),
+                );
+            }
+
             // Check cancellation
             if cancelled.load(Ordering::Relaxed) {
                 let mut s = state.lock().await;
@@ -2326,12 +3117,31 @@ pub async fn start_skill_analysis(
                 return;
             }
         } // end if !all_cached
+        if all_cached && active_analysis_mode_clone == ANALYSIS_MODE_COHERENT_SERIAL {
+            let mut s = state.lock().await;
+            set_stage_status(
+                &mut s.progress,
+                "stage_2_rolling",
+                "done",
+                "所有批次已从缓存恢复，沿用既有 rolling memory",
+            );
+            let _ = app_clone.emit(
+                "skill-analysis-progress",
+                serde_json::to_string(&s.progress).unwrap_or_default(),
+            );
+        }
 
         // Synthesis phase
         {
             let mut s = state.lock().await;
             s.progress.phase = "synthesizing".into();
             s.progress.phase_detail = "正在合并分析结果...".into();
+            set_stage_status(
+                &mut s.progress,
+                "stage_3_global",
+                "running",
+                "正在合并维度结果和阶段产物...",
+            );
             let _ = app_clone.emit(
                 "skill-analysis-progress",
                 serde_json::to_string(&s.progress).unwrap_or_default(),
@@ -2518,6 +3328,19 @@ pub async fn start_skill_analysis(
             existing.extend(entries.clone());
             let _ = write_skill_kb(&skill_dir_clone, dim_id, &existing);
         }
+        {
+            let mut s = state.lock().await;
+            set_stage_status(
+                &mut s.progress,
+                "stage_4_kb",
+                "done",
+                "Skill KB 已写入知识库",
+            );
+            let _ = app_clone.emit(
+                "skill-analysis-progress",
+                serde_json::to_string(&s.progress).unwrap_or_default(),
+            );
+        }
 
         // Generate overall style summary
         {
@@ -2530,17 +3353,29 @@ pub async fn start_skill_analysis(
             );
         }
 
-        let all_entries_summary: Vec<String> = all_kb_entries
-            .iter()
-            .flat_map(|(_, entries)| {
-                entries
-                    .iter()
-                    .map(|e| format!("[{}] {}: {}", e.dimension, e.name, e.description))
-            })
-            .take(50) // Limit for prompt size
-            .collect();
-
-        let summary_text = all_entries_summary.join("\n");
+        let thin_read_for_summary = read_yaml_or_default::<ThinReadSummary>(&thin_read_path(
+            &skill_dir_clone,
+            &novel_id_clone,
+        ));
+        let rolling_memory_for_summary = load_rolling_memory(&skill_dir_clone, &novel_id_clone);
+        let summary_text = build_style_summary_source(
+            &thin_read_for_summary,
+            &rolling_memory_for_summary,
+            &all_kb_entries,
+        );
+        let _ = write_yaml_file(
+            &analysis_stage_path(
+                &skill_dir_clone,
+                &novel_id_clone,
+                "stage_3_style_source.yaml",
+            ),
+            &serde_json::json!({
+                "schema_version": 1,
+                "source": summary_text,
+                "generated_at": Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            }),
+            "全局综合来源",
+        );
         let summary_body = build_chat_completion_body(
             model,
             serde_json::json!([
@@ -2589,6 +3424,19 @@ pub async fn start_skill_analysis(
             }
         };
         let _ = write_skill_summary(&skill_dir_clone, &style_summary);
+        {
+            let mut s = state.lock().await;
+            set_stage_status(
+                &mut s.progress,
+                "stage_3_global",
+                "done",
+                "全局综合和整体风格总结已完成",
+            );
+            let _ = app_clone.emit(
+                "skill-analysis-progress",
+                serde_json::to_string(&s.progress).unwrap_or_default(),
+            );
+        }
 
         // Update skill meta
         if let Ok(mut meta) = read_skill_meta(&skill_dir_clone) {
@@ -2644,6 +3492,7 @@ pub async fn get_analysis_progress(skill_id: String) -> Result<AnalysisProgress,
     } else {
         Ok(AnalysisProgress {
             analysis_mode: default_analysis_mode(),
+            stage_statuses: Vec::new(),
             total_tasks: 0,
             completed_tasks: 0,
             failed_tasks: 0,
@@ -3091,5 +3940,48 @@ mod tests {
         assert_eq!(table.chapters[1].start_offset, table.chapters[0].end_offset);
         assert!(table.chapters[0].confidence >= 0.78);
         assert!(table.chapters[0].chapter_id.starts_with("ch_0001_"));
+    }
+
+    #[test]
+    fn style_summary_source_uses_stage_artifacts_and_dimension_samples() {
+        let thin = ThinReadSummary {
+            schema_version: 1,
+            novel_id: "novel-1".into(),
+            mainline_overview: "主线薄读".into(),
+            style_draft: vec!["风格初稿".into()],
+            ..Default::default()
+        };
+        let rolling = RollingMemory {
+            schema_version: 1,
+            novel_id: "novel-1".into(),
+            style_observations: vec!["滚动风格观察".into()],
+            local_techniques: vec!["滚动技巧".into()],
+            ..Default::default()
+        };
+        let entries: Vec<SkillKBEntry> = (0..60)
+            .map(|i| SkillKBEntry {
+                id: format!("entry-{}", i),
+                category: "narrative_voice".into(),
+                name: format!("技巧{}", i),
+                description: format!("描述{}", i),
+                exemplary_passages: Vec::new(),
+                source_novel_id: "novel-1".into(),
+                source_chapters: vec![i + 1],
+                dimension: "narrative_voice".into(),
+                tags: Vec::new(),
+                quality_score: 0.8,
+                created_at: String::new(),
+            })
+            .collect();
+
+        let source =
+            build_style_summary_source(&thin, &rolling, &[("narrative_voice".into(), entries)]);
+
+        assert!(source.contains("主线薄读"));
+        assert!(source.contains("滚动风格观察"));
+        assert!(source.contains("技巧0"));
+        assert!(source.contains("技巧15"));
+        assert!(!source.contains("技巧16"));
+        assert!(!source.contains("技巧50"));
     }
 }

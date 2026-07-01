@@ -634,6 +634,7 @@ export interface ChapterBoundary {
 
 export interface AnalysisProgress {
     analysis_mode: AnalysisMode;
+    stage_statuses: AnalysisStageStatus[];
     total_tasks: number;
     completed_tasks: number;
     failed_tasks: number;
@@ -642,6 +643,14 @@ export interface AnalysisProgress {
     latest_technique: string;
     phase: string;
     phase_detail: string;
+}
+
+export interface AnalysisStageStatus {
+    id: string;
+    name: string;
+    status: 'pending' | 'running' | 'done' | 'skipped' | 'error' | string;
+    detail: string;
+    artifact_path: string;
 }
 
 /** 列出所有技能 */
@@ -768,7 +777,7 @@ export async function getAnalysisProgress(skillId: string): Promise<AnalysisProg
     try {
         return await invoke<AnalysisProgress>('get_analysis_progress', { skillId });
     } catch (error) {
-        return { analysis_mode: 'coherent_serial', total_tasks: 0, completed_tasks: 0, failed_tasks: 0, current_workers: [], discovered_techniques: 0, latest_technique: '', phase: 'idle', phase_detail: '' };
+        return { analysis_mode: 'coherent_serial', stage_statuses: [], total_tasks: 0, completed_tasks: 0, failed_tasks: 0, current_workers: [], discovered_techniques: 0, latest_technique: '', phase: 'idle', phase_detail: '' };
     }
 }
 
