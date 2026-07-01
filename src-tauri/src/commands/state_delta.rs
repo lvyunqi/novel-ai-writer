@@ -3,7 +3,7 @@ use tauri::Emitter;
 
 use super::character_state::read_all_character_states;
 use super::common::GenericResult;
-use super::knowledge::read_all_knowledge_entries;
+use super::knowledge::{read_all_knowledge_entries, KnowledgeEntryData};
 use super::llm_shared::{
     build_chat_completion_body, build_http_client, emit_llm_debug_log, emit_llm_error,
     normalize_chat_url, LlmDebugConfig, LlmProxyConfig, DEFAULT_LLM_MAX_TOKENS,
@@ -98,7 +98,11 @@ fn allowed_change_types() -> &'static [&'static str] {
     ]
 }
 
-fn make_delta_issue(code: &str, severity: DeltaIssueSeverity, message: &str) -> DeltaValidationIssue {
+fn make_delta_issue(
+    code: &str,
+    severity: DeltaIssueSeverity,
+    message: &str,
+) -> DeltaValidationIssue {
     DeltaValidationIssue {
         code: code.to_string(),
         severity,
@@ -106,8 +110,109 @@ fn make_delta_issue(code: &str, severity: DeltaIssueSeverity, message: &str) -> 
     }
 }
 
-fn build_existing_state_context(project_path: &str) -> String {
-    let entries = read_all_knowledge_entries(project_path);
+/// 写入前校验用的轻量索引，只保存消歧和状态机判断所需字段。
+#[derive(Debug, Default)]
+struct KnowledgeValidationIndex {
+    by_name: std::collections::HashMap<String, Vec<(String, String)>>,
+    aliases: std::collections::HashMap<String, Vec<String>>,
+    plot_thread_status: std::collections::HashMap<String, String>,
+    timeline_event_count: usize,
+}
+
+fn normalize_key(input: &str) -> String {
+    input
+        .chars()
+        .filter(|ch| {
+            !ch.is_whitespace()
+                && !matches!(
+                    ch,
+                    '《' | '》' | '“' | '”' | '"' | '\'' | '，' | ',' | '。' | '.'
+                )
+        })
+        .collect::<String>()
+        .to_lowercase()
+}
+
+fn collect_string_array(value: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    if let Some(items) = value.as_array() {
+        return items
+            .iter()
+            .filter_map(|item| item.as_str().map(|text| text.trim().to_string()))
+            .filter(|text| !text.is_empty())
+            .collect();
+    }
+    if let Some(text) = value.as_str() {
+        return text
+            .split(|ch| matches!(ch, ',' | '，' | '/' | '、' | ';' | '；'))
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+    }
+    Vec::new()
+}
+
+fn build_validation_index(entries: &[KnowledgeEntryData]) -> KnowledgeValidationIndex {
+    let mut index = KnowledgeValidationIndex::default();
+    for entry in entries {
+        let name_key = normalize_key(&entry.name);
+        if !name_key.is_empty() {
+            index
+                .by_name
+                .entry(name_key.clone())
+                .or_default()
+                .push((entry.category.clone(), entry.id.clone()));
+        }
+
+        let aliases = collect_string_array(entry.attributes.get("aliases"))
+            .into_iter()
+            .chain(collect_string_array(entry.attributes.get("alias")))
+            .chain(collect_string_array(entry.attributes.get("nicknames")))
+            .chain(collect_string_array(entry.attributes.get("also_known_as")))
+            .chain(collect_string_array(entry.attributes.get("别名")))
+            .collect::<Vec<_>>();
+        for alias in aliases {
+            let alias_key = normalize_key(&alias);
+            if !alias_key.is_empty() {
+                index
+                    .aliases
+                    .entry(alias_key)
+                    .or_default()
+                    .push(entry.name.clone());
+            }
+        }
+
+        if entry.category == "plot_thread" && !name_key.is_empty() {
+            if let Some(status) = entry
+                .attributes
+                .get("status")
+                .and_then(|value| value.as_str())
+            {
+                index
+                    .plot_thread_status
+                    .insert(name_key, status.trim().to_string());
+            }
+        }
+
+        if entry.category == "timeline" {
+            if let Some(events) = entry
+                .attributes
+                .get("events")
+                .and_then(|value| value.as_array())
+            {
+                index.timeline_event_count += events.len();
+            } else {
+                index.timeline_event_count += 1;
+            }
+        }
+    }
+    index
+}
+
+fn build_existing_state_context(project_path: &str, entries: &[KnowledgeEntryData]) -> String {
     let states = read_all_character_states(project_path);
     let mut lines = Vec::new();
 
@@ -146,7 +251,10 @@ fn build_existing_state_context(project_path: &str) -> String {
     lines.join("\n")
 }
 
-fn normalize_candidate(mut candidate: StateDeltaCandidate, chapter_ref: &str) -> StateDeltaCandidate {
+fn normalize_candidate(
+    mut candidate: StateDeltaCandidate,
+    chapter_ref: &str,
+) -> StateDeltaCandidate {
     candidate.category = candidate.category.trim().to_string();
     candidate.name = candidate.name.trim().to_string();
     candidate.change_type = candidate.change_type.trim().to_string();
@@ -248,6 +356,115 @@ fn validate_candidate(candidate: &mut StateDeltaCandidate, chapter_ref: &str) {
     };
 }
 
+fn plot_thread_transition_allowed(previous: &str, change_type: &str) -> bool {
+    let previous = previous.trim().to_lowercase();
+    match previous.as_str() {
+        "resolved" => matches!(change_type, "updated"),
+        "partially_resolved" => matches!(change_type, "advanced" | "resolved" | "updated"),
+        "active" => matches!(change_type, "advanced" | "resolved" | "updated"),
+        "hinted" | "planted" => matches!(
+            change_type,
+            "advanced" | "revealed" | "resolved" | "updated"
+        ),
+        "abandoned" => matches!(change_type, "updated"),
+        _ => true,
+    }
+}
+
+fn apply_knowledge_validation(
+    candidate: &mut StateDeltaCandidate,
+    index: &KnowledgeValidationIndex,
+) {
+    let name_key = normalize_key(&candidate.name);
+    if name_key.is_empty() {
+        return;
+    }
+
+    if let Some(matches) = index.by_name.get(&name_key) {
+        let same_category = matches
+            .iter()
+            .any(|(category, _)| category == &candidate.category);
+        let categories = matches
+            .iter()
+            .map(|(category, _)| category.as_str())
+            .collect::<std::collections::HashSet<_>>();
+
+        if !same_category && !matches.is_empty() {
+            candidate.validation_issues.push(make_delta_issue(
+                "same_name_different_category",
+                DeltaIssueSeverity::Warning,
+                "知识库中存在同名但不同类别的条目，需确认是否同一实体。",
+            ));
+        }
+
+        if categories.len() > 1 {
+            candidate.validation_issues.push(make_delta_issue(
+                "same_name_multi_category",
+                DeltaIssueSeverity::Warning,
+                "知识库中同名条目跨多个类别出现，写入前需要人工消歧。",
+            ));
+        }
+
+        if matches.len() > 1 {
+            candidate.validation_issues.push(make_delta_issue(
+                "same_name_multiple_entries",
+                DeltaIssueSeverity::Warning,
+                "知识库中存在多个同名条目，写入前需要确认目标实体。",
+            ));
+        }
+    }
+
+    if let Some(alias_targets) = index.aliases.get(&name_key) {
+        if !alias_targets
+            .iter()
+            .any(|target| normalize_key(target) == name_key)
+        {
+            candidate.validation_issues.push(make_delta_issue(
+                "alias_match",
+                DeltaIssueSeverity::Warning,
+                "候选名称命中已有别名，写入前应合并到对应实体。",
+            ));
+        }
+    }
+
+    if candidate.category == "timeline"
+        && index.timeline_event_count > 0
+        && candidate
+            .before
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .is_empty()
+    {
+        candidate.validation_issues.push(make_delta_issue(
+            "timeline_order_needs_review",
+            DeltaIssueSeverity::Warning,
+            "已有时间线事件存在，但候选缺少变化前/排序线索，需确认顺序。",
+        ));
+    }
+
+    if candidate.category == "plot_thread" {
+        if let Some(previous_status) = index.plot_thread_status.get(&name_key) {
+            if !plot_thread_transition_allowed(previous_status, &candidate.change_type) {
+                candidate.validation_issues.push(make_delta_issue(
+                    "plot_thread_transition_review",
+                    DeltaIssueSeverity::Warning,
+                    "候选伏笔变化可能与现有伏笔状态机不匹配。",
+                ));
+            }
+        }
+    }
+
+    if candidate.validation_status != DeltaValidationStatus::Blocked
+        && candidate
+            .validation_issues
+            .iter()
+            .any(|issue| issue.severity == DeltaIssueSeverity::Warning)
+    {
+        candidate.validation_status = DeltaValidationStatus::Warning;
+    }
+}
+
 fn mark_duplicate_candidates(candidates: &mut [StateDeltaCandidate]) {
     use std::collections::HashMap;
 
@@ -267,11 +484,13 @@ fn mark_duplicate_candidates(candidates: &mut [StateDeltaCandidate]) {
                 DeltaIssueSeverity::Warning,
                 "候选变化疑似重复。",
             ));
-            candidates[first_idx].validation_issues.push(make_delta_issue(
-                "duplicate_candidate",
-                DeltaIssueSeverity::Warning,
-                "候选变化疑似重复。",
-            ));
+            candidates[first_idx]
+                .validation_issues
+                .push(make_delta_issue(
+                    "duplicate_candidate",
+                    DeltaIssueSeverity::Warning,
+                    "候选变化疑似重复。",
+                ));
         } else {
             seen.insert(key, idx);
         }
@@ -289,7 +508,11 @@ fn mark_duplicate_candidates(candidates: &mut [StateDeltaCandidate]) {
     }
 }
 
-fn parse_state_delta_report(raw: &str, chapter_ref: &str) -> StateDeltaReport {
+fn parse_state_delta_report(
+    raw: &str,
+    chapter_ref: &str,
+    validation_index: Option<&KnowledgeValidationIndex>,
+) -> StateDeltaReport {
     let clean = raw
         .trim()
         .trim_start_matches("```json")
@@ -308,6 +531,9 @@ fn parse_state_delta_report(raw: &str, chapter_ref: &str) -> StateDeltaReport {
                         Ok(candidate) => {
                             let mut candidate = normalize_candidate(candidate, chapter_ref);
                             validate_candidate(&mut candidate, chapter_ref);
+                            if let Some(index) = validation_index {
+                                apply_knowledge_validation(&mut candidate, index);
+                            }
                             candidates.push(candidate);
                         }
                         Err(err) => warnings.push(format!("跳过无法解析的候选变化: {}", err)),
@@ -381,7 +607,9 @@ pub async fn preview_state_delta(
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     let api_url = normalize_chat_url(&endpoint);
     let chapter_ref = format!("{} - {}", volume_title, chapter_title);
-    let existing_state = build_existing_state_context(&project_path);
+    let current_entries = read_all_knowledge_entries(&project_path);
+    let validation_index = build_validation_index(&current_entries);
+    let existing_state = build_existing_state_context(&project_path, &current_entries);
     let debug = LlmDebugConfig::new(llm_debug_enabled, "preview_state_delta");
     let content_excerpt = truncate_chars(&content, 50000);
 
@@ -443,7 +671,17 @@ pub async fn preview_state_delta(
     };
 
     let started_at = std::time::Instant::now();
-    emit_llm_debug_log(&app, &debug, "request", "POST", &api_url, Some(&body), None, None, None);
+    emit_llm_debug_log(
+        &app,
+        &debug,
+        "request",
+        "POST",
+        &api_url,
+        Some(&body),
+        None,
+        None,
+        None,
+    );
     let _ = app.emit("state-delta-progress", "正在生成候选状态变化...");
 
     let response = match client
@@ -523,7 +761,7 @@ pub async fn preview_state_delta(
         .and_then(|content| content.as_str())
         .unwrap_or("{}");
 
-    let report = parse_state_delta_report(raw_text, &chapter_ref);
+    let report = parse_state_delta_report(raw_text, &chapter_ref, Some(&validation_index));
     emit_llm_debug_log(
         &app,
         &debug,
@@ -546,6 +784,41 @@ pub async fn preview_state_delta(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    fn knowledge_entry(
+        category: &str,
+        name: &str,
+        attributes: serde_json::Value,
+    ) -> KnowledgeEntryData {
+        let attributes = attributes
+            .as_object()
+            .map(|object| {
+                object
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<HashMap<_, _>>()
+            })
+            .unwrap_or_default();
+
+        KnowledgeEntryData {
+            id: format!("{}-{}", category, name),
+            category: category.to_string(),
+            name: name.to_string(),
+            description: format!("{} 的既有知识条目", name),
+            attributes,
+            first_appearance: String::new(),
+            last_updated: String::new(),
+            related_entries: Vec::new(),
+        }
+    }
+
+    fn has_issue(candidate: &StateDeltaCandidate, code: &str) -> bool {
+        candidate
+            .validation_issues
+            .iter()
+            .any(|issue| issue.code == code)
+    }
 
     #[test]
     fn parses_and_normalizes_state_delta_candidates() {
@@ -571,14 +844,17 @@ mod tests {
           "warnings": ["水闸换防时间不确定"]
         }"#;
 
-        let report = parse_state_delta_report(raw, "第一卷 - 第一章");
+        let report = parse_state_delta_report(raw, "第一卷 - 第一章", None);
         assert_eq!(report.version, 1);
         assert_eq!(report.candidates.len(), 2);
         assert_eq!(report.candidates[0].source_chapter, "第一卷 - 第一章");
         assert_eq!(report.valid_count, 1);
         assert_eq!(report.blocked_count, 1);
         assert_eq!(report.warnings.len(), 1);
-        assert_eq!(report.candidates[1].validation_status, DeltaValidationStatus::Blocked);
+        assert_eq!(
+            report.candidates[1].validation_status,
+            DeltaValidationStatus::Blocked
+        );
     }
 
     #[test]
@@ -616,7 +892,7 @@ mod tests {
           "warnings": []
         }"#;
 
-        let report = parse_state_delta_report(raw, "第一卷 - 第一章");
+        let report = parse_state_delta_report(raw, "第一卷 - 第一章", None);
         assert_eq!(report.candidates.len(), 3);
         assert_eq!(report.blocked_count, 1);
         assert_eq!(report.warning_count, 2);
@@ -628,5 +904,139 @@ mod tests {
             .validation_issues
             .iter()
             .any(|issue| issue.code == "duplicate_candidate"));
+    }
+
+    #[test]
+    fn warns_when_candidate_matches_existing_alias() {
+        let entries = vec![knowledge_entry(
+            "character",
+            "林照",
+            serde_json::json!({ "aliases": ["小林"] }),
+        )];
+        let validation_index = build_validation_index(&entries);
+        let raw = r#"{
+          "candidates": [
+            {
+              "category": "character",
+              "name": "小林",
+              "change_type": "updated",
+              "summary": "小林决定守住水闸",
+              "source_chapter": "第一卷 - 第一章",
+              "evidence": "小林按住闸柄，没有退后",
+              "confidence": 0.7
+            }
+          ],
+          "warnings": []
+        }"#;
+
+        let report = parse_state_delta_report(raw, "第一卷 - 第一章", Some(&validation_index));
+
+        assert_eq!(report.warning_count, 1);
+        assert_eq!(
+            report.candidates[0].validation_status,
+            DeltaValidationStatus::Warning
+        );
+        assert!(has_issue(&report.candidates[0], "alias_match"));
+    }
+
+    #[test]
+    fn warns_when_name_conflicts_with_existing_entries() {
+        let entries = vec![
+            knowledge_entry("item", "青铜符", serde_json::json!({})),
+            knowledge_entry("location", "青铜符", serde_json::json!({})),
+        ];
+        let validation_index = build_validation_index(&entries);
+        let raw = r#"{
+          "candidates": [
+            {
+              "category": "plot_thread",
+              "name": "青铜符",
+              "change_type": "planted",
+              "summary": "青铜符成为新的疑点",
+              "source_chapter": "第一卷 - 第一章",
+              "evidence": "青铜符的纹路忽然亮起",
+              "confidence": 0.8
+            }
+          ],
+          "warnings": []
+        }"#;
+
+        let report = parse_state_delta_report(raw, "第一卷 - 第一章", Some(&validation_index));
+
+        assert_eq!(report.warning_count, 1);
+        assert!(has_issue(
+            &report.candidates[0],
+            "same_name_different_category"
+        ));
+        assert!(has_issue(&report.candidates[0], "same_name_multi_category"));
+        assert!(has_issue(
+            &report.candidates[0],
+            "same_name_multiple_entries"
+        ));
+    }
+
+    #[test]
+    fn warns_when_timeline_candidate_lacks_order_hint() {
+        let entries = vec![knowledge_entry(
+            "timeline",
+            "水闸夜巡",
+            serde_json::json!({ "events": [{ "summary": "林照抵达水闸" }] }),
+        )];
+        let validation_index = build_validation_index(&entries);
+        let raw = r#"{
+          "candidates": [
+            {
+              "category": "timeline",
+              "name": "水闸异响",
+              "change_type": "created",
+              "summary": "水闸深处传来异响",
+              "before": "",
+              "source_chapter": "第一卷 - 第一章",
+              "evidence": "水闸深处传来一下沉闷的响声",
+              "confidence": 0.8
+            }
+          ],
+          "warnings": []
+        }"#;
+
+        let report = parse_state_delta_report(raw, "第一卷 - 第一章", Some(&validation_index));
+
+        assert_eq!(report.warning_count, 1);
+        assert!(has_issue(
+            &report.candidates[0],
+            "timeline_order_needs_review"
+        ));
+    }
+
+    #[test]
+    fn warns_when_plot_thread_transition_needs_review() {
+        let entries = vec![knowledge_entry(
+            "plot_thread",
+            "水闸疑云",
+            serde_json::json!({ "status": "resolved" }),
+        )];
+        let validation_index = build_validation_index(&entries);
+        let raw = r#"{
+          "candidates": [
+            {
+              "category": "plot_thread",
+              "name": "水闸疑云",
+              "change_type": "advanced",
+              "summary": "水闸疑云继续推进",
+              "source_chapter": "第一卷 - 第一章",
+              "evidence": "水闸疑云并没有真正结束",
+              "confidence": 0.8
+            }
+          ],
+          "warnings": []
+        }"#;
+
+        let report = parse_state_delta_report(raw, "第一卷 - 第一章", Some(&validation_index));
+
+        assert_eq!(report.warning_count, 1);
+        assert!(has_issue(
+            &report.candidates[0],
+            "plot_thread_transition_review"
+        ));
     }
 }
