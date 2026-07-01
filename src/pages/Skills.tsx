@@ -632,6 +632,12 @@ export function Skills() {
                                             >
                                                 <div className="px-4 pb-4 pt-1 border-t border-border/20">
                                                     <p className="text-sm text-muted-foreground mb-3">{entry.description}</p>
+                                                    {entry.execution_instruction_template && (
+                                                        <div className="bg-primary/10 border border-primary/20 rounded-lg p-3 mb-3">
+                                                            <h4 className="text-xs font-medium text-primary mb-1">本章执行指令</h4>
+                                                            <p className="text-sm text-foreground/85 leading-relaxed">{entry.execution_instruction_template}</p>
+                                                        </div>
+                                                    )}
                                                     {entry.exemplary_passages.length > 0 && (
                                                         <div className="space-y-3">
                                                             <h4 className="text-xs font-medium text-muted-foreground">范文摘录：</h4>

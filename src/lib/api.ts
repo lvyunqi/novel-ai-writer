@@ -583,6 +583,8 @@ export interface SkillKBEntry {
     source_novel_id: string;
     source_chapters: number[];
     dimension: string;
+    applicable_scenes: string[];
+    execution_instruction_template: string;
     tags: string[];
     quality_score: number;
     created_at: string;

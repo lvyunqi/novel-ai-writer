@@ -106,6 +106,10 @@ pub struct SkillKBEntry {
     pub source_novel_id: String,
     pub source_chapters: Vec<usize>,
     pub dimension: String,
+    #[serde(default)]
+    pub applicable_scenes: Vec<String>,
+    #[serde(default)]
+    pub execution_instruction_template: String,
     pub tags: Vec<String>,
     pub quality_score: f64,
     pub created_at: String,
@@ -258,8 +262,10 @@ struct ExtractedPattern {
     pub name: String,
     pub description: String,
     pub exemplary_passages: Vec<ExemplaryPassage>,
+    pub source_chapters: Vec<usize>,
     pub frequency: String,
     pub applicable_scenes: Vec<String>,
+    pub execution_instruction_template: String,
     pub quality_score: f64,
 }
 
@@ -1120,8 +1126,12 @@ fn build_style_summary_source(
         lines.push(format!("### {}", dim_id));
         for entry in entries.iter().take(16) {
             lines.push(format!(
-                "- [{}] {}: {} | 来源章节 {:?}",
-                entry.dimension, entry.name, entry.description, entry.source_chapters
+                "- [{}] {}: {} | 执行指令: {} | 来源章节 {:?}",
+                entry.dimension,
+                entry.name,
+                entry.description,
+                entry.execution_instruction_template,
+                entry.source_chapters
             ));
         }
     }
@@ -1536,8 +1546,10 @@ const PROMPT_SYNTHESIS: &str = r#"你是一位专业的文学评论家。以下�
       "name": "合并后的模式名称",
       "description": "综合描述",
       "exemplary_passages": [选取最佳的2-3段范文],
+      "source_chapters": [来源章节序号],
       "frequency": "高/中/低",
       "applicable_scenes": ["场景"],
+      "execution_instruction_template": "给写作模型的本章可执行指令模板",
       "quality_score": 0.0到1.0
     }
   ]
@@ -1584,7 +1596,7 @@ fn build_unified_analysis_prompt(dimensions: &[AnalysisDimension]) -> String {
           "description": "详细描述该写作技巧，包括何时使用、效果如何",
           "exemplary_passages": [
             {{
-              "text": "原文摘录（100-300字，完整展示该技巧）",
+              "text": "原文摘录（80-180字，展示该技巧即可，禁止长段搬运）",
               "chapter": 章节序号(数字),
               "context": "该段落的上下文和场景说明",
               "technique_notes": "为什么这段是该技巧的好范例"
@@ -1592,6 +1604,8 @@ fn build_unified_analysis_prompt(dimensions: &[AnalysisDimension]) -> String {
           ],
           "frequency": "高/中/低（该技巧在这批章节中出现的频率）",
           "applicable_scenes": ["适用场景1", "适用场景2"],
+          "source_chapters": [来源章节序号，必须来自范文摘录或章节边界],
+          "execution_instruction_template": "面向后续写作的本章执行指令，例如：本章若要实现某效果，应如何安排视角、句式、节奏、情绪推进；不要写成泛泛评价。",
           "quality_score": 0.0到1.0（该技巧的精妙程度和可复用价值）
         }}
       ]
@@ -1602,6 +1616,8 @@ fn build_unified_analysis_prompt(dimensions: &[AnalysisDimension]) -> String {
 ## 分析要求
 - 每个维度提取2-5个最有价值的模式，优先挑选独特、有学习价值的技巧
 - 范文摘录必须是原文中的实际文字，不要编造
+- 范文摘录每段不超过180字，优先存锚点和技法说明，不要整段搬运长文本
+- 每个模式必须给出本章执行指令模板，供写作模型直接照着执行
 - 不同维度的分析结果应互不重叠
 - 如果某个维度在当前章节中没有明显特征，该维度可以返回空数组
 - 重质量轻数量，宁可少提取也不要凑数"#,
@@ -1661,6 +1677,55 @@ const PROMPT_STYLE_SUMMARY: &str = r#"你是一位专业的文学评论家。根
 以下是分析数据：
 "#;
 
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut truncated = text.chars().take(max_chars).collect::<String>();
+    truncated.push('…');
+    truncated
+}
+
+fn normalize_exemplary_passage(passage: ExemplaryPassage) -> ExemplaryPassage {
+    ExemplaryPassage {
+        text: truncate_chars(passage.text.trim(), 180),
+        context: truncate_chars(passage.context.trim(), 120),
+        technique_notes: truncate_chars(passage.technique_notes.trim(), 160),
+        ..passage
+    }
+}
+
+fn default_execution_instruction_template(
+    name: &str,
+    description: &str,
+    scenes: &[String],
+) -> String {
+    let scene_hint = if scenes.is_empty() {
+        "适用场景".to_string()
+    } else {
+        scenes.join("、")
+    };
+    format!(
+        "本章如需要「{}」，请在{}中落实：先明确叙事目的，再选择视角、节奏、细节密度和情绪推进；避免只复述技巧评价。参考要点：{}",
+        name,
+        scene_hint,
+        truncate_chars(description, 120)
+    )
+}
+
+fn source_chapters_for_pattern(pattern: &ExtractedPattern) -> Vec<usize> {
+    let mut chapters = pattern.source_chapters.clone();
+    chapters.extend(
+        pattern
+            .exemplary_passages
+            .iter()
+            .filter_map(|p| (p.chapter > 0).then_some(p.chapter)),
+    );
+    chapters.sort_unstable();
+    chapters.dedup();
+    chapters
+}
+
 /// Parse patterns array from a JSON value (used for both per-dimension and unified results)
 fn parse_patterns_from_json(dim_data: &serde_json::Value) -> Vec<ExtractedPattern> {
     let arr = match dim_data.get("patterns").and_then(|v| v.as_array()) {
@@ -1676,27 +1741,47 @@ fn parse_patterns_from_json(dim_data: &serde_json::Value) -> Vec<ExtractedPatter
             let mut exemplary = Vec::new();
             if let Some(passages) = p["exemplary_passages"].as_array() {
                 for ep in passages {
-                    exemplary.push(ExemplaryPassage {
+                    exemplary.push(normalize_exemplary_passage(ExemplaryPassage {
                         text: ep["text"].as_str().unwrap_or("").to_string(),
                         chapter: ep["chapter"].as_u64().unwrap_or(0) as usize,
                         context: ep["context"].as_str().unwrap_or("").to_string(),
                         technique_notes: ep["technique_notes"].as_str().unwrap_or("").to_string(),
-                    });
+                    }));
                 }
             }
+            let applicable_scenes: Vec<String> = p["applicable_scenes"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let source_chapters: Vec<usize> = p["source_chapters"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_u64().map(|n| n as usize))
+                        .filter(|n| *n > 0)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let description = p["description"].as_str().unwrap_or("").to_string();
+            let instruction = p["execution_instruction_template"]
+                .as_str()
+                .map(|s| truncate_chars(s.trim(), 300))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    default_execution_instruction_template(&name, &description, &applicable_scenes)
+                });
             Some(ExtractedPattern {
                 name,
-                description: p["description"].as_str().unwrap_or("").to_string(),
+                description,
                 exemplary_passages: exemplary,
+                source_chapters,
                 frequency: p["frequency"].as_str().unwrap_or("中").to_string(),
-                applicable_scenes: p["applicable_scenes"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                applicable_scenes,
+                execution_instruction_template: instruction,
                 quality_score: p["quality_score"].as_f64().unwrap_or(0.5),
             })
         })
@@ -3299,10 +3384,17 @@ pub async fn start_skill_analysis(
                     category: dim_id.clone(),
                     name: p.name.clone(),
                     description: p.description.clone(),
-                    exemplary_passages: p.exemplary_passages.clone(),
+                    exemplary_passages: p
+                        .exemplary_passages
+                        .iter()
+                        .cloned()
+                        .map(normalize_exemplary_passage)
+                        .collect(),
                     source_novel_id: novel_id_clone.clone(),
-                    source_chapters: p.exemplary_passages.iter().map(|e| e.chapter).collect(),
+                    source_chapters: source_chapters_for_pattern(p),
                     dimension: dim_id.clone(),
+                    applicable_scenes: p.applicable_scenes.clone(),
+                    execution_instruction_template: p.execution_instruction_template.clone(),
                     tags: p.applicable_scenes.clone(),
                     quality_score: p.quality_score,
                     created_at: now.clone(),
@@ -3603,6 +3695,8 @@ pub async fn add_skill_kb_entry(
     tags: Option<Vec<String>>,
 ) -> Result<SkillKBEntry, String> {
     let skill_dir = get_skill_dir(&app, &skill_id)?;
+    let tags_value = tags.unwrap_or_default();
+    let instruction = default_execution_instruction_template(&name, &description, &tags_value);
     let entry = SkillKBEntry {
         id: Uuid::new_v4().to_string(),
         category: category.clone(),
@@ -3612,7 +3706,9 @@ pub async fn add_skill_kb_entry(
         source_novel_id: String::new(),
         source_chapters: Vec::new(),
         dimension,
-        tags: tags.unwrap_or_default(),
+        applicable_scenes: tags_value.clone(),
+        execution_instruction_template: instruction,
+        tags: tags_value,
         quality_score: 0.5,
         created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
     };
@@ -3968,6 +4064,8 @@ mod tests {
                 source_novel_id: "novel-1".into(),
                 source_chapters: vec![i + 1],
                 dimension: "narrative_voice".into(),
+                applicable_scenes: vec!["场景".into()],
+                execution_instruction_template: format!("执行指令{}", i),
                 tags: Vec::new(),
                 quality_score: 0.8,
                 created_at: String::new(),
@@ -3983,5 +4081,36 @@ mod tests {
         assert!(source.contains("技巧15"));
         assert!(!source.contains("技巧16"));
         assert!(!source.contains("技巧50"));
+    }
+
+    #[test]
+    fn parse_patterns_preserves_execution_instruction_and_limits_passages() {
+        let long_text = "很长的范文".repeat(80);
+        let value = serde_json::json!({
+            "patterns": [{
+                "name": "压迫式留白",
+                "description": "用克制细节制造压力",
+                "exemplary_passages": [{
+                    "text": long_text,
+                    "chapter": 7,
+                    "context": "审问场景",
+                    "technique_notes": "通过短句和沉默推进"
+                }],
+                "source_chapters": [7],
+                "applicable_scenes": ["审问", "对峙"],
+                "execution_instruction_template": "本章对峙时，用短句、停顿和动作细节递进压力。",
+                "quality_score": 0.9
+            }]
+        });
+
+        let patterns = parse_patterns_from_json(&value);
+
+        assert_eq!(patterns.len(), 1);
+        assert_eq!(patterns[0].source_chapters, vec![7]);
+        assert_eq!(
+            patterns[0].execution_instruction_template,
+            "本章对峙时，用短句、停顿和动作细节递进压力。"
+        );
+        assert!(patterns[0].exemplary_passages[0].text.chars().count() <= 181);
     }
 }
