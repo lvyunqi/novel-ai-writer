@@ -49,6 +49,9 @@ pub struct QualityMetrics {
     pub engineering_leak_count: usize,
     pub markdown_leak_count: usize,
     pub target_words: Option<usize>,
+    pub required_beats_total: usize,
+    pub required_beats_missing: usize,
+    pub opening_bridge_checked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +68,12 @@ pub struct QualityReport {
 struct StoryExtraction {
     text: String,
     state: StoryTagState,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QualityContext {
+    pub opening_bridge_excerpt: Option<String>,
+    pub required_beats: Option<Vec<String>>,
 }
 
 fn make_issue(
@@ -146,6 +155,64 @@ fn normalize_for_repeat(input: &str) -> String {
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .to_lowercase()
+}
+
+fn normalize_text(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| c.is_alphanumeric() || is_cjk(*c))
+        .collect::<String>()
+        .to_lowercase()
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x20000..=0x2A6DF
+    )
+}
+
+fn cjk_chunks(input: &str, chunk_len: usize) -> Vec<String> {
+    let normalized = normalize_text(input);
+    let chars: Vec<char> = normalized.chars().collect();
+    if chars.len() < chunk_len {
+        return Vec::new();
+    }
+    chars
+        .windows(chunk_len)
+        .map(|window| window.iter().collect::<String>())
+        .collect()
+}
+
+fn unique_keywords(input: &str, min_len: usize, max_items: usize) -> Vec<String> {
+    let mut keywords = Vec::new();
+    let mut current = String::new();
+    for ch in input.chars() {
+        if ch.is_alphanumeric() || is_cjk(ch) {
+            current.push(ch);
+        } else if !current.is_empty() {
+            push_keyword(&mut keywords, &current, min_len, max_items);
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        push_keyword(&mut keywords, &current, min_len, max_items);
+    }
+    keywords
+}
+
+fn push_keyword(keywords: &mut Vec<String>, raw: &str, min_len: usize, max_items: usize) {
+    let keyword = raw.trim().to_lowercase();
+    if keyword.chars().count() < min_len {
+        return;
+    }
+    if keywords.iter().any(|existing| existing == &keyword) {
+        return;
+    }
+    keywords.push(keyword);
+    if keywords.len() > max_items {
+        keywords.remove(0);
+    }
 }
 
 fn split_paragraphs(text: &str) -> Vec<String> {
@@ -299,6 +366,115 @@ fn detect_markdown_or_json_leaks(text: &str, issues: &mut Vec<QualityIssue>) -> 
     leaks.len()
 }
 
+fn detect_opening_bridge_gap(text: &str, context: Option<&QualityContext>, issues: &mut Vec<QualityIssue>) -> bool {
+    let Some(excerpt) = context
+        .and_then(|ctx| ctx.opening_bridge_excerpt.as_deref())
+        .map(str::trim)
+        .filter(|s| s.chars().count() >= 20)
+    else {
+        return false;
+    };
+
+    let opening: String = text.chars().take(350).collect();
+    let normalized_opening = normalize_text(&opening);
+    if normalized_opening.is_empty() {
+        return true;
+    }
+
+    let tail: String = excerpt
+        .chars()
+        .rev()
+        .take(260)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let keywords = unique_keywords(&tail, 2, 18);
+    let matched_keywords = keywords
+        .iter()
+        .filter(|keyword| normalized_opening.contains(keyword.as_str()))
+        .count();
+    let chunk_matched = cjk_chunks(&tail, 6)
+        .into_iter()
+        .any(|chunk| normalized_opening.contains(&chunk));
+
+    if matched_keywords == 0 && !chunk_matched {
+        issues.push(make_issue(
+            "opening_bridge_missing",
+            QualitySeverity::Warning,
+            "本章开头没有明显承接上一章尾部关键词，可能存在章节断裂。",
+            Some(truncate_chars(excerpt, 160)),
+            "人工确认开头是否自然承接；如确实断裂，请补写上一章余波、地点、动作或在场人物。",
+        ));
+    }
+
+    true
+}
+
+fn beat_appears_in_text(beat: &str, normalized_text: &str) -> bool {
+    let normalized_beat = normalize_text(beat);
+    if normalized_beat.chars().count() < 4 {
+        return true;
+    }
+    if normalized_text.contains(&normalized_beat) {
+        return true;
+    }
+
+    let keywords = unique_keywords(beat, 2, 16);
+    let matched_keywords = keywords
+        .iter()
+        .filter(|keyword| normalized_text.contains(keyword.as_str()))
+        .count();
+    if keywords.len() >= 3 && matched_keywords >= 2 {
+        return true;
+    }
+
+    cjk_chunks(beat, 6)
+        .into_iter()
+        .any(|chunk| normalized_text.contains(&chunk))
+}
+
+fn detect_missing_required_beats(
+    text: &str,
+    context: Option<&QualityContext>,
+    issues: &mut Vec<QualityIssue>,
+) -> (usize, usize) {
+    let beats = context
+        .and_then(|ctx| ctx.required_beats.as_ref())
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| item.trim())
+                .filter(|item| !item.is_empty())
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    if beats.is_empty() {
+        return (0, 0);
+    }
+
+    let normalized_text = normalize_text(text);
+    let missing = beats
+        .iter()
+        .filter(|beat| !beat_appears_in_text(beat, &normalized_text))
+        .cloned()
+        .collect::<Vec<_>>();
+
+    if !missing.is_empty() {
+        issues.push(make_issue(
+            "required_beats_missing",
+            QualitySeverity::Warning,
+            "本章可能没有覆盖部分必写剧情点。",
+            Some(missing.join("；")),
+            "逐条确认缺失剧情点；同义改写可忽略，确实缺失时请补写后重新质检。",
+        ));
+    }
+
+    (beats.len(), missing.len())
+}
+
 fn check_finish_reason(finish_reason: Option<&str>, issues: &mut Vec<QualityIssue>) {
     let Some(reason) = finish_reason.map(str::trim).filter(|s| !s.is_empty()) else {
         return;
@@ -353,6 +529,7 @@ pub fn analyze_write_quality(
     target_words: Option<usize>,
     expect_story_tags: bool,
     finish_reason: Option<&str>,
+    context: Option<&QualityContext>,
 ) -> QualityReport {
     let raw = raw_content.unwrap_or(content);
     let extraction = extract_story_text(raw, expect_story_tags);
@@ -459,6 +636,9 @@ pub fn analyze_write_quality(
     let repeated_phrases = count_repeated_phrases(check_text, &mut issues);
     let engineering_leak_count = detect_engineering_leaks(check_text, &mut issues);
     let markdown_leak_count = detect_markdown_or_json_leaks(check_text, &mut issues);
+    let opening_bridge_checked = detect_opening_bridge_gap(check_text, context, &mut issues);
+    let (required_beats_total, required_beats_missing) =
+        detect_missing_required_beats(check_text, context, &mut issues);
     let status = status_from_issues(&issues);
     let suggested_actions = dedupe_actions(&issues);
 
@@ -476,6 +656,9 @@ pub fn analyze_write_quality(
             engineering_leak_count,
             markdown_leak_count,
             target_words,
+            required_beats_total,
+            required_beats_missing,
+            opening_bridge_checked,
         },
         suggested_actions,
         story_text: if story_text.is_empty() {
@@ -494,6 +677,7 @@ pub async fn check_write_quality(
     target_words: Option<usize>,
     expect_story_tags: Option<bool>,
     finish_reason: Option<String>,
+    quality_context: Option<QualityContext>,
 ) -> Result<GenericResult, String> {
     let report = analyze_write_quality(
         &content,
@@ -501,6 +685,7 @@ pub async fn check_write_quality(
         target_words,
         expect_story_tags.unwrap_or(false),
         finish_reason.as_deref(),
+        quality_context.as_ref(),
     );
 
     Ok(GenericResult {
@@ -515,7 +700,7 @@ mod tests {
     use super::*;
 
     fn analyze(raw: &str) -> QualityReport {
-        analyze_write_quality("", Some(raw), Some(1000), true, Some("stop"))
+        analyze_write_quality("", Some(raw), Some(1000), true, Some("stop"), None)
     }
 
     #[test]
@@ -593,9 +778,49 @@ mod tests {
             paragraphs[5],
             paragraphs[6]
         );
-        let report = analyze_write_quality("", Some(&story), Some(200), true, Some("stop"));
+        let report = analyze_write_quality("", Some(&story), Some(200), true, Some("stop"), None);
 
         assert_eq!(report.status, QualityStatus::Pass, "{:#?}", report.issues);
         assert_eq!(report.metrics.story_tag_state, StoryTagState::Closed);
+    }
+
+    #[test]
+    fn warns_when_opening_bridge_keywords_are_missing() {
+        let context = QualityContext {
+            opening_bridge_excerpt: Some(
+                "上一章末尾，沈砚在城北水闸前点燃铜符，林照听见暗渠深处传来钟声。".to_string(),
+            ),
+            required_beats: None,
+        };
+        let story = "<story>天亮时，南山的桃花开得正盛。少女沿着山路慢慢走来，篮中放着刚采下的草药。</story>";
+        let report =
+            analyze_write_quality("", Some(story), Some(100), true, Some("stop"), Some(&context));
+
+        assert!(report.metrics.opening_bridge_checked);
+        assert!(report
+            .issues
+            .iter()
+            .any(|issue| issue.code == "opening_bridge_missing"));
+    }
+
+    #[test]
+    fn warns_when_required_beats_are_missing() {
+        let context = QualityContext {
+            opening_bridge_excerpt: None,
+            required_beats: Some(vec![
+                "林照交出铜符".to_string(),
+                "沈砚发现城北水闸已经换防".to_string(),
+            ]),
+        };
+        let story = "<story>林照把铜符放在桌上。雨声渐密，屋里的灯火安静燃着。</story>";
+        let report =
+            analyze_write_quality("", Some(story), Some(100), true, Some("stop"), Some(&context));
+
+        assert_eq!(report.metrics.required_beats_total, 2);
+        assert!(report.metrics.required_beats_missing > 0);
+        assert!(report
+            .issues
+            .iter()
+            .any(|issue| issue.code == "required_beats_missing"));
     }
 }

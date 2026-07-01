@@ -120,6 +120,9 @@ export interface QualityMetrics {
     engineering_leak_count: number;
     markdown_leak_count: number;
     target_words?: number;
+    required_beats_total: number;
+    required_beats_missing: number;
+    opening_bridge_checked: boolean;
 }
 
 export interface QualityReport {
@@ -129,6 +132,11 @@ export interface QualityReport {
     metrics: QualityMetrics;
     suggested_actions: string[];
     story_text?: string;
+}
+
+export interface QualityContext {
+    opening_bridge_excerpt?: string;
+    required_beats?: string[];
 }
 
 /** 读取项目配置 YAML */
@@ -209,7 +217,8 @@ export async function checkWriteQuality(
     rawContent?: string,
     targetWords?: number,
     expectStoryTags?: boolean,
-    finishReason?: string
+    finishReason?: string,
+    qualityContext?: QualityContext
 ): Promise<QualityReport | null> {
     try {
         const result = await invoke<GenericResult>('check_write_quality', {
@@ -218,6 +227,7 @@ export async function checkWriteQuality(
             targetWords,
             expectStoryTags,
             finishReason,
+            qualityContext,
         });
         if (!result.success || !result.data) return null;
         return JSON.parse(result.data) as QualityReport;

@@ -5,7 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
-import { checkWriteQuality, listSkills, previewChapterContext, type ChapterContextPreview, type QualityReport, type SkillMeta } from '../lib/api';
+import { checkWriteQuality, listSkills, previewChapterContext, type ChapterContextPreview, type QualityContext, type QualityReport, type SkillMeta } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 
 // 借用大纲页面的类型定义，也可将其抽取为公共类型
@@ -105,6 +105,21 @@ export function Write() {
         return typeof target === 'number' && Number.isFinite(target) && target > 0 ? target : undefined;
     }, [contextPreview]);
 
+    const getQualityContext = useCallback((): QualityContext | undefined => {
+        if (!contextPreview) return undefined;
+        const bridge = contextPreview.opening_bridge?.available
+            ? contextPreview.opening_bridge.previous_tail_excerpt
+            : undefined;
+        const beats = (contextPreview.chapter_contract?.required_beats || [])
+            .map(beat => String(beat).trim())
+            .filter(Boolean);
+        if (!bridge && beats.length === 0) return undefined;
+        return {
+            opening_bridge_excerpt: bridge,
+            required_beats: beats.length > 0 ? beats : undefined,
+        };
+    }, [contextPreview]);
+
     const runQualityCheck = useCallback(async (options?: {
         content?: string;
         rawContent?: string;
@@ -121,7 +136,8 @@ export function Write() {
                 options?.rawContent,
                 getQualityTargetWords(),
                 options?.expectStoryTags ?? false,
-                options?.finishReason
+                options?.finishReason,
+                getQualityContext()
             );
             if (!report) {
                 setQualityError('质检报告生成失败');
@@ -149,7 +165,7 @@ export function Write() {
         } finally {
             setIsCheckingQuality(false);
         }
-    }, [content, getQualityTargetWords, selectedChapter]);
+    }, [content, getQualityContext, getQualityTargetWords, selectedChapter]);
 
     // 内容变更处理：标记 dirty + 重置自动保存计时器
     const handleContentChange = useCallback((newContent: string) => {
@@ -1106,7 +1122,7 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                                         <span className="text-[10px] opacity-80">内容已修改</span>
                                                     )}
                                                 </div>
-                                                <div className="grid grid-cols-3 gap-2 text-[11px]">
+                                                <div className="grid grid-cols-2 gap-2 text-[11px]">
                                                     <div>
                                                         <div className="opacity-70">有效字数</div>
                                                         <div className="font-semibold">{qualityReport.metrics.non_whitespace_chars}</div>
@@ -1118,6 +1134,16 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                                     <div>
                                                         <div className="opacity-70">标签</div>
                                                         <div className="font-semibold">{qualityReport.metrics.story_tag_state}</div>
+                                                    </div>
+                                                    <div>
+                                                        <div className="opacity-70">承接</div>
+                                                        <div className="font-semibold">{qualityReport.metrics.opening_bridge_checked ? '已查' : '未查'}</div>
+                                                    </div>
+                                                    <div>
+                                                        <div className="opacity-70">必写点</div>
+                                                        <div className="font-semibold">
+                                                            {qualityReport.metrics.required_beats_missing}/{qualityReport.metrics.required_beats_total}
+                                                        </div>
                                                     </div>
                                                 </div>
                                             </div>
