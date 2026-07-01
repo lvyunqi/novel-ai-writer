@@ -86,6 +86,7 @@ export interface ChapterContextPreview {
     };
     continuity_facts?: Array<Record<string, unknown>>;
     context_gaps?: Array<Record<string, unknown>>;
+    knowledge_conflicts?: Array<Record<string, unknown>>;
     source_refs?: Record<string, unknown>;
     budget?: {
         estimated_chars?: number;

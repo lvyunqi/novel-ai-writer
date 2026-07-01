@@ -14,6 +14,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added P6 knowledge conflict reporting: conflicted knowledge entries now surface as `knowledge_conflicts`, create blocking `context_gaps`, and display in the writing page context preview.
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 - Added P5 Stage 5 skill KB indexes: generated indexes now group entries by scene, emotion target, narrative function, and character relationship; retrieval scores execution instructions and index hits; the Skills page can filter KB entries by generated execution indexes.
 - Added P5 Stage 4 execution-oriented Skill KB entries: generated/manual entries now carry applicable scenes and `execution_instruction_template`, source chapters are preserved, example passages are capped, search/list APIs return the instruction, and the Skills page shows it on expanded entries.
@@ -22,9 +23,13 @@
 - Added P5 skill analysis mode plumbing: skill meta now records schema version and `analysis_mode`, default analysis is coherent serial with one chapter/worker, fast parallel remains an advanced frontend option, progress reports the active mode, and cancellation explains cached resume behavior.
 
 ## Next Step
-- Continue P6 by adding conflict reporting for conflicted facts in the context preview.
+- Continue P6 by adding character alias normalization and relationship structured keys.
 
 ## Verification Baseline
+- `cargo test agent_context` passed for P6 knowledge conflict reporting and candidate exclusion: 6 tests.
+- `cargo check` passed for P6 knowledge conflict reporting with only the existing `UnifiedBatchResult` dead_code warning.
+- `npm run build` passed for P6 context conflict UI with the existing large Vite chunk warning.
+- `git diff --check` passed for P6 context conflict UI with only Windows LF-to-CRLF warnings.
 - `cargo test skill::tests` passed for P5 Stage 5 skill indexes and execution-instruction scoring: 7 tests.
 - `cargo check` passed for P5 Stage 5 with only the existing `UnifiedBatchResult` dead_code warning.
 - `npm run build` passed for P5 Stage 5 UI with the existing large Vite chunk warning.

@@ -6,7 +6,7 @@ use std::path::Path;
 use super::chapter::{list_chapters, read_chapter};
 use super::character_state::get_latest_character_state;
 use super::common::GenericResult;
-use super::knowledge::read_all_knowledge_entries;
+use super::knowledge::{read_all_knowledge_entries, KnowledgeEntryData};
 use super::outline::{OutlineData, OutlineNodeData};
 use super::summaries::read_summary_store;
 
@@ -419,6 +419,49 @@ fn build_continuity_facts(
     facts
 }
 
+fn is_conflicted_entry(entry: &KnowledgeEntryData) -> bool {
+    entry.status == "conflicted"
+        || entry
+            .attributes
+            .get("fact_status")
+            .and_then(|value| value.as_str())
+            == Some("conflicted")
+        || entry
+            .attributes
+            .get("conflict")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        || entry.attributes.contains_key("conflict_with")
+        || entry.attributes.contains_key("conflict_reason")
+}
+
+fn build_knowledge_conflict_reports(
+    entries: &[KnowledgeEntryData],
+    limit: usize,
+) -> Vec<serde_json::Value> {
+    entries
+        .iter()
+        .filter(|entry| is_conflicted_entry(entry))
+        .take(limit)
+        .map(|entry| {
+            json!({
+                "kind": "knowledge_conflict",
+                "severity": "blocked",
+                "category": entry.category,
+                "name": entry.name,
+                "message": format!("知识库条目「{}」存在冲突，生成前应先人工确认或修正。", entry.name),
+                "description": truncate_middle(&entry.description, 500),
+                "source_refs": entry.source_refs,
+                "confidence": entry.confidence,
+                "status": entry.status,
+                "conflict_with": entry.attributes.get("conflict_with").cloned().unwrap_or(serde_json::Value::Null),
+                "conflict_reason": entry.attributes.get("conflict_reason").cloned().unwrap_or(serde_json::Value::Null),
+                "must_not_invent": true,
+            })
+        })
+        .collect()
+}
+
 fn compact_outline_focus(
     outline: &OutlineData,
     volume_title: Option<&str>,
@@ -642,6 +685,7 @@ async fn build_legacy_chapter_context_pack(
     }
 
     let all_entries = read_all_knowledge_entries(project_path);
+    let knowledge_conflicts = build_knowledge_conflict_reports(&all_entries, 20);
     let mut characters = Vec::new();
     for name in character_names.iter().take(character_limit) {
         let profile = all_entries
@@ -729,6 +773,7 @@ async fn build_legacy_chapter_context_pack(
         "characters": characters,
         "active_plot_threads": active_plot_threads,
         "timelines": timelines,
+        "knowledge_conflicts": knowledge_conflicts,
         "usage_instruction": "写作前请优先依据 previous_chapters 的末尾片段完成开头衔接；角色外貌、说话风格、关系和伏笔必须以本上下文包为准。若缺少信息，再调用更细粒度工具补查。",
     });
 
@@ -770,6 +815,11 @@ pub async fn build_chapter_context_pack(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let knowledge_conflicts = legacy
+        .get("knowledge_conflicts")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
 
     let mut gaps = Vec::new();
     if previous.is_empty() {
@@ -806,6 +856,17 @@ pub async fn build_chapter_context_pack(
                 "must_not_invent": true,
             }));
         }
+    }
+    for conflict in &knowledge_conflicts {
+        gaps.push(json!({
+            "kind": "knowledge_conflict",
+            "severity": conflict.get("severity").and_then(|value| value.as_str()).unwrap_or("blocked"),
+            "category": conflict.get("category").cloned().unwrap_or(serde_json::Value::Null),
+            "name": conflict.get("name").cloned().unwrap_or(serde_json::Value::Null),
+            "message": conflict.get("message").cloned().unwrap_or_else(|| json!("知识库存在冲突事实，生成前应先人工确认。")),
+            "source_refs": conflict.get("source_refs").cloned().unwrap_or(serde_json::Value::Null),
+            "must_not_invent": true,
+        }));
     }
 
     let outline_data = load_outline_data(project_path);
@@ -854,6 +915,10 @@ pub async fn build_chapter_context_pack(
     context.insert("opening_bridge".to_string(), opening_bridge);
     context.insert("continuity_facts".to_string(), json!(continuity_facts));
     context.insert("context_gaps".to_string(), json!(gaps));
+    context.insert(
+        "knowledge_conflicts".to_string(),
+        json!(knowledge_conflicts),
+    );
     context.insert("style_directives".to_string(), style_directives);
     context.insert("source_refs".to_string(), source_refs);
     context.insert(
@@ -868,7 +933,7 @@ pub async fn build_chapter_context_pack(
     context.insert("legacy".to_string(), legacy);
     context.insert(
         "usage_instruction".to_string(),
-        json!("写作前请优先读取 chapter_contract 与 opening_bridge；continuity_facts 是不可违背事实源；context_gaps 中标记 must_not_invent 的信息不得自行补设定。旧字段保留在 legacy 和同名顶层字段中用于兼容。"),
+        json!("写作前请优先读取 chapter_contract 与 opening_bridge；continuity_facts 是不可违背事实源；knowledge_conflicts 与 context_gaps 中标记 must_not_invent 的信息不得自行补设定。旧字段保留在 legacy 和同名顶层字段中用于兼容。"),
     );
 
     serde_json::Value::Object(context)
@@ -923,6 +988,7 @@ pub async fn preview_chapter_context(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::commands::character_state::{
@@ -932,11 +998,18 @@ mod tests {
     use crate::commands::summaries::{write_summary_store, TieredSummary, TieredSummaryStore};
 
     fn temp_project_dir() -> std::path::PathBuf {
+        static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("novel-ai-writer-context-test-{}", suffix))
+        let counter = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "novel-ai-writer-context-test-{}-{}-{}",
+            std::process::id(),
+            suffix,
+            counter
+        ))
     }
 
     #[test]
@@ -1146,6 +1219,55 @@ mod tests {
                 character["profile"]["name"] == json!("Candidate Hero")
                     && character["profile"].get("warning").is_some()
             }));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn context_pack_reports_conflicted_knowledge_as_blocking_gap() {
+        let dir = temp_project_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut attributes = HashMap::new();
+        attributes.insert(
+            "conflict_reason".to_string(),
+            json!("Two confirmed sources disagree about the relic owner."),
+        );
+        attributes.insert("conflict_with".to_string(), json!("item-old-owner"));
+
+        let conflicted = KnowledgeEntryData {
+            id: "item-relic".to_string(),
+            category: "item".to_string(),
+            name: "Moon Relic".to_string(),
+            description: "Owner is inconsistent across chapters.".to_string(),
+            attributes,
+            source_refs: vec![json!({
+                "chapter": "Volume 1 - Chapter 2",
+                "visibility": "conflicted",
+                "confidence": 0.4,
+            })],
+            confidence: 0.4,
+            status: "conflicted".to_string(),
+            first_appearance: "Volume 1 - Chapter 2".to_string(),
+            last_updated: "2026-07-02 12:00:00".to_string(),
+            related_entries: Vec::new(),
+        };
+        write_knowledge_entries(dir.to_str().unwrap(), &[conflicted]).unwrap();
+
+        let context =
+            build_chapter_context_pack(dir.to_str().unwrap(), ChapterContextRequest::default())
+                .await;
+        let conflicts = context["knowledge_conflicts"].as_array().unwrap();
+        let gaps = context["context_gaps"].as_array().unwrap();
+
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0]["name"], json!("Moon Relic"));
+        assert_eq!(conflicts[0]["status"], json!("conflicted"));
+        assert!(gaps.iter().any(|gap| {
+            gap["kind"] == json!("knowledge_conflict")
+                && gap["severity"] == json!("blocked")
+                && gap["name"] == json!("Moon Relic")
+        }));
 
         let _ = std::fs::remove_dir_all(dir);
     }

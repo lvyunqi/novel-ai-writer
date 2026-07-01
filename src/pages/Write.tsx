@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, FileText, StopCircle, Brain, X, ShieldCheck, AlertTriangle, Copy, Bug, RotateCcw } from 'lucide-react';
+import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, FileText, StopCircle, Brain, X, ShieldCheck, AlertTriangle, Copy, Bug, RotateCcw, ShieldAlert } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
@@ -1230,6 +1230,20 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                                     {(contextPreview.context_gaps || []).slice(0, 4).map((gap, idx) => (
                                                         <div key={idx} className="text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
                                                             {String(gap.message || gap.kind || '未知缺口')}
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
+                                            {(contextPreview.knowledge_conflicts || []).length > 0 && (
+                                                <div className="rounded-lg border border-red-500/25 bg-red-500/10 p-3 space-y-2">
+                                                    <div className="flex items-center text-xs font-semibold text-red-500">
+                                                        <ShieldAlert className="w-3 h-3 mr-1" />
+                                                        知识库冲突
+                                                    </div>
+                                                    {(contextPreview.knowledge_conflicts || []).slice(0, 4).map((conflict, idx) => (
+                                                        <div key={idx} className="text-[11px] text-red-700 dark:text-red-300 leading-relaxed">
+                                                            <div className="font-semibold">{String(conflict.name || '未命名冲突')} · {String(conflict.category || 'unknown')}</div>
+                                                            <div>{String(conflict.conflict_reason || conflict.message || '存在冲突事实，生成前建议先确认。')}</div>
                                                         </div>
                                                     ))}
                                                 </div>
