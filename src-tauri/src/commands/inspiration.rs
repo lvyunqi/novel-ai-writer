@@ -64,7 +64,9 @@ pub async fn agent_chat(
     let rounds = max_tool_rounds.unwrap_or(5);
 
     let tools = build_standard_tools(
-        "在真正回答前，用于梳理思路、制定查阅计划或分析已有设定的内部思考通道。严禁输出给用户。"
+        "在真正回答前，用于梳理思路、制定查阅计划或分析已有设定的内部思考通道。严禁输出给用户。",
+        false,
+        false,
     );
 
     let api_url = normalize_chat_url(&endpoint);

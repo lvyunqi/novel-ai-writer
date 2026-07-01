@@ -392,13 +392,11 @@ export function Write() {
 ${localCustomReqs.trim() ? `## ⚠️ 本章特别要求（最高优先级，必须严格遵守）\n${localCustomReqs.trim()}\n` : ''}## 写作前准备（必须执行，不可省略任何步骤）
 你**必须**在动笔前通过工具全面查阅资料，**禁止凭空编写**。请严格按以下流程操作：
 1. 先调用 \`think_out_loud\` 制定详细查阅计划
-2. 调用 \`get_outline\` 了解全局剧情走向和本章在整卷中的位置
-3. 对本章涉及的每个角色，调用 \`get_character_profile\` 获取完整档案（外貌、性格、说话风格等）
-4. 调用 \`get_character_relationships\` 获取关键角色的关系网
-5. 调用 \`get_active_plot_threads\` 检查需要推进或呼应的伏笔
-6. **【强制回顾前文】** 先用 \`list_chapters\` 查看章节列表获取文件名，然后**必须**用 \`read_chapter\` **至少阅读上一章的完整正文**${chapIndex > 2 ? '，建议再多读 1-2 章以充分把握近期情节走向和语气节奏' : ''}。注意：\`list_chapters\` 只返回文件名，你**必须再调用 \`read_chapter\` 才能读到实际内容**。同时用 \`read_arc_summary\` 阅读弧摘要掌握更远的剧情脉络。你必须精读前文末尾段落，确保本章开头与之**无缝衔接**。**没有调用 \`read_chapter\` 就写正文将被视为违规。**
-7. 如遇不确定的专有名词，用 \`search_knowledge\` 核实
-8. 最后再次 \`think_out_loud\` 整理本章详细写作提纲，确认所有素材已到位，然后开始写正文
+2. 调用 \`prepare_chapter_context\` 获取后端整理好的写作上下文包，其中包含大纲定位、上一章末尾、摘要、角色状态、伏笔和时间线
+3. 如上下文包仍缺少细节，再调用 \`get_character_profile\`、\`get_character_relationships\`、\`get_active_plot_threads\`、\`read_chapter\` 或 \`search_knowledge\` 精准补查
+4. **【强制回顾前文】** 上下文包中的 \`previous_chapters\` 是必读前文依据，必须用它确保本章开头与上一章结尾**无缝衔接**；只有上下文包不足时才额外使用 \`list_chapters\` 和 \`read_chapter\`
+5. 如遇不确定的专有名词，用 \`search_knowledge\` 核实
+6. 最后再次 \`think_out_loud\` 整理本章详细写作提纲，确认所有素材已到位，然后开始写正文
 
 ## 写作风格要求
 1. **开头衔接**：本章开头必须与上一章结尾自然衔接，读者应感受到章节间是连贯一体的，不得出现断裂感。
@@ -485,10 +483,15 @@ ${localCustomReqs.trim() ? `## ⚠️ 本章特别要求（最高优先级，必
                 model: llmModel || fallbackModel,
                 proxyEnabled: llmProxyEnabled,
                 proxyUrl: llmProxyUrl,
+                volumeTitle: selectedChapter.volTitle,
+                chapterTitle: selectedChapter.node.title,
+                chapterIndex: chapIndex,
+                involvedCharacters: involvedChars,
                 systemPrompt: `你是一个顶级网文作家 AI Agent，你拥有以下工具帮助你进行写作：
 
 【可用工具】
 • think_out_loud — 在执行任何其他操作前，必须先使用此工具进行自我推演和制定查阅计划。
+• prepare_chapter_context — 一次性获取后端整理好的当前章节写作上下文包（大纲、前文、摘要、角色、伏笔、时间线）
 • get_outline — 查看整本小说的大纲（卷、章节标题和摘要），帮你掌握全局走向
 • search_knowledge — 搜索知识库中的人物、势力、地点、体系等设定详情
 • list_chapters — 查看已写完的章节列表（文件名和所属卷）
@@ -508,12 +511,12 @@ ${availableSkills.filter(s => activeSkillIds.includes(s.id)).map(s => `- **${s.n
 
 ` : ''}【行为准则（严格遵守，每一步都不可跳过）】
 1. 🛑 【前置思考】在开始写正文之前，你**必须**首先调用 \`think_out_loud\` 工具，制定详细的查阅计划：需要核实哪些设定、需要阅读哪些前文章节。${activeSkillIds.length > 0 ? '同时明确列出需参考的写作技巧。' : ''}
-2. 🔄 【查阅设定】基于你的思考，逐次调用 \`get_outline\`、\`get_character_profile\`、\`get_character_relationships\`、\`get_active_plot_threads\` 等工具收集大纲、角色和伏笔素材。
-3. 📖 【强制精读前文】**这是最重要的步骤，禁止跳过！** 先用 \`list_chapters\` 获取章节文件名列表，然后**必须**在下一轮用 \`read_chapter\` 逐章阅读**至少上一章的完整正文**（注意：\`list_chapters\` 只返回文件名，你必须再调用 \`read_chapter\` 才能读到内容）。仔细研读末尾段落的场景、对话、情绪和节奏。如有需要，多读 2-3 章前文以充分把握近期情节走势。同时用 \`read_arc_summary\` 掌握更远的剧情脉络。**如果你没有调用过 \`read_chapter\` 就开始写正文，视为严重违规，生成的内容将被丢弃。**
-4. 🔍 【精准核实】如果遇到不确定的人名、地名、门派名、功法名，必须用 \`search_knowledge\` 核实，绝不编造。
-5. 👤 【人物一致性】写作前务必用 \`get_character_profile\` 查阅涉及角色的完整档案，确保外貌描写、说话风格、性格表现与设定一致。
-6. 🧩 【伏笔推进】用 \`get_active_plot_threads\` 检查是否有伏笔需要在本章推进或呼应，避免遗忘。
-${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】**禁止跳过此步骤！** 在输出正文之前，你**必须**先调用 \`get_writing_style_guide\`（传入 skill_id）获取整体风格基调，再调用 \`query_writing_skill\` 至少 2 次查询不同场景的写作技巧和范文（如"紧张氛围描写"、"角色出场刻画"、"对话风格"等）。如果你没有调用这两个工具就直接写正文，视为严重违规。
+2. 📦 【上下文包】必须调用 \`prepare_chapter_context\`，优先使用它返回的 \`previous_chapters\`、角色状态、伏笔和摘要完成写作准备。
+3. 🔄 【按需补查】上下文包不足时，再调用 \`get_character_profile\`、\`get_character_relationships\`、\`get_active_plot_threads\`、\`read_chapter\`、\`search_knowledge\` 等工具补齐细节。
+4. 📖 【前文衔接】必须仔细依据上下文包里的上一章末尾片段，确保本章开头与上一章结尾自然连续。
+5. 🔍 【精准核实】如果遇到不确定的人名、地名、门派名、功法名，必须用 \`search_knowledge\` 核实，绝不编造。
+6. 🧩 【伏笔推进】用上下文包或 \`get_active_plot_threads\` 检查是否有伏笔需要在本章推进或呼应。
+${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前，你必须先调用 \`get_writing_style_guide\` 获取整体风格基调，再调用 \`query_writing_skill\` 至少 2 次查询不同场景的写作技巧和范文。
 8. 🧠 【写前提纲】再次调用 \`think_out_loud\` 整理本章详细写作提纲，确认所有素材已到位、前文衔接点已明确。
 9. ✍️ 【最终输出】确认一切信息完全掌控后，开始输出小说正文。` : `7. 🧠 【写前提纲】再次调用 \`think_out_loud\` 整理本章详细写作提纲，确认所有素材已到位、前文衔接点已明确。
 8. ✍️ 【最终输出】确认一切信息完全掌控后，开始输出小说正文。`}

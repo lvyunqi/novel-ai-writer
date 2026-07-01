@@ -1,17 +1,20 @@
-use tauri::Emitter;
-use std::path::Path;
-use uuid::Uuid;
 use chrono::Local;
+use std::path::Path;
+use tauri::Emitter;
+use uuid::Uuid;
 
+use super::agent_context::{prepare_chapter_context, ChapterContextRequest};
 use super::common::GenericResult;
-use super::summaries::{read_summary_store, write_summary_store, TieredSummary};
 use super::knowledge::search_knowledge;
 use super::llm_shared::{
-    normalize_chat_url, build_http_client, build_streaming_client, send_streaming_request,
-    build_standard_tools, build_assistant_tool_message, execute_tool,
-    emit_llm_error, build_chat_completion_body, build_tool_result_message, LlmProxyConfig,
+    attach_tools_to_body, build_assistant_tool_message, build_chat_completion_body,
+    build_chat_completion_body_with_capabilities, build_function_tool, build_http_client,
+    build_standard_tools, build_streaming_client, build_tool_result_message, emit_llm_error,
+    execute_tool, filter_tools_by_names, normalize_chat_url, object_schema, send_streaming_request,
+    send_streaming_request_with_options, LlmProviderCapabilities, LlmProxyConfig, StreamEmitOptions,
 };
-use super::skill::{query_writing_skill_internal, get_writing_style_guide_internal};
+use super::skill::{get_writing_style_guide_internal, query_writing_skill_internal};
+use super::summaries::{read_summary_store, write_summary_store, TieredSummary};
 
 // 内部辅助：调用 LLM 获取 JSON（仅用于 generate_tiered_summary 的非流式请求）
 async fn call_llm_json(
@@ -23,10 +26,12 @@ async fn call_llm_json(
     let api_url = normalize_chat_url(endpoint);
 
     let client = build_http_client(Some(std::time::Duration::from_secs(120)), proxy_config)?;
-    let res = client.post(&api_url)
+    let res = client
+        .post(&api_url)
         .header("Authorization", format!("Bearer {}", api_key))
         .json(body)
-        .send().await
+        .send()
+        .await
         .map_err(|e| format!("请求发送失败: {}", e))?;
 
     if !res.status().is_success() {
@@ -35,7 +40,9 @@ async fn call_llm_json(
         return Err(format!("LLM API 报错 ({}): {}", status, err_text));
     }
 
-    res.json().await.map_err(|e| format!("JSON 解析失败: {}", e))
+    res.json()
+        .await
+        .map_err(|e| format!("JSON 解析失败: {}", e))
 }
 
 /// 核心生成逻辑：支持 T1/T2/T3 不同级联的摘要生成，采用 Agentic 模式
@@ -62,7 +69,11 @@ pub async fn generate_tiered_summary(
         // T1: 直接读取章节
         let chapters_dir = Path::new(&project_path).join("chapters").join(&volume);
         if !chapters_dir.exists() {
-            return Ok(GenericResult { success: false, data: None, error: Some("卷目录不存在".to_string()) });
+            return Ok(GenericResult {
+                success: false,
+                data: None,
+                error: Some("卷目录不存在".to_string()),
+            });
         }
         let mut chapter_files: Vec<std::path::PathBuf> = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&chapters_dir) {
@@ -78,13 +89,22 @@ pub async fn generate_tiered_summary(
         let start_idx = (start_chapter.max(1) - 1).min(chapter_files.len());
         let end_idx = end_chapter.min(chapter_files.len());
         if start_idx >= end_idx {
-            return Ok(GenericResult { success: false, data: None, error: Some("章节范围无效".to_string()) });
+            return Ok(GenericResult {
+                success: false,
+                data: None,
+                error: Some("章节范围无效".to_string()),
+            });
         }
 
         for (i, path) in chapter_files[start_idx..end_idx].iter().enumerate() {
             let fname = path.file_stem().unwrap_or_default().to_string_lossy();
             let content = std::fs::read_to_string(path).unwrap_or_default();
-            source_content.push_str(&format!("\n\n--- 第{}章「{}」---\n{}", start_chapter + i, fname, content));
+            source_content.push_str(&format!(
+                "\n\n--- 第{}章「{}」---\n{}",
+                start_chapter + i,
+                fname,
+                content
+            ));
         }
         format!("{} 第{}~{}章 阶段简报", volume, start_chapter, end_chapter)
     } else {
@@ -92,7 +112,10 @@ pub async fn generate_tiered_summary(
         let store = read_summary_store(&project_path);
         for id in &sub_summary_ids {
             if let Some(s) = store.summaries.iter().find(|x| x.id == *id) {
-                source_content.push_str(&format!("\n\n--- 子摘要 [{}] ---\n{}\n", s.title, s.content));
+                source_content.push_str(&format!(
+                    "\n\n--- 子摘要 [{}] ---\n{}\n",
+                    s.title, s.content
+                ));
             }
         }
         if tier == 2 {
@@ -103,7 +126,11 @@ pub async fn generate_tiered_summary(
     };
 
     if source_content.is_empty() {
-        return Ok(GenericResult { success: false, data: None, error: Some("未找到有效素材进行总结".to_string()) });
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some("未找到有效素材进行总结".to_string()),
+        });
     }
 
     if source_content.len() > 300000 {
@@ -120,7 +147,7 @@ pub async fn generate_tiered_summary(
         1 => "Tier 1: 5章左右的碎片简报。关注微观动作、即时情感、新出现的线索。",
         2 => "Tier 2: 20-30章的卷期提纲。关注中线剧情弧的转折、核心矛盾演进。",
         3 => "Tier 3: 卷级终极卷宗。流水账式的宏观脉络，涵盖整卷主线，并索引本卷核心实体。",
-        _ => "未知层级"
+        _ => "未知层级",
     };
 
     let system_prompt = format!(
@@ -143,8 +170,15 @@ pub async fn generate_tiered_summary(
 （本阶段埋下或解开的扣子）
 {}
 "#,
-        volume, title, tier, tier_desc,
-        if tier == 3 { "## 核心知识库索引\n（本卷关联的重点词条列表，如：[沈听澜] - 江南决战等）" } else { "" }
+        volume,
+        title,
+        tier,
+        tier_desc,
+        if tier == 3 {
+            "## 核心知识库索引\n（本卷关联的重点词条列表，如：[沈听澜] - 江南决战等）"
+        } else {
+            ""
+        }
     );
 
     let user_prompt = format!(
@@ -157,7 +191,7 @@ pub async fn generate_tiered_summary(
 
     let mut messages = vec![
         serde_json::json!({"role": "system", "content": system_prompt}),
-        serde_json::json!({"role": "user", "content": user_prompt})
+        serde_json::json!({"role": "user", "content": user_prompt}),
     ];
 
     let mut final_content = String::new();
@@ -166,7 +200,13 @@ pub async fn generate_tiered_summary(
 
     while current_round < max_rounds {
         current_round += 1;
-        let _ = app.emit("kb-extract-progress", format!("🧠 Summary Agent 正在进行第 {}/{} 轮深度分析...", current_round, max_rounds));
+        let _ = app.emit(
+            "kb-extract-progress",
+            format!(
+                "🧠 Summary Agent 正在进行第 {}/{} 轮深度分析...",
+                current_round, max_rounds
+            ),
+        );
 
         let mut body = build_chat_completion_body(
             model.clone(),
@@ -177,43 +217,47 @@ pub async fn generate_tiered_summary(
             None,
         );
         body["tools"] = serde_json::json!([
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "think_out_loud",
-                        "description": "记录内在思考过程和接下来的查证计划",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "thought": { "type": "string", "description": "你的思考内容" }
-                            },
-                            "required": ["thought"]
-                        }
-                    }
-                },
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "search_knowledge",
-                        "description": "搜索知识库以核实设定",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "query": { "type": "string", "description": "关键词" },
-                                "category": { "type": "string", "enum": ["characters", "factions", "locations", "items", "system_rules", "worldview_elements", "historical_events", "relationships"], "description": "分类" }
-                            },
-                            "required": ["query"]
-                        }
+            {
+                "type": "function",
+                "function": {
+                    "name": "think_out_loud",
+                    "description": "记录内在思考过程和接下来的查证计划",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "thought": { "type": "string", "description": "你的思考内容" }
+                        },
+                        "required": ["thought"]
                     }
                 }
-            ]);
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "search_knowledge",
+                    "description": "搜索知识库以核实设定",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "description": "关键词" },
+                            "category": { "type": "string", "enum": ["characters", "factions", "locations", "items", "system_rules", "worldview_elements", "historical_events", "relationships"], "description": "分类" }
+                        },
+                        "required": ["query"]
+                    }
+                }
+            }
+        ]);
         body["tool_choice"] = serde_json::json!("auto");
 
         let response_json = match call_llm_json(&endpoint, &api_key, &body, &proxy_config).await {
             Ok(json) => json,
             Err(e) => {
                 emit_llm_error(&app, &e);
-                return Ok(GenericResult { success: false, data: None, error: Some(format!("LLM 请求失败: {}", e)) });
+                return Ok(GenericResult {
+                    success: false,
+                    data: None,
+                    error: Some(format!("LLM 请求失败: {}", e)),
+                });
             }
         };
 
@@ -242,17 +286,17 @@ pub async fn generate_tiered_summary(
                     let t = args["thought"].as_str().unwrap_or("");
                     let _ = app.emit("kb-extract-progress", format!("🧠 Summary 思考: {}", t));
                     "OK. 思考已记录。".to_string()
-                },
+                }
                 "search_knowledge" => {
                     let q = args["query"].as_str().unwrap_or("");
                     let cat = args["category"].as_str().map(|s| s.to_string());
                     let _ = app.emit("kb-extract-progress", format!("🔍 Summary 核实设定: {}", q));
                     match search_knowledge(project_path.clone(), q.to_string(), cat).await {
                         Ok(res) => serde_json::to_string(&res).unwrap_or_default(),
-                        Err(e) => format!("Error: {}", e)
+                        Err(e) => format!("Error: {}", e),
                     }
-                },
-                _ => "Unknown tool".to_string()
+                }
+                _ => "Unknown tool".to_string(),
             };
 
             let tool_call_id = tool_call["id"].as_str().unwrap_or_default();
@@ -261,7 +305,11 @@ pub async fn generate_tiered_summary(
     }
 
     if final_content.is_empty() {
-        return Ok(GenericResult { success: false, data: None, error: Some("AI 未能生成有效的摘要内容".to_string()) });
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some("AI 未能生成有效的摘要内容".to_string()),
+        });
     }
 
     // 3. 保存入库
@@ -289,6 +337,118 @@ pub async fn generate_tiered_summary(
     })
 }
 
+#[derive(Debug, Default)]
+struct AgentToolState {
+    thought_count: u32,
+    context_pack_ready: bool,
+    style_guide_ready: bool,
+    skill_query_count: u32,
+    optional_rounds: u32,
+}
+
+impl AgentToolState {
+    fn record_tool(&mut self, name: &str) {
+        match name {
+            "think_out_loud" => self.thought_count += 1,
+            "prepare_chapter_context" => self.context_pack_ready = true,
+            "get_writing_style_guide" => self.style_guide_ready = true,
+            "query_writing_skill" => self.skill_query_count += 1,
+            _ => {}
+        }
+    }
+
+    fn next_required_tool(&self, has_skills: bool) -> Option<&'static str> {
+        if self.thought_count == 0 {
+            return Some("think_out_loud");
+        }
+        if !self.context_pack_ready {
+            return Some("prepare_chapter_context");
+        }
+        if has_skills && !self.style_guide_ready {
+            return Some("get_writing_style_guide");
+        }
+        if has_skills && self.skill_query_count < 2 {
+            return Some("query_writing_skill");
+        }
+        if self.thought_count < 2 {
+            return Some("think_out_loud");
+        }
+        None
+    }
+}
+
+fn build_skill_tools(strict: bool) -> Vec<serde_json::Value> {
+    vec![
+        build_function_tool(
+            "query_writing_skill",
+            "查询写作技能知识库，获取写作技巧和范文。用于了解“如何写”特定场景、节奏、对白或氛围。",
+            object_schema(
+                serde_json::json!({
+                    "query": { "type": "string", "description": "查询内容，如“如何描写武打场景”“紧张氛围营造”" },
+                    "category": {
+                        "type": "string",
+                        "description": "可选维度：narrative_voice, character_description, dialogue_style, scene_setting, pacing_rhythm, emotional_rendering, action_combat, foreshadowing, transition_technique, thematic_expression；不限定时传空字符串"
+                    }
+                }),
+                if strict {
+                    vec!["query", "category"]
+                } else {
+                    vec!["query"]
+                },
+                strict,
+            ),
+            strict,
+        ),
+        build_function_tool(
+            "get_writing_style_guide",
+            "获取写作技能的整体风格概述和核心特征，包括核心手法、长处和适用类型。",
+            object_schema(
+                serde_json::json!({
+                    "skill_id": { "type": "string", "description": "技能 ID；不确定时传空字符串，后端会使用当前激活技能兜底" }
+                }),
+                vec!["skill_id"],
+                strict,
+            ),
+            strict,
+        ),
+    ]
+}
+
+fn extend_tools(tools: &mut serde_json::Value, extra: Vec<serde_json::Value>) {
+    if let Some(items) = tools.as_array_mut() {
+        items.extend(extra);
+    }
+}
+
+fn forced_tool_hint(tool_name: &str, defaults: &ChapterContextRequest) -> String {
+    match tool_name {
+        "think_out_loud" => {
+            "必须调用 think_out_loud，制定查阅计划或整理写前提纲。不要输出正文。".to_string()
+        }
+        "prepare_chapter_context" => format!(
+            "现在必须调用 prepare_chapter_context。当前卷：{}；章节：{}；卷内序号：{}；涉及人物：{}。",
+            defaults.volume_title.as_deref().unwrap_or("未知"),
+            defaults.chapter_title.as_deref().unwrap_or("未知"),
+            defaults
+                .chapter_index
+                .map(|idx| idx.to_string())
+                .unwrap_or_else(|| "未知".to_string()),
+            if defaults.involved_characters.is_empty() {
+                "无".to_string()
+            } else {
+                defaults.involved_characters.join("、")
+            }
+        ),
+        "get_writing_style_guide" => {
+            "现在必须调用 get_writing_style_guide，获取已激活技能的整体风格基调。skill_id 不确定时传空字符串。".to_string()
+        }
+        "query_writing_skill" => {
+            "现在必须调用 query_writing_skill，查询本章最相关的写作技巧或范文。".to_string()
+        }
+        _ => format!("现在必须调用 {} 工具。", tool_name),
+    }
+}
+
 /// AI 写作 Agent — 支持工具调用的流式写作
 #[tauri::command]
 pub async fn agent_write(
@@ -303,272 +463,423 @@ pub async fn agent_write(
     max_tokens: Option<u32>,
     _max_tool_rounds: Option<u32>,
     skill_ids: Option<Vec<String>>,
+    volume_title: Option<String>,
+    chapter_title: Option<String>,
+    chapter_index: Option<usize>,
+    involved_characters: Option<Vec<String>>,
     proxy_enabled: Option<bool>,
     proxy_url: Option<String>,
 ) -> Result<GenericResult, String> {
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
+    let capabilities = LlmProviderCapabilities::detect(&endpoint, &model);
     let mut messages = vec![
         serde_json::json!({"role": "system", "content": system_prompt}),
         serde_json::json!({"role": "user", "content": user_prompt}),
     ];
-    let safety_cap: u32 = 50; // 防死循环安全上限
+    let active_skill_ids = skill_ids.unwrap_or_default();
+    let has_skills = !active_skill_ids.is_empty();
+    let context_defaults = ChapterContextRequest {
+        volume_title,
+        chapter_title,
+        chapter_index,
+        involved_characters: involved_characters.unwrap_or_default(),
+        max_previous_chapters: if chapter_index.unwrap_or(1) > 2 { 3 } else { 1 },
+        include_summaries: true,
+    };
 
     let mut tools = build_standard_tools(
-        "【写作前必用】在动笔写小说正文之前，请务必先调用此工具进行深度思考。内容应包括：1. 对已有大纲和前文设定的核心梳理；2. 本章要解决的伏笔或新引入冲突的分析；3. 详细的写作大纲规划。严禁在生成最终小说正文时混入这些推演文字。"
+        "【写作前必用】在动笔写小说正文之前，请务必先调用此工具进行深度思考。内容应包括：1. 对章节定位和后端上下文包的查阅计划；2. 本章要解决的伏笔或新引入冲突的分析；3. 详细写作大纲规划。严禁在最终小说正文中混入这些推演文字。",
+        capabilities.strict_tools,
+        true,
     );
 
-    // If skills are active, append skill-related tools
-    let active_skill_ids = skill_ids.unwrap_or_default();
-    if !active_skill_ids.is_empty() {
-        if let Some(arr) = tools.as_array_mut() {
-            arr.push(serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": "query_writing_skill",
-                    "description": "查询写作技能知识库，获取写作技巧和范文。用于了解'如何写'——获取特定场景的写作手法、范文摘录和技巧点评。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "query": { "type": "string", "description": "查询内容，如'如何描写武打场景'、'紧张氛围营造'" },
-                            "category": { "type": "string", "description": "限定类别（可选：narrative_voice, character_description, dialogue_style, scene_setting, pacing_rhythm, emotional_rendering, action_combat, foreshadowing, transition_technique, thematic_expression）" }
-                        },
-                        "required": ["query"]
-                    }
-                }
-            }));
-            arr.push(serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": "get_writing_style_guide",
-                    "description": "获取写作技能的整体风格概述和核心特征，包括该风格的核心手法、长处和适用类型。用于在写作前了解目标风格基调。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "skill_id": { "type": "string", "description": "技能ID（从已激活技能中选取）" }
-                        },
-                        "required": ["skill_id"]
-                    }
-                }
-            }));
-        }
+    if has_skills {
+        extend_tools(&mut tools, build_skill_tools(capabilities.strict_tools));
     }
 
     let api_url = normalize_chat_url(&endpoint);
-    eprintln!("[agent_write] 开始，URL={}, model={}, safety_cap={}", api_url, model, safety_cap);
+    eprintln!(
+        "[agent_write] 开始，URL={}, model={}, provider={:?}, supports_tools={}, strict_tools={}",
+        api_url, model, capabilities.flavor, capabilities.supports_tools, capabilities.strict_tools
+    );
     let client = build_streaming_client(&proxy_config)?;
     let mut final_content = String::new();
-    let mut round: u32 = 0;
 
-    loop {
-        round += 1;
-        let _ = app.emit("agent-action", format!("⏳ 第{}轮请求已发送，等待模型响应...", round));
-        let mut body = build_chat_completion_body(
-            model.clone(),
-            serde_json::json!(messages.clone()),
-            temperature.unwrap_or(0.7),
-            max_tokens.unwrap_or(4096),
-            true,
-            None,
+    // deepseek-reasoner 等不支持 Function Calling 的模型走确定性上下文包降级路径。
+    if !capabilities.supports_tools {
+        let _ = app.emit(
+            "agent-action",
+            "ℹ️ 当前模型不支持工具调用，已切换为后端上下文包模式。".to_string(),
         );
-        body["tools"] = tools.clone();
-
-        // 带重试的请求：遇到超时/网络错误时自动重试（最多 3 次）
-        let max_retries: u32 = 3;
-        let mut last_err = String::new();
-        let mut result_opt: Option<super::llm_shared::StreamRoundResult> = None;
-
-        for attempt in 1..=max_retries {
-            match send_streaming_request(&app, &client, &api_url, &api_key, &body).await {
-                Ok(r) => {
-                    eprintln!("[agent_write] 第{}轮完成（第{}次尝试），content_len={}, tool_calls={}", round, attempt, r.content.len(), r.tool_calls.len());
-                    result_opt = Some(r);
-                    break;
-                },
-                Err(e) => {
-                    eprintln!("[agent_write] 第{}轮第{}次尝试失败: {}", round, attempt, e);
-                    last_err = e;
-                    if attempt < max_retries {
-                        let wait_secs = attempt * 3;
-                        let _ = app.emit("agent-action", format!("⚠️ 第{}轮请求失败，{}秒后自动重试（{}/{}）...", round, wait_secs, attempt + 1, max_retries));
-                        tokio::time::sleep(std::time::Duration::from_secs(wait_secs as u64)).await;
-                    }
-                }
-            }
-        }
-
-        let result = match result_opt {
-            Some(r) => r,
-            None => {
-                eprintln!("[agent_write] 第{}轮重试{}次后仍失败: {}", round, max_retries, last_err);
-                let _ = app.emit("agent-action", format!("❌ 第{}轮请求重试{}次后仍失败", round, max_retries));
-                let _ = app.emit("chat-done", last_err.clone());
-                return Ok(GenericResult { success: false, data: None, error: Some(last_err) });
-            }
+        let context_pack = prepare_chapter_context(&project_path, context_defaults.clone()).await;
+        messages.push(serde_json::json!({
+            "role": "user",
+            "content": format!(
+                "以下是后端为当前章节准备的确定性写作上下文包，请以它为准完成正文。\n\n```json\n{}\n```\n\n现在直接输出小说正文，必须用 <story> 和 </story> 包裹，不要输出分析过程。",
+                context_pack
+            )
+        }));
+    } else {
+        let mut state = AgentToolState::default();
+        let max_tool_rounds = _max_tool_rounds
+            .unwrap_or(if has_skills { 12 } else { 9 })
+            .clamp(4, 18);
+        let optional_tools = if has_skills {
+            vec![
+                "search_knowledge",
+                "get_outline",
+                "list_chapters",
+                "read_chapter",
+                "list_arc_summaries",
+                "read_arc_summary",
+                "get_character_profile",
+                "get_character_state",
+                "get_character_relationships",
+                "get_active_plot_threads",
+                "get_timeline",
+                "query_writing_skill",
+                "get_writing_style_guide",
+            ]
+        } else {
+            vec![
+                "search_knowledge",
+                "get_outline",
+                "list_chapters",
+                "read_chapter",
+                "list_arc_summaries",
+                "read_arc_summary",
+                "get_character_profile",
+                "get_character_state",
+                "get_character_relationships",
+                "get_active_plot_threads",
+                "get_timeline",
+            ]
         };
 
-        final_content.push_str(&result.content);
+        for round in 1..=max_tool_rounds {
+            let required_tool = state.next_required_tool(has_skills);
+            if required_tool.is_none() && state.optional_rounds >= 2 {
+                break;
+            }
 
-        // 模型不再调用工具 → 自然结束
-        if result.tool_calls.is_empty() {
-            let _ = app.emit("chat-done", "ok");
-            return Ok(GenericResult { success: true, data: Some(final_content), error: None });
-        }
+            let allowed_tools = if let Some(tool_name) = required_tool {
+                filter_tools_by_names(&tools, &[tool_name])
+            } else {
+                filter_tools_by_names(&tools, &optional_tools)
+            };
 
-        // 安全上限：防止极端情况下的死循环
-        if round >= safety_cap {
-            eprintln!("[agent_write] 达到安全上限 {} 轮，强制结束工具循环", safety_cap);
-            let _ = app.emit("agent-action", format!("已达工具调用安全上限（{}轮），正在生成正文...", safety_cap));
-            break;
-        }
+            let mut request_messages = messages.clone();
+            if let Some(tool_name) = required_tool {
+                request_messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": forced_tool_hint(tool_name, &context_defaults),
+                }));
+            }
 
-        messages.push(build_assistant_tool_message(&result.content, &result.reasoning_content, &result.tool_calls));
+            let _ = app.emit(
+                "agent-action",
+                format!(
+                    "⏳ 第{}轮工具阶段：{}",
+                    round,
+                    required_tool.unwrap_or("按需补查资料")
+                ),
+            );
 
-        for t in &result.tool_calls {
-            let args: serde_json::Value = match serde_json::from_str(&t.arguments) {
-                Ok(v) => v,
-                Err(e) => {
-                    let err_msg = format!(
-                        "工具参数 JSON 格式错误：{}。你传入的参数为：{}。请修正 JSON 格式后重新调用 {} 工具。",
-                        e, t.arguments, t.name
+            let mut body = build_chat_completion_body_with_capabilities(
+                model.clone(),
+                serde_json::json!(request_messages),
+                temperature.unwrap_or(0.7),
+                2048,
+                true,
+                None,
+                capabilities,
+            );
+            attach_tools_to_body(&mut body, allowed_tools, capabilities, required_tool);
+
+            let mut last_err = String::new();
+            let mut result_opt: Option<super::llm_shared::StreamRoundResult> = None;
+            for attempt in 1..=3u32 {
+                match send_streaming_request_with_options(
+                    &app,
+                    &client,
+                    &api_url,
+                    &api_key,
+                    &body,
+                    StreamEmitOptions {
+                        emit_content: false,
+                        emit_reasoning: true,
+                    },
+                )
+                .await
+                {
+                    Ok(r) => {
+                        eprintln!(
+                            "[agent_write] 工具阶段第{}轮完成（第{}次），content_len={}, tool_calls={}",
+                            round,
+                            attempt,
+                            r.content.len(),
+                            r.tool_calls.len()
+                        );
+                        result_opt = Some(r);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = e;
+                        if attempt < 3 {
+                            let wait_secs = attempt * 3;
+                            let _ = app.emit(
+                                "agent-action",
+                                format!(
+                                    "⚠️ 第{}轮工具请求失败，{}秒后重试（{}/3）...",
+                                    round,
+                                    wait_secs,
+                                    attempt + 1
+                                ),
+                            );
+                            tokio::time::sleep(std::time::Duration::from_secs(wait_secs as u64))
+                                .await;
+                        }
+                    }
+                }
+            }
+
+            let result = match result_opt {
+                Some(r) => r,
+                None => {
+                    let _ = app.emit(
+                        "agent-action",
+                        format!(
+                            "⚠️ 工具阶段请求失败，已切换为后端上下文包降级模式：{}",
+                            last_err
+                        ),
                     );
-                    eprintln!("[agent_write] Tool {} args parse error: {}, raw: {}", t.name, e, t.arguments);
-                    let _ = app.emit("agent-action", format!("⚠️ [第{}轮] {} 参数格式错误，已提示模型修正", round, t.name));
-                    messages.push(build_tool_result_message(&t.id, err_msg));
-                    continue;
+                    let context_pack =
+                        prepare_chapter_context(&project_path, context_defaults.clone()).await;
+                    messages.push(serde_json::json!({
+                        "role": "user",
+                        "content": format!(
+                            "工具阶段请求失败，后端已改用确定性上下文包继续写作准备。\n\n```json\n{}\n```\n\n请以该上下文包为准完成最终正文。",
+                            context_pack
+                        ),
+                    }));
+                    state.context_pack_ready = true;
+                    break;
                 }
             };
 
-            let friendly_msg = match t.name.as_str() {
-                "search_knowledge" => {
-                    let query = args.get("query").and_then(|q| q.as_str()).unwrap_or("未知");
-                    let cat = args.get("category").and_then(|c| c.as_str()).unwrap_or("");
-                    let cat_label = match cat {
-                        "characters" => "角色",
-                        "factions" => "势力",
-                        "locations" => "地点",
-                        "items" => "物品",
-                        "system_rules" => "力量体系",
-                        "worldview_elements" => "世界观",
-                        "historical_events" => "历史事件",
-                        "relationships" => "人物关系",
-                        _ => "全部分类"
-                    };
-                    format!("🔍 [第{}轮] 查阅知识库「{}」—— {}", round, cat_label, query)
-                },
-                "get_outline" => format!("📋 [第{}轮] 通读整本小说大纲...", round),
-                "list_chapters" => format!("📂 [第{}轮] 检索已完成的章节列表...", round),
-                "read_chapter" => {
-                    let vol = args.get("volume").and_then(|v| v.as_str()).unwrap_or("未知卷");
-                    let fname = args.get("filename").and_then(|f| f.as_str()).unwrap_or("未知章节");
-                    format!("📖 [第{}轮] 回顾前文：{} / {}", round, vol, fname.trim_end_matches(".md"))
-                },
-                "list_arc_summaries" => format!("📑 [第{}轮] 检索弧摘要列表...", round),
-                "read_arc_summary" => {
-                    let sid = args.get("summary_id").and_then(|s| s.as_str()).unwrap_or("未知摘要");
-                    format!("📑 [第{}轮] 阅读弧摘要：{}", round, sid)
-                },
-                "think_out_loud" => {
-                    let thought = args.get("thought").and_then(|t| t.as_str()).unwrap_or("正在思考...");
-                    format!("🧠 [第{}轮] {}", round, thought)
-                },
-                "get_character_profile" => {
-                    let name = args.get("name").and_then(|n| n.as_str()).unwrap_or("未知");
-                    format!("👤 [第{}轮] 调阅角色档案：{}", round, name)
-                },
-                "get_character_state" => {
-                    let name = args.get("name").and_then(|n| n.as_str()).unwrap_or("未知");
-                    format!("👤 [第{}轮] 查看角色状态：{}", round, name)
-                },
-                "get_character_relationships" => {
-                    let name = args.get("name").and_then(|n| n.as_str()).unwrap_or("未知");
-                    format!("🔗 [第{}轮] 检索角色关系网：{}", round, name)
-                },
-                "get_active_plot_threads" => format!("🧩 [第{}轮] 检索活跃伏笔与剧情线...", round),
-                "get_timeline" => format!("⏱️ [第{}轮] 调阅故事时间线...", round),
-                "query_writing_skill" => {
-                    let q = args.get("query").and_then(|q| q.as_str()).unwrap_or("未知");
-                    format!("🎨 [第{}轮] 查询写作技巧: {}", round, q)
-                },
-                "get_writing_style_guide" => format!("🎨 [第{}轮] 获取风格概述...", round),
-                _ => format!("[第{}轮] 正在执行: {}", round, t.name)
-            };
-            let _ = app.emit("agent-action", friendly_msg);
+            if result.tool_calls.is_empty() {
+                if let Some(tool_name) = required_tool {
+                    messages.push(serde_json::json!({
+                        "role": "user",
+                        "content": format!("上一轮没有调用必需工具 `{}`。请立即调用该工具，不要输出正文。", tool_name),
+                    }));
+                    continue;
+                }
+                break;
+            }
 
-            let tool_result = match t.name.as_str() {
-                "query_writing_skill" => {
-                    let query = args.get("query").and_then(|q| q.as_str()).unwrap_or("").to_string();
-                    if query.trim().is_empty() {
-                        "错误：缺少 query 参数。请提供具体查询关键词，如 {\"query\": \"战斗场景描写\"}。可选 category 参数限定维度。".to_string()
-                    } else {
-                        let category = args.get("category").and_then(|c| c.as_str());
-                        match query_writing_skill_internal(&app, &active_skill_ids, &query, category) {
-                            Ok(entries) if entries.is_empty() => {
-                                format!("未找到与「{}」相关的写作技巧。建议：1) 尝试更短或更通用的关键词（如用'对话'代替'师徒对话中警告与隐瞒并存的台词写法'）；2) 不指定 category 搜索全部维度；3) 尝试相关同义词。可用维度: narrative_voice, character_description, dialogue_style, scene_setting, pacing_rhythm, emotional_rendering, action_combat, foreshadowing, transition_technique, thematic_expression", query)
-                            },
-                            Ok(entries) => serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".to_string()),
-                            Err(e) => format!("错误：{}。请检查参数后重试。", e),
-                        }
+            messages.push(build_assistant_tool_message(
+                &result.content,
+                &result.reasoning_content,
+                &result.tool_calls,
+            ));
+
+            for t in &result.tool_calls {
+                let args: serde_json::Value = match serde_json::from_str(&t.arguments) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err_msg = format!(
+                            "工具参数 JSON 格式错误：{}。你传入的参数为：{}。请修正后重新调用 {}。",
+                            e, t.arguments, t.name
+                        );
+                        let _ = app.emit(
+                            "agent-action",
+                            format!("⚠️ [第{}轮] {} 参数格式错误，已提示模型修正", round, t.name),
+                        );
+                        messages.push(build_tool_result_message(&t.id, err_msg));
+                        continue;
                     }
-                },
-                "get_writing_style_guide" => {
-                    let sid = args.get("skill_id").and_then(|s| s.as_str()).unwrap_or("");
-                    if sid.is_empty() {
-                        // Auto-fallback: use first active skill
-                        if let Some(first_id) = active_skill_ids.first() {
-                            match get_writing_style_guide_internal(&app, first_id) {
-                                Ok(guide) => guide,
-                                Err(e) => format!("错误：{}。", e),
-                            }
+                };
+
+                let effective_args = if t.name == "prepare_chapter_context" {
+                    ChapterContextRequest::from_tool_args(&args)
+                        .merge_defaults(&context_defaults)
+                        .to_tool_args()
+                } else {
+                    args
+                };
+
+                let friendly_msg = match t.name.as_str() {
+                    "prepare_chapter_context" => format!("📦 [第{}轮] 准备章节写作上下文包", round),
+                    "think_out_loud" => {
+                        let thought = effective_args
+                            .get("thought")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("正在思考...");
+                        format!("🧠 [第{}轮] {}", round, thought)
+                    }
+                    "read_chapter" => {
+                        let vol = effective_args
+                            .get("volume")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("未知卷");
+                        let fname = effective_args
+                            .get("filename")
+                            .and_then(|f| f.as_str())
+                            .unwrap_or("未知章节");
+                        format!(
+                            "📖 [第{}轮] 回顾前文：{} / {}",
+                            round,
+                            vol,
+                            fname.trim_end_matches(".md")
+                        )
+                    }
+                    "query_writing_skill" => {
+                        let q = effective_args
+                            .get("query")
+                            .and_then(|q| q.as_str())
+                            .unwrap_or("未知");
+                        format!("🎨 [第{}轮] 查询写作技巧：{}", round, q)
+                    }
+                    "get_writing_style_guide" => format!("🎨 [第{}轮] 获取风格概述", round),
+                    other => format!("[第{}轮] 执行工具：{}", round, other),
+                };
+                let _ = app.emit("agent-action", friendly_msg);
+
+                let tool_result = match t.name.as_str() {
+                    "query_writing_skill" => {
+                        let query = effective_args
+                            .get("query")
+                            .and_then(|q| q.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if query.trim().is_empty() {
+                            "错误：缺少 query 参数。请提供具体查询关键词，如 {\"query\": \"战斗场景描写\"}。".to_string()
                         } else {
-                            "错误：没有激活的写作技能，且 skill_id 为空。请在写作页面先选择技能。".to_string()
-                        }
-                    } else {
-                        match get_writing_style_guide_internal(&app, sid) {
-                            Ok(guide) => guide,
-                            Err(e) => {
-                                // If skill_id is wrong, try to find it in active skills
-                                let hint = active_skill_ids.iter()
-                                    .map(|id| id.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                format!("错误：{}。当前激活的技能ID为: [{}]，请使用正确的 skill_id 重试。", e, hint)
-                            },
+                            let category = effective_args
+                                .get("category")
+                                .and_then(|c| c.as_str())
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty());
+                            match query_writing_skill_internal(
+                                &app,
+                                &active_skill_ids,
+                                &query,
+                                category,
+                            ) {
+                                Ok(entries) if entries.is_empty() => {
+                                    format!("未找到与「{}」相关的写作技巧。请换用更短关键词，或传 category=null 搜索全部维度。", query)
+                                }
+                                Ok(entries) => serde_json::to_string_pretty(&entries)
+                                    .unwrap_or_else(|_| "[]".to_string()),
+                                Err(e) => format!("错误：{}。请检查参数后重试。", e),
+                            }
                         }
                     }
-                },
-                _ => execute_tool(&t.name, &args, &project_path).await,
-            };
+                    "get_writing_style_guide" => {
+                        let sid = effective_args
+                            .get("skill_id")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("");
+                        let selected_id = if sid.is_empty() {
+                            active_skill_ids.first().map(|s| s.as_str()).unwrap_or("")
+                        } else {
+                            sid
+                        };
+                        if selected_id.is_empty() {
+                            "错误：没有激活的写作技能。".to_string()
+                        } else {
+                            match get_writing_style_guide_internal(&app, selected_id) {
+                                Ok(guide) => guide,
+                                Err(e) => {
+                                    let hint = active_skill_ids
+                                        .iter()
+                                        .map(|id| id.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    format!("错误：{}。当前激活的技能ID为: [{}]。", e, hint)
+                                }
+                            }
+                        }
+                    }
+                    _ => execute_tool(&t.name, &effective_args, &project_path).await,
+                };
 
-            messages.push(build_tool_result_message(&t.id, tool_result));
+                state.record_tool(&t.name);
+                messages.push(build_tool_result_message(&t.id, tool_result));
+            }
+
+            if required_tool.is_none() {
+                state.optional_rounds += 1;
+            }
+        }
+
+        if !state.context_pack_ready {
+            let context_pack =
+                prepare_chapter_context(&project_path, context_defaults.clone()).await;
+            messages.push(serde_json::json!({
+                "role": "user",
+                "content": format!("工具阶段没有成功生成上下文包，后端已补充确定性上下文包：\n\n```json\n{}\n```", context_pack),
+            }));
         }
     }
 
-    // 安全上限触发时，做一次不带 tools 的请求强制输出正文（同样带重试）
-    let final_body = build_chat_completion_body(
+    messages.push(serde_json::json!({
+        "role": "user",
+        "content": "工具查阅阶段结束。现在禁止继续请求工具，只输出最终小说正文。必须使用 <story> 和 </story> 包裹正文；标签外不要输出任何解释、提纲或分析。",
+    }));
+
+    // 最终阶段不带 tools，避免模型继续空转调用工具。
+    let final_body = build_chat_completion_body_with_capabilities(
         model,
         serde_json::json!(messages),
         temperature.unwrap_or(0.7),
         max_tokens.unwrap_or(4096),
         true,
         None,
+        capabilities,
     );
 
+    let mut final_success = false;
+    let mut final_last_err = String::new();
     for attempt in 1..=3u32 {
         match send_streaming_request(&app, &client, &api_url, &api_key, &final_body).await {
             Ok(r) => {
-                eprintln!("[agent_write] 最终无工具请求完成（第{}次），content_len={}", attempt, r.content.len());
+                eprintln!(
+                    "[agent_write] 最终无工具请求完成（第{}次），content_len={}",
+                    attempt,
+                    r.content.len()
+                );
                 final_content.push_str(&r.content);
+                final_success = true;
                 break;
-            },
+            }
             Err(e) => {
                 eprintln!("[agent_write] 最终请求第{}次失败: {}", attempt, e);
+                final_last_err = e;
                 if attempt < 3 {
                     let wait_secs = attempt * 3;
-                    let _ = app.emit("agent-action", format!("⚠️ 最终生成请求失败，{}秒后重试（{}/3）...", wait_secs, attempt + 1));
+                    let _ = app.emit(
+                        "agent-action",
+                        format!(
+                            "⚠️ 最终生成请求失败，{}秒后重试（{}/3）...",
+                            wait_secs,
+                            attempt + 1
+                        ),
+                    );
                     tokio::time::sleep(std::time::Duration::from_secs(wait_secs as u64)).await;
                 }
             }
         }
+    }
+
+    if !final_success {
+        let _ = app.emit("chat-done", final_last_err.clone());
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some(final_last_err),
+        });
     }
 
     let _ = app.emit("chat-done", "ok");

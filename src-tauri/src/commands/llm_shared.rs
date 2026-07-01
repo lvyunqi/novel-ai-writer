@@ -1,12 +1,13 @@
-use std::collections::HashMap;
 use futures_util::StreamExt;
+use std::collections::HashMap;
 use tauri::Emitter;
 
-use super::knowledge::{search_knowledge, read_all_knowledge_entries};
-use super::outline::load_outline;
+use super::agent_context::{prepare_chapter_context, ChapterContextRequest};
 use super::chapter::{list_chapters, read_chapter};
+use super::character_state::{get_latest_character_state, read_all_character_states};
+use super::knowledge::{read_all_knowledge_entries, search_knowledge};
+use super::outline::load_outline;
 use super::summaries::{list_summaries, read_summary};
-use super::character_state::{read_all_character_states, get_latest_character_state};
 
 /// OpenAI-compatible 服务端点的规范化结果。
 ///
@@ -34,8 +35,100 @@ impl LlmProxyConfig {
             enabled: enabled.unwrap_or(false),
             url: url.and_then(|u| {
                 let trimmed = u.trim().to_string();
-                if trimmed.is_empty() { None } else { Some(trimmed) }
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
             }),
+        }
+    }
+}
+
+/// 后端按端点和模型名推断的兼容能力，用于避免把新字段发送给不支持的服务。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlmProviderFlavor {
+    OpenAi,
+    DeepSeek,
+    OpenAiCompatible,
+}
+
+/// Chat Completions 工具调用能力表。
+#[derive(Debug, Clone, Copy)]
+pub struct LlmProviderCapabilities {
+    pub flavor: LlmProviderFlavor,
+    pub supports_tools: bool,
+    pub strict_tools: bool,
+    pub supports_named_tool_choice: bool,
+    pub supports_parallel_tool_calls: bool,
+    pub omit_temperature: bool,
+    pub uses_max_completion_tokens: bool,
+}
+
+impl LlmProviderCapabilities {
+    /// DeepSeek reasoner 官方文档标注不支持 Function Calling，且 temperature 等参数无效。
+    pub fn detect(endpoint: &str, model: &str) -> Self {
+        let endpoint_lower = endpoint.to_lowercase();
+        let model_lower = model.to_lowercase();
+        let is_deepseek = endpoint_lower.contains("deepseek") || model_lower.contains("deepseek");
+        let is_deepseek_beta = endpoint_lower.contains("api.deepseek.com/beta")
+            || endpoint_lower.contains("deepseek.com/beta");
+        let is_openai_endpoint = endpoint_lower.contains("openai.com");
+        let is_openai_reasoning_model = model_lower.starts_with("o1")
+            || model_lower.starts_with("o3")
+            || model_lower.starts_with("o4")
+            || model_lower.starts_with("gpt-5");
+        let is_openai_family_model =
+            model_lower.starts_with("gpt-") || is_openai_reasoning_model;
+        let is_openai = is_openai_endpoint || (endpoint_lower.is_empty() && is_openai_family_model);
+        let is_deepseek_reasoner = model_lower.contains("deepseek-reasoner")
+            || model_lower.contains("deepseek-r1")
+            || model_lower.starts_with("r1");
+
+        if is_deepseek_reasoner {
+            return Self {
+                flavor: LlmProviderFlavor::DeepSeek,
+                supports_tools: false,
+                strict_tools: false,
+                supports_named_tool_choice: false,
+                supports_parallel_tool_calls: false,
+                omit_temperature: true,
+                uses_max_completion_tokens: false,
+            };
+        }
+
+        if is_deepseek {
+            return Self {
+                flavor: LlmProviderFlavor::DeepSeek,
+                supports_tools: true,
+                strict_tools: is_deepseek_beta,
+                supports_named_tool_choice: true,
+                supports_parallel_tool_calls: false,
+                omit_temperature: false,
+                uses_max_completion_tokens: false,
+            };
+        }
+
+        if is_openai {
+            return Self {
+                flavor: LlmProviderFlavor::OpenAi,
+                supports_tools: true,
+                strict_tools: true,
+                supports_named_tool_choice: true,
+                supports_parallel_tool_calls: true,
+                omit_temperature: is_openai_reasoning_model,
+                uses_max_completion_tokens: is_openai_reasoning_model,
+            };
+        }
+
+        Self {
+            flavor: LlmProviderFlavor::OpenAiCompatible,
+            supports_tools: true,
+            strict_tools: false,
+            supports_named_tool_choice: false,
+            supports_parallel_tool_calls: false,
+            omit_temperature: false,
+            uses_max_completion_tokens: false,
         }
     }
 }
@@ -110,13 +203,43 @@ pub fn build_chat_completion_body(
     stream: bool,
     response_format: Option<serde_json::Value>,
 ) -> serde_json::Value {
+    let capabilities = LlmProviderCapabilities::detect("", &model);
+    build_chat_completion_body_with_capabilities(
+        model,
+        messages,
+        temperature,
+        max_tokens,
+        stream,
+        response_format,
+        capabilities,
+    )
+}
+
+/// 使用调用方已推断出的 provider 能力构建请求体，避免自建兼容网关被模型名误判。
+pub fn build_chat_completion_body_with_capabilities(
+    model: String,
+    messages: serde_json::Value,
+    temperature: f64,
+    max_tokens: u32,
+    stream: bool,
+    response_format: Option<serde_json::Value>,
+    capabilities: LlmProviderCapabilities,
+) -> serde_json::Value {
     let mut body = serde_json::json!({
         "model": model,
         "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
         "stream": stream,
     });
+
+    if capabilities.uses_max_completion_tokens {
+        body["max_completion_tokens"] = serde_json::json!(max_tokens);
+    } else {
+        body["max_tokens"] = serde_json::json!(max_tokens);
+    }
+
+    if !capabilities.omit_temperature {
+        body["temperature"] = serde_json::json!(temperature);
+    }
 
     if let Some(format) = response_format {
         body["response_format"] = format;
@@ -142,8 +265,7 @@ fn apply_proxy(
         .as_deref()
         .ok_or_else(|| "已启用代理，但代理地址为空".to_string())?;
 
-    let proxy = reqwest::Proxy::all(proxy_url)
-        .map_err(|e| format!("代理配置无效: {}", e))?;
+    let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| format!("代理配置无效: {}", e))?;
     Ok(builder.proxy(proxy))
 }
 
@@ -152,8 +274,8 @@ pub fn build_http_client(
     timeout: Option<std::time::Duration>,
     proxy_config: &LlmProxyConfig,
 ) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(30));
+    let mut builder =
+        reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(30));
 
     if let Some(timeout) = timeout {
         builder = builder.timeout(timeout);
@@ -170,6 +292,22 @@ pub fn build_streaming_client(proxy_config: &LlmProxyConfig) -> Result<reqwest::
     build_http_client(None, proxy_config)
 }
 
+/// 控制流式解析时是否把模型输出转发给前端。
+#[derive(Debug, Clone, Copy)]
+pub struct StreamEmitOptions {
+    pub emit_content: bool,
+    pub emit_reasoning: bool,
+}
+
+impl Default for StreamEmitOptions {
+    fn default() -> Self {
+        Self {
+            emit_content: true,
+            emit_reasoning: true,
+        }
+    }
+}
+
 /// 发送流式请求并解析 SSE 响应，通过 Tauri 事件逐 token 推送。
 /// 返回累积的 content、reasoning_content 及工具调用列表。
 pub async fn send_streaming_request(
@@ -178,6 +316,26 @@ pub async fn send_streaming_request(
     api_url: &str,
     api_key: &str,
     body: &serde_json::Value,
+) -> Result<StreamRoundResult, String> {
+    send_streaming_request_with_options(
+        app,
+        client,
+        api_url,
+        api_key,
+        body,
+        StreamEmitOptions::default(),
+    )
+    .await
+}
+
+/// 发送流式请求并解析 SSE 响应；工具规划阶段可关闭正文 token 转发，避免污染编辑器。
+pub async fn send_streaming_request_with_options(
+    app: &tauri::AppHandle,
+    client: &reqwest::Client,
+    api_url: &str,
+    api_key: &str,
+    body: &serde_json::Value,
+    emit_options: StreamEmitOptions,
 ) -> Result<StreamRoundResult, String> {
     eprintln!("[llm_shared] send_streaming_request -> POST {}", api_url);
 
@@ -215,14 +373,18 @@ pub async fn send_streaming_request(
     let read_timeout = std::time::Duration::from_secs(120); // 单个 chunk 读取超时
     let mut is_done = false;
     loop {
-        if is_done { break; }
+        if is_done {
+            break;
+        }
         let chunk_future = stream.next();
         let chunk_result = match tokio::time::timeout(read_timeout, chunk_future).await {
             Ok(Some(result)) => result,
             Ok(None) => break, // 流正常结束
             Err(_) => {
                 // 超时：超过 120 秒未收到任何数据
-                let has_data = !content.is_empty() || !reasoning_content.is_empty() || !tool_calls_map.is_empty();
+                let has_data = !content.is_empty()
+                    || !reasoning_content.is_empty()
+                    || !tool_calls_map.is_empty();
                 if has_data {
                     // 已有部分数据，视为流意外中断但保留已有内容
                     eprintln!("[llm_shared] 读取超时但已有部分数据，视为完成");
@@ -249,31 +411,52 @@ pub async fn send_streaming_request(
                         }
 
                         if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
-                            if let Some(delta) = json.get("choices")
+                            if let Some(delta) = json
+                                .get("choices")
                                 .and_then(|c| c.get(0))
                                 .and_then(|c| c.get("delta"))
                             {
-                                if let Some(r) = delta.get("reasoning_content").and_then(|r| r.as_str()) {
+                                if let Some(r) =
+                                    delta.get("reasoning_content").and_then(|r| r.as_str())
+                                {
                                     reasoning_content.push_str(r);
                                     // 思维链 token 单独事件，不混入 chat-token 以免污染 <story> 标签检测
-                                    let _ = app.emit("chat-reasoning", r.to_string());
+                                    if emit_options.emit_reasoning {
+                                        let _ = app.emit("chat-reasoning", r.to_string());
+                                    }
                                 }
                                 if let Some(c) = delta.get("content").and_then(|c| c.as_str()) {
                                     content.push_str(c);
-                                    let _ = app.emit("chat-token", c.to_string());
+                                    if emit_options.emit_content {
+                                        let _ = app.emit("chat-token", c.to_string());
+                                    }
                                 }
-                                if let Some(tcs) = delta.get("tool_calls").and_then(|t| t.as_array()) {
+                                if let Some(tcs) =
+                                    delta.get("tool_calls").and_then(|t| t.as_array())
+                                {
                                     for tc in tcs {
-                                        let index = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                                        let entry = tool_calls_map.entry(index).or_insert_with(ToolCallTracker::default);
+                                        let index =
+                                            tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0)
+                                                as usize;
+                                        let entry = tool_calls_map
+                                            .entry(index)
+                                            .or_insert_with(ToolCallTracker::default);
                                         if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
-                                            if entry.id.is_empty() { entry.id = id.to_string(); }
+                                            if entry.id.is_empty() {
+                                                entry.id = id.to_string();
+                                            }
                                         }
                                         if let Some(func) = tc.get("function") {
-                                            if let Some(name) = func.get("name").and_then(|n| n.as_str()) {
-                                                if entry.name.is_empty() { entry.name = name.to_string(); }
+                                            if let Some(name) =
+                                                func.get("name").and_then(|n| n.as_str())
+                                            {
+                                                if entry.name.is_empty() {
+                                                    entry.name = name.to_string();
+                                                }
                                             }
-                                            if let Some(args) = func.get("arguments").and_then(|a| a.as_str()) {
+                                            if let Some(args) =
+                                                func.get("arguments").and_then(|a| a.as_str())
+                                            {
                                                 entry.arguments.push_str(args);
                                             }
                                         }
@@ -293,11 +476,22 @@ pub async fn send_streaming_request(
     // 将 tool_calls_map 按索引排序转为 Vec
     let mut keys: Vec<usize> = tool_calls_map.keys().cloned().collect();
     keys.sort();
-    let tool_calls: Vec<ToolCallTracker> = keys.into_iter()
-        .map(|k| tool_calls_map.remove(&k).unwrap())
+    let tool_calls: Vec<ToolCallTracker> = keys
+        .into_iter()
+        .map(|k| {
+            let mut call = tool_calls_map.remove(&k).unwrap();
+            if call.id.is_empty() {
+                call.id = format!("call_{}", k);
+            }
+            call
+        })
         .collect();
 
-    Ok(StreamRoundResult { content, reasoning_content, tool_calls })
+    Ok(StreamRoundResult {
+        content,
+        reasoning_content,
+        tool_calls,
+    })
 }
 
 /// 构建包含 tool_calls 数组的 assistant 消息 JSON
@@ -306,16 +500,19 @@ pub fn build_assistant_tool_message(
     _reasoning_content: &str,
     tool_calls: &[ToolCallTracker],
 ) -> serde_json::Value {
-    let mapped: Vec<serde_json::Value> = tool_calls.iter().map(|t| {
-        serde_json::json!({
-            "id": t.id,
-            "type": "function",
-            "function": {
-                "name": t.name,
-                "arguments": t.arguments
-            }
+    let mapped: Vec<serde_json::Value> = tool_calls
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "id": t.id,
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "arguments": t.arguments
+                }
+            })
         })
-    }).collect();
+        .collect();
 
     serde_json::json!({
         "role": "assistant",
@@ -333,220 +530,381 @@ pub fn build_tool_result_message(tool_call_id: &str, content: String) -> serde_j
     })
 }
 
-/// 构建标准 7 工具定义 JSON，通过 `think_desc` 参数化 think_out_loud 的描述
-pub fn build_standard_tools(think_desc: &str) -> serde_json::Value {
-    serde_json::json!([
-        {
-            "type": "function",
-            "function": {
-                "name": "search_knowledge",
-                "description": "搜索或者查阅项目知识库中的设定（如人物、势力、世界观等）。如果不确定某个专有名词的意思或关联人物关系，请始终保持主动使用此工具检索。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "模糊搜索关键词（如角色名、势力名等）" },
-                        "category": { "type": "string", "description": "限定分类（可选：characters, factions, locations, items, system_rules, worldview_elements, historical_events）" }
-                    },
-                    "required": ["query"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "get_outline",
-                "description": "获取当前项目的整体卷章大纲（非正文，仅大纲和简介），常用于掌握后续情节走向或检索剧情关键点。",
-                "parameters": { "type": "object", "properties": {} }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "list_chapters",
-                "description": "列出所有已写的章节文件名与卷名路径，用于在使用 read_chapter 时获取正确的路径参数。",
-                "parameters": { "type": "object", "properties": {} }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "read_chapter",
-                "description": "读取某个已写章节的正文内容，常用于回顾前文最后发生的细节以保持剧情动作连贯无缝。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "volume": { "type": "string", "description": "卷文件夹名（如 Volume_1_卷名）" },
-                        "filename": { "type": "string", "description": "章节文件名（含.md后缀）" }
-                    },
-                    "required": ["volume", "filename"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "list_arc_summaries",
-                "description": "列出所有已生成的弧摘要（阶段性章节总结），每个摘要覆盖若干章的核心剧情。优先使用摘要而非逐章阅读全文，效率更高。",
-                "parameters": { "type": "object", "properties": {} }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "read_arc_summary",
-                "description": "读取某份弧摘要的完整内容，包含该段章节的核心剧情、人物动态、伏笔线索等已提炼的精华信息。比逐章读取 read_chapter 更高效。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "summary_id": { "type": "string", "description": "摘要 ID（从 list_arc_summaries 获取）" }
-                    },
-                    "required": ["summary_id"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "think_out_loud",
-                "description": think_desc,
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "thought": { "type": "string", "description": "你的内部思考内容和下一步计划" }
-                    },
-                    "required": ["thought"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "get_character_profile",
-                "description": "获取某个角色的完整人物档案，包括外貌、性格、说话风格、人物弧光、能力设定和背景故事等详细信息。比 search_knowledge 更精确，专门用于获取角色的结构化设定。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "name": { "type": "string", "description": "角色名称（精确匹配）" }
-                    },
-                    "required": ["name"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "get_character_state",
-                "description": "获取某个角色在指定章节（或最新）的状态快照，包括情绪、身体状态、实力等级、持有物品、所在位置、当前目标和已知秘密。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "name": { "type": "string", "description": "角色名称" },
-                        "chapter": { "type": "string", "description": "章节引用（可选，不传则返回最新状态）" }
-                    },
-                    "required": ["name"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "get_character_relationships",
-                "description": "获取某个角色的所有人物关系列表，包括关系类型、关系动态和演变历程。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "name": { "type": "string", "description": "角色名称" }
-                    },
-                    "required": ["name"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "get_active_plot_threads",
-                "description": "获取当前所有活跃的伏笔/剧情线列表，包括状态、优先级、线索推进历程和关联角色。帮助你在写作时注意推进或呼应已有伏笔。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "status_filter": { "type": "string", "description": "可选状态过滤：planted/active/partially_resolved/resolved（默认返回所有非abandoned状态）" }
-                    }
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "get_timeline",
-                "description": "获取故事时间线上的事件记录，用于确保时间和地点的连续性。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "timeline_name": { "type": "string", "description": "时间线名称（默认为'主线时间轴'）" },
-                        "last_n": { "type": "integer", "description": "只返回最近N个事件（默认返回全部）" }
-                    }
-                }
-            }
+/// 构建对象参数 schema。strict 模式下补齐 `additionalProperties: false`。
+pub fn object_schema(
+    properties: serde_json::Value,
+    required: Vec<&str>,
+    strict: bool,
+) -> serde_json::Value {
+    let mut schema = serde_json::json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+    });
+    if strict {
+        schema["additionalProperties"] = serde_json::json!(false);
+    }
+    schema
+}
+
+/// 构建 OpenAI Chat Completions function tool；strict 仅在明确支持的 provider 上启用。
+pub fn build_function_tool(
+    name: &str,
+    description: &str,
+    parameters: serde_json::Value,
+    strict: bool,
+) -> serde_json::Value {
+    let mut function = serde_json::json!({
+        "name": name,
+        "description": description,
+        "parameters": parameters,
+    });
+    if strict {
+        function["strict"] = serde_json::json!(true);
+    }
+    serde_json::json!({
+        "type": "function",
+        "function": function,
+    })
+}
+
+fn optional_string(description: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "string",
+        "description": description,
+    })
+}
+
+fn optional_integer(description: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "integer",
+        "description": description,
+    })
+}
+
+fn no_args_schema(strict: bool) -> serde_json::Value {
+    object_schema(serde_json::json!({}), vec![], strict)
+}
+
+fn required_fields(
+    strict: bool,
+    base: Vec<&'static str>,
+    optionals: Vec<&'static str>,
+) -> Vec<&'static str> {
+    if strict {
+        base.into_iter().chain(optionals).collect()
+    } else {
+        base
+    }
+}
+
+/// 从完整工具列表中筛选当前阶段允许使用的工具，避免模型一次面对过多选择。
+pub fn filter_tools_by_names(tools: &serde_json::Value, names: &[&str]) -> serde_json::Value {
+    let filtered = tools
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|tool| {
+                    tool.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|n| n.as_str())
+                        .map(|name| names.contains(&name))
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    serde_json::json!(filtered)
+}
+
+/// 将工具和 provider 兼容参数附加到请求体。
+pub fn attach_tools_to_body(
+    body: &mut serde_json::Value,
+    tools: serde_json::Value,
+    capabilities: LlmProviderCapabilities,
+    required_tool: Option<&str>,
+) {
+    body["tools"] = tools;
+    body["tool_choice"] = if let Some(tool_name) = required_tool {
+        if capabilities.supports_named_tool_choice {
+            serde_json::json!({
+                "type": "function",
+                "function": { "name": tool_name }
+            })
+        } else {
+            serde_json::json!("auto")
         }
-    ])
+    } else {
+        serde_json::json!("auto")
+    };
+
+    if capabilities.supports_parallel_tool_calls {
+        // 写作工具大多有顺序依赖，禁用并行能避免“先读正文还是先读章节列表”的竞态。
+        body["parallel_tool_calls"] = serde_json::json!(false);
+    }
+}
+
+fn read_non_empty_string(args: &serde_json::Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 构建写作/灵感 Agent 的标准工具定义；写作 Agent 可额外包含确定性上下文包工具。
+pub fn build_standard_tools(
+    think_desc: &str,
+    strict: bool,
+    include_context_pack: bool,
+) -> serde_json::Value {
+    let mut tools = vec![
+        build_function_tool(
+            "search_knowledge",
+            "搜索或者查阅项目知识库中的设定（如人物、势力、世界观等）。如果不确定某个专有名词的意思或关联人物关系，请主动使用此工具检索。",
+            object_schema(
+                serde_json::json!({
+                    "query": { "type": "string", "description": "模糊搜索关键词（如角色名、势力名等）" },
+                    "category": optional_string("限定分类：character, faction, location, item, system_rule, worldview_element, historical_event, relationship 等；不限定时传空字符串"),
+                }),
+                required_fields(strict, vec!["query"], vec!["category"]),
+                strict,
+            ),
+            strict,
+        ),
+        build_function_tool(
+            "get_outline",
+            "获取当前项目的整体卷章大纲（非正文，仅大纲和简介），用于掌握全局情节走向。",
+            no_args_schema(strict),
+            strict,
+        ),
+        build_function_tool(
+            "list_chapters",
+            "列出所有已写的章节文件名与卷名路径，用于在使用 read_chapter 时获取正确参数。",
+            no_args_schema(strict),
+            strict,
+        ),
+        build_function_tool(
+            "read_chapter",
+            "读取某个已写章节的正文内容，用于回顾前文细节以保持剧情连贯。",
+            object_schema(
+                serde_json::json!({
+                    "volume": { "type": "string", "description": "卷文件夹名（如 Volume_1_卷名）" },
+                    "filename": { "type": "string", "description": "章节文件名（含 .md 后缀）" },
+                }),
+                vec!["volume", "filename"],
+                strict,
+            ),
+            strict,
+        ),
+        build_function_tool(
+            "list_arc_summaries",
+            "列出所有已生成的层级摘要。优先使用摘要掌握远期剧情，避免逐章塞满上下文。",
+            no_args_schema(strict),
+            strict,
+        ),
+        build_function_tool(
+            "read_arc_summary",
+            "读取某份层级摘要的完整内容，包含核心剧情、人物动态和伏笔线索。",
+            object_schema(
+                serde_json::json!({
+                    "summary_id": { "type": "string", "description": "摘要 ID（从 list_arc_summaries 获取）" },
+                }),
+                vec!["summary_id"],
+                strict,
+            ),
+            strict,
+        ),
+        build_function_tool(
+            "think_out_loud",
+            think_desc,
+            object_schema(
+                serde_json::json!({
+                    "thought": { "type": "string", "description": "内部思考内容、查阅计划或写前提纲" },
+                }),
+                vec!["thought"],
+                strict,
+            ),
+            strict,
+        ),
+        build_function_tool(
+            "get_character_profile",
+            "获取某个角色的完整人物档案，包括外貌、性格、说话风格、弧光、能力和背景。",
+            object_schema(
+                serde_json::json!({
+                    "name": { "type": "string", "description": "角色名称（精确匹配）" },
+                }),
+                vec!["name"],
+                strict,
+            ),
+            strict,
+        ),
+        build_function_tool(
+            "get_character_state",
+            "获取某个角色在指定章节（或最新）的状态快照，包括情绪、位置、目标等。",
+            object_schema(
+                serde_json::json!({
+                    "name": { "type": "string", "description": "角色名称" },
+                    "chapter": optional_string("章节引用；不指定时传空字符串，返回最新状态"),
+                }),
+                required_fields(strict, vec!["name"], vec!["chapter"]),
+                strict,
+            ),
+            strict,
+        ),
+        build_function_tool(
+            "get_character_relationships",
+            "获取某个角色的所有人物关系列表，包括关系类型、关系动态和演变历程。",
+            object_schema(
+                serde_json::json!({
+                    "name": { "type": "string", "description": "角色名称" },
+                }),
+                vec!["name"],
+                strict,
+            ),
+            strict,
+        ),
+        build_function_tool(
+            "get_active_plot_threads",
+            "获取当前所有活跃伏笔/剧情线，帮助写作时推进或呼应已有伏笔。",
+            object_schema(
+                serde_json::json!({
+                    "status_filter": optional_string("可选状态过滤：planted/active/partially_resolved/resolved；不限定时传空字符串"),
+                }),
+                required_fields(strict, vec![], vec!["status_filter"]),
+                strict,
+            ),
+            strict,
+        ),
+        build_function_tool(
+            "get_timeline",
+            "获取故事时间线上的事件记录，用于确保时间和地点连续性。",
+            object_schema(
+                serde_json::json!({
+                    "timeline_name": optional_string("时间线名称；默认主线时间轴时传空字符串"),
+                    "last_n": optional_integer("只返回最近 N 个事件；不限制时传 0"),
+                }),
+                required_fields(strict, vec![], vec!["timeline_name", "last_n"]),
+                strict,
+            ),
+            strict,
+        ),
+    ];
+
+    if include_context_pack {
+        tools.insert(
+            0,
+            build_function_tool(
+                "prepare_chapter_context",
+                "一次性准备当前章节写作上下文包：大纲定位、上一章末尾、层级摘要、角色档案、状态、关系、活跃伏笔和时间线。写小说前优先调用此工具。",
+                object_schema(
+                    serde_json::json!({
+                        "volume_title": optional_string("当前卷标题；未知时传空字符串，后端会使用当前章节默认值"),
+                        "chapter_title": optional_string("当前章节标题；未知时传空字符串，后端会使用当前章节默认值"),
+                        "chapter_index": optional_integer("当前章节在卷内的序号；未知时传 0"),
+                        "involved_characters": {
+                            "type": "array",
+                            "description": "本章涉及人物名称列表；没有时传空数组",
+                            "items": { "type": "string" }
+                        },
+                        "max_previous_chapters": { "type": "integer", "description": "读取前文章数，建议 1-3" },
+                        "include_summaries": { "type": "boolean", "description": "是否包含层级摘要" },
+                    }),
+                    if strict {
+                        vec![
+                            "volume_title",
+                            "chapter_title",
+                            "chapter_index",
+                            "involved_characters",
+                            "max_previous_chapters",
+                            "include_summaries",
+                        ]
+                    } else {
+                        vec![]
+                    },
+                    strict,
+                ),
+                strict,
+            ),
+        );
+    }
+
+    serde_json::json!(tools)
 }
 
 /// 按工具名称执行调用，派发到对应的处理函数
-pub async fn execute_tool(
-    name: &str,
-    args: &serde_json::Value,
-    project_path: &str,
-) -> String {
+pub async fn execute_tool(name: &str, args: &serde_json::Value, project_path: &str) -> String {
     match name {
+        "prepare_chapter_context" => {
+            let request = ChapterContextRequest::from_tool_args(args);
+            prepare_chapter_context(project_path, request).await
+        }
         "search_knowledge" => {
-            let query = args.get("query").and_then(|q| q.as_str()).unwrap_or("").to_string();
-            let category = args.get("category").and_then(|c| c.as_str()).map(|c| c.to_string());
+            let query = args
+                .get("query")
+                .and_then(|q| q.as_str())
+                .unwrap_or("")
+                .to_string();
+            let category = read_non_empty_string(args, "category");
             match search_knowledge(project_path.to_string(), query, category).await {
                 Ok(res) => serde_json::to_string(&res).unwrap_or_else(|_| "[]".to_string()),
-                Err(e) => format!("Error: {}", e)
+                Err(e) => format!("Error: {}", e),
             }
+        }
+        "get_outline" => match load_outline(project_path.to_string()).await {
+            Ok(res) => serde_json::to_string(&res.data).unwrap_or_else(|_| "[]".to_string()),
+            Err(e) => format!("Error: {}", e),
         },
-        "get_outline" => {
-            match load_outline(project_path.to_string()).await {
-                Ok(res) => serde_json::to_string(&res.data).unwrap_or_else(|_| "[]".to_string()),
-                Err(e) => format!("Error: {}", e)
-            }
-        },
-        "list_chapters" => {
-            match list_chapters(project_path.to_string()).await {
-                Ok(res) => serde_json::to_string(&res).unwrap_or_else(|_| "[]".to_string()),
-                Err(e) => format!("Error: {}", e)
-            }
+        "list_chapters" => match list_chapters(project_path.to_string()).await {
+            Ok(res) => serde_json::to_string(&res).unwrap_or_else(|_| "[]".to_string()),
+            Err(e) => format!("Error: {}", e),
         },
         "read_chapter" => {
-            let volume = args.get("volume").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let filename = args.get("filename").and_then(|f| f.as_str()).unwrap_or("").to_string();
+            let volume = args
+                .get("volume")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let filename = args
+                .get("filename")
+                .and_then(|f| f.as_str())
+                .unwrap_or("")
+                .to_string();
             match read_chapter(project_path.to_string(), volume, filename).await {
                 Ok(res) => res.data.unwrap_or_default(),
-                Err(e) => format!("Error: {}", e)
+                Err(e) => format!("Error: {}", e),
             }
-        },
-        "list_arc_summaries" => {
-            match list_summaries(project_path.to_string()).await {
-                Ok(res) => serde_json::to_string(&res).unwrap_or_else(|_| "[]".to_string()),
-                Err(e) => format!("Error: {}", e)
-            }
+        }
+        "list_arc_summaries" => match list_summaries(project_path.to_string()).await {
+            Ok(res) => serde_json::to_string(&res).unwrap_or_else(|_| "[]".to_string()),
+            Err(e) => format!("Error: {}", e),
         },
         "read_arc_summary" => {
-            let sid = args.get("summary_id").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let sid = args
+                .get("summary_id")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
             match read_summary(project_path.to_string(), sid).await {
                 Ok(res) => res.data.unwrap_or_default(),
-                Err(e) => format!("Error: {}", e)
+                Err(e) => format!("Error: {}", e),
             }
-        },
+        }
         "think_out_loud" => {
             "Ack. Thought recorded. Please proceed with next tool or finish.".to_string()
-        },
+        }
         "get_character_profile" => {
-            let char_name = args.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+            let char_name = args
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string();
             // 精确查找角色
             let entries = read_all_knowledge_entries(project_path);
-            let character = entries.iter().find(|e| e.category == "character" && e.name == char_name);
+            let character = entries
+                .iter()
+                .find(|e| e.category == "character" && e.name == char_name);
             match character {
                 Some(ch) => {
                     let mut profile = serde_json::json!({
@@ -556,7 +914,10 @@ pub async fn execute_tool(
                         "first_appearance": ch.first_appearance,
                     });
                     // 附加最新状态
-                    if let Ok(Some(state)) = get_latest_character_state(project_path.to_string(), char_name.clone()).await {
+                    if let Ok(Some(state)) =
+                        get_latest_character_state(project_path.to_string(), char_name.clone())
+                            .await
+                    {
                         profile["latest_state"] = serde_json::json!({
                             "chapter": state.chapter_ref,
                             "emotional_state": state.snapshot.emotional_state,
@@ -569,40 +930,60 @@ pub async fn execute_tool(
                         });
                     }
                     serde_json::to_string_pretty(&profile).unwrap_or_else(|_| "{}".to_string())
-                },
-                None => format!("未找到名为「{}」的角色", char_name)
+                }
+                None => format!("未找到名为「{}」的角色", char_name),
             }
-        },
+        }
         "get_character_state" => {
-            let char_name = args.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
-            let chapter = args.get("chapter").and_then(|c| c.as_str()).map(|s| s.to_string());
+            let char_name = args
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string();
+            let chapter = read_non_empty_string(args, "chapter");
 
             if let Some(ch_ref) = chapter {
                 // 查找特定章节的状态
                 let states = read_all_character_states(project_path);
-                let state = states.iter().find(|s| s.character_name == char_name && s.chapter_ref == ch_ref);
+                let state = states
+                    .iter()
+                    .find(|s| s.character_name == char_name && s.chapter_ref == ch_ref);
                 match state {
                     Some(s) => serde_json::to_string_pretty(s).unwrap_or_else(|_| "{}".to_string()),
-                    None => format!("未找到「{}」在「{}」的状态记录", char_name, ch_ref)
+                    None => format!("未找到「{}」在「{}」的状态记录", char_name, ch_ref),
                 }
             } else {
                 // 返回最新状态
-                match get_latest_character_state(project_path.to_string(), char_name.clone()).await {
-                    Ok(Some(s)) => serde_json::to_string_pretty(&s).unwrap_or_else(|_| "{}".to_string()),
+                match get_latest_character_state(project_path.to_string(), char_name.clone()).await
+                {
+                    Ok(Some(s)) => {
+                        serde_json::to_string_pretty(&s).unwrap_or_else(|_| "{}".to_string())
+                    }
                     Ok(None) => format!("未找到「{}」的状态记录", char_name),
-                    Err(e) => format!("Error: {}", e)
+                    Err(e) => format!("Error: {}", e),
                 }
             }
-        },
+        }
         "get_character_relationships" => {
-            let char_name = args.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+            let char_name = args
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string();
             let entries = read_all_knowledge_entries(project_path);
-            let rels: Vec<_> = entries.iter()
+            let rels: Vec<_> = entries
+                .iter()
                 .filter(|e| e.category == "relationship")
                 .filter(|e| {
                     let attrs = &e.attributes;
-                    let source = attrs.get("source_character").and_then(|v| v.as_str()).unwrap_or("");
-                    let target = attrs.get("target_character").and_then(|v| v.as_str()).unwrap_or("");
+                    let source = attrs
+                        .get("source_character")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let target = attrs
+                        .get("target_character")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     source == char_name || target == char_name
                 })
                 .collect();
@@ -612,14 +993,19 @@ pub async fn execute_tool(
             } else {
                 serde_json::to_string_pretty(&rels).unwrap_or_else(|_| "[]".to_string())
             }
-        },
+        }
         "get_active_plot_threads" => {
-            let status_filter = args.get("status_filter").and_then(|s| s.as_str()).map(|s| s.to_string());
+            let status_filter = read_non_empty_string(args, "status_filter");
             let entries = read_all_knowledge_entries(project_path);
-            let threads: Vec<_> = entries.iter()
+            let threads: Vec<_> = entries
+                .iter()
                 .filter(|e| e.category == "plot_thread")
                 .filter(|e| {
-                    let status = e.attributes.get("status").and_then(|v| v.as_str()).unwrap_or("active");
+                    let status = e
+                        .attributes
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("active");
                     if let Some(ref filter) = status_filter {
                         status == filter
                     } else {
@@ -633,19 +1019,31 @@ pub async fn execute_tool(
             } else {
                 serde_json::to_string_pretty(&threads).unwrap_or_else(|_| "[]".to_string())
             }
-        },
+        }
         "get_timeline" => {
-            let timeline_name = args.get("timeline_name").and_then(|n| n.as_str()).unwrap_or("主线时间轴").to_string();
-            let last_n = args.get("last_n").and_then(|n| n.as_u64()).map(|n| n as usize);
+            let timeline_name = read_non_empty_string(args, "timeline_name")
+                .unwrap_or_else(|| "主线时间轴".to_string());
+            let last_n = args
+                .get("last_n")
+                .and_then(|n| n.as_u64())
+                .filter(|n| *n > 0)
+                .map(|n| n as usize);
 
             let entries = read_all_knowledge_entries(project_path);
-            let timeline = entries.iter().find(|e| e.category == "timeline" && e.name == timeline_name);
+            let timeline = entries
+                .iter()
+                .find(|e| e.category == "timeline" && e.name == timeline_name);
 
             match timeline {
                 Some(tl) => {
                     if let Some(last_n) = last_n {
-                        if let Some(events) = tl.attributes.get("events").and_then(|v| v.as_array()) {
-                            let start = if events.len() > last_n { events.len() - last_n } else { 0 };
+                        if let Some(events) = tl.attributes.get("events").and_then(|v| v.as_array())
+                        {
+                            let start = if events.len() > last_n {
+                                events.len() - last_n
+                            } else {
+                                0
+                            };
                             let recent: Vec<_> = events[start..].to_vec();
                             let result = serde_json::json!({
                                 "name": tl.name,
@@ -653,14 +1051,154 @@ pub async fn execute_tool(
                                 "events": recent,
                                 "total_events": events.len(),
                             });
-                            return serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
+                            return serde_json::to_string_pretty(&result)
+                                .unwrap_or_else(|_| "{}".to_string());
                         }
                     }
                     serde_json::to_string_pretty(&tl).unwrap_or_else(|_| "{}".to_string())
-                },
-                None => format!("未找到名为「{}」的时间线", timeline_name)
+                }
+                None => format!("未找到名为「{}」的时间线", timeline_name),
             }
-        },
-        _ => "Unknown tool".to_string()
+        }
+        _ => "Unknown tool".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_deepseek_reasoner_as_no_tool_model() {
+        let capabilities =
+            LlmProviderCapabilities::detect("https://api.deepseek.com", "deepseek-reasoner");
+
+        assert_eq!(capabilities.flavor, LlmProviderFlavor::DeepSeek);
+        assert!(!capabilities.supports_tools);
+        assert!(capabilities.omit_temperature);
+        assert!(!capabilities.strict_tools);
+    }
+
+    #[test]
+    fn detects_openai_as_strict_tool_capable() {
+        let capabilities = LlmProviderCapabilities::detect("https://api.openai.com/v1", "gpt-4.1");
+
+        assert_eq!(capabilities.flavor, LlmProviderFlavor::OpenAi);
+        assert!(capabilities.supports_tools);
+        assert!(capabilities.strict_tools);
+        assert!(capabilities.supports_named_tool_choice);
+        assert!(capabilities.supports_parallel_tool_calls);
+        assert!(!capabilities.omit_temperature);
+        assert!(!capabilities.uses_max_completion_tokens);
+    }
+
+    #[test]
+    fn detects_openai_reasoning_models_as_sampling_restricted() {
+        let capabilities = LlmProviderCapabilities::detect("https://api.openai.com/v1", "o3");
+
+        assert_eq!(capabilities.flavor, LlmProviderFlavor::OpenAi);
+        assert!(capabilities.supports_tools);
+        assert!(capabilities.strict_tools);
+        assert!(capabilities.omit_temperature);
+        assert!(capabilities.uses_max_completion_tokens);
+    }
+
+    #[test]
+    fn gpt_model_on_custom_endpoint_stays_conservative() {
+        let capabilities = LlmProviderCapabilities::detect("https://gateway.local/v1", "gpt-5");
+
+        assert_eq!(capabilities.flavor, LlmProviderFlavor::OpenAiCompatible);
+        assert!(capabilities.supports_tools);
+        assert!(!capabilities.strict_tools);
+        assert!(!capabilities.supports_named_tool_choice);
+    }
+
+    #[test]
+    fn openai_reasoning_body_uses_new_token_field_without_temperature() {
+        let capabilities = LlmProviderCapabilities::detect("https://api.openai.com/v1", "o3");
+        let body = build_chat_completion_body_with_capabilities(
+            "o3".to_string(),
+            serde_json::json!([]),
+            0.7,
+            1024,
+            true,
+            None,
+            capabilities,
+        );
+
+        assert_eq!(body["max_completion_tokens"], serde_json::json!(1024));
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("temperature").is_none());
+    }
+
+    #[test]
+    fn compatible_gateway_body_keeps_legacy_token_field() {
+        let capabilities = LlmProviderCapabilities::detect("https://gateway.local/v1", "gpt-5");
+        let body = build_chat_completion_body_with_capabilities(
+            "gpt-5".to_string(),
+            serde_json::json!([]),
+            0.7,
+            1024,
+            true,
+            None,
+            capabilities,
+        );
+
+        assert_eq!(body["max_tokens"], serde_json::json!(1024));
+        assert!(body.get("max_completion_tokens").is_none());
+        assert_eq!(body["temperature"], serde_json::json!(0.7));
+    }
+
+    #[test]
+    fn deepseek_regular_endpoint_uses_conservative_tool_options() {
+        let capabilities =
+            LlmProviderCapabilities::detect("https://api.deepseek.com", "deepseek-v4-pro");
+
+        assert_eq!(capabilities.flavor, LlmProviderFlavor::DeepSeek);
+        assert!(capabilities.supports_tools);
+        assert!(!capabilities.strict_tools);
+        assert!(capabilities.supports_named_tool_choice);
+        assert!(!capabilities.supports_parallel_tool_calls);
+    }
+
+    #[test]
+    fn strict_context_pack_tool_uses_closed_schema() {
+        let tools = build_standard_tools("think", true, true);
+        let context_tool = tools
+            .as_array()
+            .and_then(|items| {
+                items.iter().find(|tool| {
+                    tool["function"]["name"]
+                        .as_str()
+                        .map(|name| name == "prepare_chapter_context")
+                        .unwrap_or(false)
+                })
+            })
+            .expect("prepare_chapter_context tool should exist");
+
+        assert_eq!(context_tool["function"]["strict"], serde_json::json!(true));
+        assert_eq!(
+            context_tool["function"]["parameters"]["additionalProperties"],
+            serde_json::json!(false)
+        );
+        assert!(context_tool["function"]["parameters"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "volume_title"));
+    }
+
+    #[test]
+    fn generic_compatible_tools_do_not_force_strict_fields() {
+        let capabilities = LlmProviderCapabilities::detect("https://example.com/v1", "custom");
+        let tools = build_standard_tools("think", capabilities.strict_tools, true);
+        let context_tool = &tools.as_array().unwrap()[0];
+
+        assert_eq!(capabilities.flavor, LlmProviderFlavor::OpenAiCompatible);
+        assert!(!capabilities.strict_tools);
+        assert!(context_tool["function"].get("strict").is_none());
+        assert!(context_tool["function"]["parameters"]
+            .get("additionalProperties")
+            .is_none());
     }
 }
