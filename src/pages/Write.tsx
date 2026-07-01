@@ -1287,7 +1287,12 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                             </div>
                                             {stateDeltaApplyReport && (
                                                 <div className="rounded-lg border border-green-500/20 bg-green-500/10 p-3 text-[11px] text-green-700 dark:text-green-300 leading-relaxed">
-                                                    已写入 {stateDeltaApplyReport.applied_count} 条，新增 {stateDeltaApplyReport.created_count}，更新 {stateDeltaApplyReport.updated_count}，跳过 {stateDeltaApplyReport.skipped_count}。
+                                                    已写入 {stateDeltaApplyReport.applied_count} 条，新增 {stateDeltaApplyReport.created_count}，更新 {stateDeltaApplyReport.updated_count}，人物状态 {stateDeltaApplyReport.character_state_count || 0}，跳过 {stateDeltaApplyReport.skipped_count}。
+                                                    {stateDeltaApplyReport.character_state_error && (
+                                                        <span className="block mt-1 text-amber-600 dark:text-amber-300">
+                                                            {stateDeltaApplyReport.character_state_error}
+                                                        </span>
+                                                    )}
                                                 </div>
                                             )}
                                             {stateDeltaReport.warnings.length > 0 && (

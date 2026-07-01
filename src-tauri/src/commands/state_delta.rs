@@ -3,7 +3,10 @@ use std::collections::{HashMap, HashSet};
 use tauri::Emitter;
 use uuid::Uuid;
 
-use super::character_state::read_all_character_states;
+use super::character_state::{
+    batch_save_character_states, read_all_character_states, CharacterStateDetail,
+    CharacterStateSnapshot,
+};
 use super::common::GenericResult;
 use super::knowledge::{
     find_entry_by_name_category, read_all_knowledge_entries, write_knowledge_entries,
@@ -92,6 +95,10 @@ pub struct StateDeltaApplyReport {
     pub updated_count: usize,
     pub warning_applied_count: usize,
     pub blocked_count: usize,
+    #[serde(default)]
+    pub character_state_count: usize,
+    #[serde(default)]
+    pub character_state_error: Option<String>,
     pub applied: Vec<StateDeltaApplyItem>,
     pub skipped: Vec<StateDeltaApplyItem>,
 }
@@ -920,15 +927,83 @@ fn apply_candidate_to_entries(
     }
 }
 
+fn character_id_for(entries: &[KnowledgeEntryData], name: &str) -> String {
+    entries
+        .iter()
+        .find(|entry| entry.category == "character" && entry.name == name)
+        .map(|entry| entry.id.clone())
+        .unwrap_or_default()
+}
+
+fn character_state_from_delta(
+    entries: &[KnowledgeEntryData],
+    candidate: &StateDeltaCandidate,
+    applied_item: &StateDeltaApplyItem,
+) -> Option<CharacterStateSnapshot> {
+    if candidate.category != "character" {
+        return None;
+    }
+
+    let after = normalize_optional_text(&candidate.after);
+    let summary = candidate.summary.trim();
+    if after.is_none() && summary.is_empty() {
+        return None;
+    }
+    let resolved_entry = applied_item
+        .entry_id
+        .as_ref()
+        .and_then(|entry_id| entries.iter().find(|entry| &entry.id == entry_id));
+    let character_name = resolved_entry
+        .map(|entry| entry.name.clone())
+        .unwrap_or_else(|| candidate.name.clone());
+    let character_id = resolved_entry
+        .map(|entry| entry.id.clone())
+        .unwrap_or_else(|| character_id_for(entries, &character_name));
+
+    let mut current_goals = Vec::new();
+    if matches!(candidate.change_type.as_str(), "advanced" | "updated" | "revealed") {
+        current_goals.push(summary.to_string());
+    }
+
+    let mut secrets_known = Vec::new();
+    if candidate.change_type == "revealed" {
+        secrets_known.push(
+            after.clone()
+                .unwrap_or_else(|| format!("{}：{}", summary, candidate.evidence)),
+        );
+    }
+
+    Some(CharacterStateSnapshot {
+        character_id,
+        character_name,
+        chapter_ref: candidate.source_chapter.clone(),
+        snapshot: CharacterStateDetail {
+            emotional_state: String::new(),
+            physical_state: String::new(),
+            power_level: String::new(),
+            key_possessions: Vec::new(),
+            location: after
+                .as_deref()
+                .filter(|_| candidate.change_type == "moved")
+                .unwrap_or_default()
+                .to_string(),
+            current_goals,
+            secrets_known,
+        },
+        created_at: String::new(),
+    })
+}
+
 fn apply_state_delta_candidates(
     entries: &mut Vec<KnowledgeEntryData>,
     candidates: Vec<StateDeltaCandidate>,
     selected_indices: &HashSet<usize>,
     chapter_ref: &str,
     now: &str,
-) -> StateDeltaApplyReport {
+) -> (StateDeltaApplyReport, Vec<CharacterStateSnapshot>) {
     let mut applied = Vec::new();
     let mut skipped = Vec::new();
+    let mut character_states = Vec::new();
     let mut created_count = 0;
     let mut updated_count = 0;
     let mut warning_applied_count = 0;
@@ -984,6 +1059,9 @@ fn apply_state_delta_candidates(
         }
 
         let mut item = apply_candidate_to_entries(entries, &candidate, now);
+        if let Some(state) = character_state_from_delta(entries, &candidate, &item) {
+            character_states.push(state);
+        }
         item.candidate_index = idx;
         if item.action == "created" {
             created_count += 1;
@@ -993,19 +1071,24 @@ fn apply_state_delta_candidates(
         applied.push(item);
     }
 
-    StateDeltaApplyReport {
-        version: 1,
-        chapter_ref: chapter_ref.to_string(),
-        requested_count: selected_indices.len(),
-        applied_count: applied.len(),
-        skipped_count: skipped.len(),
-        created_count,
-        updated_count,
-        warning_applied_count,
-        blocked_count,
-        applied,
-        skipped,
-    }
+    (
+        StateDeltaApplyReport {
+            version: 1,
+            chapter_ref: chapter_ref.to_string(),
+            requested_count: selected_indices.len(),
+            applied_count: applied.len(),
+            skipped_count: skipped.len(),
+            created_count,
+            updated_count,
+            warning_applied_count,
+            blocked_count,
+            character_state_count: 0,
+            character_state_error: None,
+            applied,
+            skipped,
+        },
+        character_states,
+    )
 }
 
 /// 将用户确认过的状态 delta 写入知识库。阻断项会被后端再次拦截，避免前端绕过校验。
@@ -1028,7 +1111,7 @@ pub async fn apply_state_delta(
     let selected = selected_indices.into_iter().collect::<HashSet<_>>();
     let mut entries = read_all_knowledge_entries(&project_path);
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let apply_report = apply_state_delta_candidates(
+    let (mut apply_report, character_states) = apply_state_delta_candidates(
         &mut entries,
         report.candidates,
         &selected,
@@ -1045,6 +1128,22 @@ pub async fn apply_state_delta(
     }
 
     write_knowledge_entries(&project_path, &entries)?;
+    if !character_states.is_empty() {
+        let states_json = serde_json::to_string(&character_states).unwrap_or_default();
+        match batch_save_character_states(project_path.clone(), states_json).await {
+            Ok(result) if result.success => {
+                apply_report.character_state_count = character_states.len();
+            }
+            Ok(result) => {
+                apply_report.character_state_error = result.error.or_else(|| {
+                    Some("人物状态快照写入失败，但知识库 delta 已写入。".to_string())
+                });
+            }
+            Err(err) => {
+                apply_report.character_state_error = Some(err);
+            }
+        }
+    }
 
     Ok(GenericResult {
         success: true,
@@ -1550,7 +1649,7 @@ mod tests {
         ];
         let selected = HashSet::from([0_usize, 1_usize]);
 
-        let report = apply_state_delta_candidates(
+        let (report, character_states) = apply_state_delta_candidates(
             &mut entries,
             candidates,
             &selected,
@@ -1559,6 +1658,7 @@ mod tests {
         );
 
         assert_eq!(report.applied_count, 2);
+        assert!(character_states.is_empty());
         assert_eq!(report.created_count, 1);
         assert_eq!(report.updated_count, 1);
         let thread = entries
@@ -1604,7 +1704,7 @@ mod tests {
         }];
         let selected = HashSet::from([0_usize]);
 
-        let report = apply_state_delta_candidates(
+        let (report, character_states) = apply_state_delta_candidates(
             &mut entries,
             candidates,
             &selected,
@@ -1614,6 +1714,7 @@ mod tests {
 
         assert_eq!(report.applied_count, 0);
         assert_eq!(report.blocked_count, 1);
+        assert!(character_states.is_empty());
         assert!(entries.is_empty());
     }
 
@@ -1639,7 +1740,7 @@ mod tests {
         }];
         let selected = HashSet::from([0_usize]);
 
-        let report = apply_state_delta_candidates(
+        let (report, character_states) = apply_state_delta_candidates(
             &mut entries,
             candidates,
             &selected,
@@ -1649,6 +1750,10 @@ mod tests {
 
         assert_eq!(report.applied_count, 1);
         assert_eq!(report.updated_count, 1);
+        assert_eq!(report.character_state_count, 0);
+        assert_eq!(character_states.len(), 1);
+        assert_eq!(character_states[0].character_name, "林照");
+        assert_eq!(character_states[0].snapshot.current_goals[0], "小林决定留下守闸。");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "林照");
         assert_eq!(report.applied[0].message, "已按别名合并到「林照」。");
@@ -1676,7 +1781,7 @@ mod tests {
         }];
         let selected = HashSet::from([0_usize, 9_usize]);
 
-        let report = apply_state_delta_candidates(
+        let (report, character_states) = apply_state_delta_candidates(
             &mut entries,
             candidates,
             &selected,
@@ -1685,6 +1790,7 @@ mod tests {
         );
 
         assert_eq!(report.applied_count, 1);
+        assert!(character_states.is_empty());
         assert_eq!(report.skipped_count, 1);
         assert_eq!(report.skipped[0].action, "invalid_index");
         assert_eq!(entries.len(), 1);

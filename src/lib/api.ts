@@ -178,6 +178,8 @@ export interface StateDeltaApplyReport {
     updated_count: number;
     warning_applied_count: number;
     blocked_count: number;
+    character_state_count?: number;
+    character_state_error?: string;
     applied: Array<{
         candidate_index: number;
         category: string;

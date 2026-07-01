@@ -897,6 +897,12 @@ pub async fn preview_chapter_context(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use std::collections::HashMap;
+
+    use crate::commands::character_state::{
+        batch_save_character_states, CharacterStateDetail, CharacterStateSnapshot,
+    };
+    use crate::commands::knowledge::{write_knowledge_entries, KnowledgeEntryData};
 
     fn temp_project_dir() -> std::path::PathBuf {
         let suffix = SystemTime::now()
@@ -952,6 +958,66 @@ mod tests {
         assert!(gaps
             .iter()
             .any(|gap| gap["kind"] == "previous_chapters_missing"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn context_pack_reads_latest_state_written_after_delta() {
+        let dir = temp_project_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let character = KnowledgeEntryData {
+            id: "char-linzhao".to_string(),
+            category: "character".to_string(),
+            name: "林照".to_string(),
+            description: "城北水闸的巡夜人。".to_string(),
+            attributes: HashMap::new(),
+            first_appearance: "第一卷 - 第一章".to_string(),
+            last_updated: "2026-07-02 12:00:00".to_string(),
+            related_entries: Vec::new(),
+        };
+        write_knowledge_entries(dir.to_str().unwrap(), &[character]).unwrap();
+        let states = vec![CharacterStateSnapshot {
+            character_id: "char-linzhao".to_string(),
+            character_name: "林照".to_string(),
+            chapter_ref: "第一卷 - 第一章".to_string(),
+            snapshot: CharacterStateDetail {
+                emotional_state: String::new(),
+                physical_state: String::new(),
+                power_level: String::new(),
+                key_possessions: Vec::new(),
+                location: "城北水闸".to_string(),
+                current_goals: vec!["守住水闸到天亮".to_string()],
+                secrets_known: Vec::new(),
+            },
+            created_at: String::new(),
+        }];
+        batch_save_character_states(
+            dir.to_string_lossy().to_string(),
+            serde_json::to_string(&states).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let request = ChapterContextRequest {
+            volume_title: Some("第一卷".to_string()),
+            chapter_title: Some("第二章".to_string()),
+            chapter_index: Some(2),
+            involved_characters: vec!["林照".to_string()],
+            max_previous_chapters: 1,
+            include_summaries: false,
+            ..Default::default()
+        };
+
+        let context = build_chapter_context_pack(dir.to_str().unwrap(), request).await;
+        let latest_state = &context["characters"][0]["latest_state"];
+
+        assert_eq!(latest_state["character_name"], json!("林照"));
+        assert_eq!(latest_state["snapshot"]["location"], json!("城北水闸"));
+        assert_eq!(
+            latest_state["snapshot"]["current_goals"][0],
+            json!("守住水闸到天亮")
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }
