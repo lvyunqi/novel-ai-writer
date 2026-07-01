@@ -1,5 +1,7 @@
 use chrono::Local;
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use tauri::Emitter;
 use uuid::Uuid;
 
@@ -16,6 +18,66 @@ use super::llm_shared::{
 };
 use super::skill::{get_writing_style_guide_internal, query_writing_skill_internal};
 use super::summaries::{read_summary_store, write_summary_store, TieredSummary};
+
+static CHAPTER_GENERATION_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+struct ChapterGenerationLockGuard {
+    key: String,
+}
+
+impl Drop for ChapterGenerationLockGuard {
+    fn drop(&mut self) {
+        if let Some(locks) = CHAPTER_GENERATION_LOCKS.get() {
+            if let Ok(mut active) = locks.lock() {
+                active.remove(&self.key);
+            }
+        }
+    }
+}
+
+fn lock_component(value: Option<&str>, fallback: &str) -> String {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+fn chapter_generation_lock_key(
+    project_path: &str,
+    volume_title: Option<&str>,
+    chapter_title: Option<&str>,
+    chapter_index: Option<usize>,
+) -> String {
+    let index = chapter_index
+        .map(|idx| idx.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    format!(
+        "{}::{}::{}::{}",
+        lock_component(Some(project_path), "unknown_project"),
+        lock_component(volume_title, "unknown_volume"),
+        lock_component(chapter_title, "unknown_chapter"),
+        index
+    )
+}
+
+/// 为同一项目的同一章节生成加进程级锁，避免多窗口并发写同一章造成上下文和正文互相覆盖。
+fn acquire_chapter_generation_lock(
+    project_path: &str,
+    volume_title: Option<&str>,
+    chapter_title: Option<&str>,
+    chapter_index: Option<usize>,
+) -> Result<ChapterGenerationLockGuard, String> {
+    let key = chapter_generation_lock_key(project_path, volume_title, chapter_title, chapter_index);
+    let locks = CHAPTER_GENERATION_LOCKS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut active = locks
+        .lock()
+        .map_err(|_| "章节生成锁已损坏，请重启应用后重试。".to_string())?;
+    if !active.insert(key.clone()) {
+        return Err("该章节正在生成中，请等待当前窗口完成后再重试。".to_string());
+    }
+    Ok(ChapterGenerationLockGuard { key })
+}
 
 // 内部辅助：调用 LLM 获取 JSON（仅用于 generate_tiered_summary 的非流式请求）
 async fn call_llm_json(
@@ -474,6 +536,22 @@ pub async fn agent_write(
     llm_debug_enabled: Option<bool>,
     llm_long_context_enabled: Option<bool>,
 ) -> Result<GenericResult, String> {
+    let _generation_lock = match acquire_chapter_generation_lock(
+        &project_path,
+        volume_title.as_deref(),
+        chapter_title.as_deref(),
+        chapter_index,
+    ) {
+        Ok(guard) => guard,
+        Err(err) => {
+            let _ = app.emit("chat-done", err.clone());
+            return Ok(GenericResult {
+                success: false,
+                data: None,
+                error: Some(err),
+            });
+        }
+    };
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     let debug = LlmDebugConfig::new(llm_debug_enabled, "agent_write");
     let long_context = llm_long_context_enabled.unwrap_or(false);
@@ -490,7 +568,11 @@ pub async fn agent_write(
         chapter_index,
         involved_characters: involved_characters.unwrap_or_default(),
         max_previous_chapters: if long_context {
-            if chapter_index.unwrap_or(1) > 10 { 12 } else { 4 }
+            if chapter_index.unwrap_or(1) > 10 {
+                12
+            } else {
+                4
+            }
         } else if chapter_index.unwrap_or(1) > 2 {
             3
         } else {
@@ -915,4 +997,38 @@ pub async fn agent_write(
         data: Some(final_content),
         error: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chapter_generation_lock_blocks_same_chapter_until_guard_drops() {
+        let project_path = format!("C:/tmp/novel-ai-writer-lock-{}", Uuid::new_v4());
+        let first =
+            acquire_chapter_generation_lock(&project_path, Some("第一卷"), Some("第一章"), Some(1))
+                .expect("first chapter lock should be acquired");
+
+        let duplicate =
+            acquire_chapter_generation_lock(&project_path, Some("第一卷"), Some("第一章"), Some(1));
+        assert!(duplicate.is_err());
+
+        drop(first);
+        let after_drop =
+            acquire_chapter_generation_lock(&project_path, Some("第一卷"), Some("第一章"), Some(1));
+        assert!(after_drop.is_ok());
+    }
+
+    #[test]
+    fn chapter_generation_lock_allows_different_chapters() {
+        let project_path = format!("C:/tmp/novel-ai-writer-lock-{}", Uuid::new_v4());
+        let _first =
+            acquire_chapter_generation_lock(&project_path, Some("第一卷"), Some("第一章"), Some(1))
+                .expect("first chapter lock should be acquired");
+
+        let second =
+            acquire_chapter_generation_lock(&project_path, Some("第一卷"), Some("第二章"), Some(2));
+        assert!(second.is_ok());
+    }
 }

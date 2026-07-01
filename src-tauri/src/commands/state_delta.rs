@@ -770,8 +770,14 @@ fn build_delta_attributes(
     }
 
     let source = make_delta_source(candidate, now);
-    attributes.insert("source_refs".to_string(), serde_json::json!([source.clone()]));
-    attributes.insert("state_delta_history".to_string(), serde_json::json!([source]));
+    attributes.insert(
+        "source_refs".to_string(),
+        serde_json::json!([source.clone()]),
+    );
+    attributes.insert(
+        "state_delta_history".to_string(),
+        serde_json::json!([source]),
+    );
 
     if candidate.category == "timeline" {
         attributes.insert(
@@ -824,7 +830,8 @@ fn apply_candidate_to_entries(
     };
 
     if let Some(idx) = target_idx {
-        let matched_by_alias = candidate.category != "timeline" && entries[idx].name != candidate.name;
+        let matched_by_alias =
+            candidate.category != "timeline" && entries[idx].name != candidate.name;
         let source = make_delta_source(candidate, now);
         append_json_array(&mut entries[idx].attributes, "source_refs", source.clone());
         append_json_array(&mut entries[idx].attributes, "state_delta_history", source);
@@ -999,14 +1006,18 @@ fn character_state_from_delta(
         .unwrap_or_else(|| character_id_for(entries, &character_name));
 
     let mut current_goals = Vec::new();
-    if matches!(candidate.change_type.as_str(), "advanced" | "updated" | "revealed") {
+    if matches!(
+        candidate.change_type.as_str(),
+        "advanced" | "updated" | "revealed"
+    ) {
         current_goals.push(summary.to_string());
     }
 
     let mut secrets_known = Vec::new();
     if candidate.change_type == "revealed" {
         secrets_known.push(
-            after.clone()
+            after
+                .clone()
                 .unwrap_or_else(|| format!("{}：{}", summary, candidate.evidence)),
         );
     }
@@ -1068,7 +1079,10 @@ fn build_confirmed_delta_summary(
             candidate.category, candidate.name, candidate.change_type, candidate.summary
         ));
         if !candidate.evidence.trim().is_empty() {
-            lines.push(format!("  证据：{}", truncate_chars(&candidate.evidence, 120)));
+            lines.push(format!(
+                "  证据：{}",
+                truncate_chars(&candidate.evidence, 120)
+            ));
         }
     }
 
@@ -1095,9 +1109,16 @@ fn stable_summary_id(input: &str) -> String {
     format!("{:016x}", hash)
 }
 
-fn upsert_confirmed_delta_summary(project_path: &str, summary: TieredSummary) -> Result<(), String> {
+fn upsert_confirmed_delta_summary(
+    project_path: &str,
+    summary: TieredSummary,
+) -> Result<(), String> {
     let mut store = read_summary_store(project_path);
-    if let Some(existing) = store.summaries.iter_mut().find(|item| item.id == summary.id) {
+    if let Some(existing) = store
+        .summaries
+        .iter_mut()
+        .find(|item| item.id == summary.id)
+    {
         *existing = summary;
     } else {
         store.summaries.push(summary);
@@ -1259,18 +1280,20 @@ pub async fn apply_state_delta(
                 apply_report.character_state_count = character_states.len();
             }
             Ok(result) => {
-                apply_report.character_state_error = result.error.or_else(|| {
-                    Some("人物状态快照写入失败，但知识库 delta 已写入。".to_string())
-                });
+                apply_report.character_state_error = result
+                    .error
+                    .or_else(|| Some("人物状态快照写入失败，但知识库 delta 已写入。".to_string()));
             }
             Err(err) => {
                 apply_report.character_state_error = Some(err);
             }
         }
     }
-    if let Some(summary) =
-        build_confirmed_delta_summary(&apply_report.chapter_ref, &source_candidates, &apply_report.applied)
-    {
+    if let Some(summary) = build_confirmed_delta_summary(
+        &apply_report.chapter_ref,
+        &source_candidates,
+        &apply_report.applied,
+    ) {
         match upsert_confirmed_delta_summary(&project_path, summary) {
             Ok(()) => {
                 apply_report.summary_count = 1;
@@ -1526,6 +1549,25 @@ mod tests {
             .validation_issues
             .iter()
             .any(|issue| issue.code == code)
+    }
+
+    #[test]
+    fn state_delta_apply_lock_blocks_duplicate_until_guard_drops() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock should be after unix epoch")
+            .as_nanos();
+        let project_path = format!("C:/tmp/state-delta-lock-{}", unique);
+        let chapter_ref = "第一卷 - 第一章";
+
+        let first = acquire_state_delta_apply_lock(&project_path, chapter_ref)
+            .expect("first state delta lock should be acquired");
+        let duplicate = acquire_state_delta_apply_lock(&project_path, chapter_ref);
+        assert!(duplicate.is_err());
+
+        drop(first);
+        let after_drop = acquire_state_delta_apply_lock(&project_path, chapter_ref);
+        assert!(after_drop.is_ok());
     }
 
     #[test]
@@ -1802,7 +1844,10 @@ mod tests {
             .find(|entry| entry.category == "plot_thread" && entry.name == "水闸疑云")
             .unwrap();
         assert_eq!(
-            thread.attributes.get("status").and_then(|value| value.as_str()),
+            thread
+                .attributes
+                .get("status")
+                .and_then(|value| value.as_str()),
             Some("active")
         );
         assert!(thread
@@ -1889,7 +1934,10 @@ mod tests {
         assert_eq!(report.character_state_count, 0);
         assert_eq!(character_states.len(), 1);
         assert_eq!(character_states[0].character_name, "林照");
-        assert_eq!(character_states[0].snapshot.current_goals[0], "小林决定留下守闸。");
+        assert_eq!(
+            character_states[0].snapshot.current_goals[0],
+            "小林决定留下守闸。"
+        );
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "林照");
         assert_eq!(report.applied[0].message, "已按别名合并到「林照」。");
@@ -1966,7 +2014,8 @@ mod tests {
             message: "已创建新的知识条目。".to_string(),
         }];
 
-        let summary = build_confirmed_delta_summary("第一卷 - 第一章", &candidates, &applied).unwrap();
+        let summary =
+            build_confirmed_delta_summary("第一卷 - 第一章", &candidates, &applied).unwrap();
 
         assert_eq!(summary.volume, "第一卷");
         assert_eq!(summary.tier, 1);
