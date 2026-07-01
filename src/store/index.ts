@@ -81,6 +81,8 @@ interface AppState {
     llmProxyUrl: string
     /** 是否开启模型请求调试日志 */
     llmDebugEnabled: boolean
+    /** 是否允许应用在支持模型上使用长上下文预算 */
+    llmLongContextEnabled: boolean
     /** 最近的模型请求调试日志，仅保存在内存中 */
     llmDebugLogs: LlmDebugLog[]
 
@@ -108,6 +110,7 @@ interface AppState {
     setLlmProxyEnabled: (enabled: boolean) => void
     setLlmProxyUrl: (url: string) => void
     setLlmDebugEnabled: (enabled: boolean) => void
+    setLlmLongContextEnabled: (enabled: boolean) => void
     addLlmDebugLog: (log: LlmDebugLog) => void
     clearLlmDebugLogs: () => void
     addRecentProject: (path: string) => void
@@ -135,6 +138,7 @@ export const useAppStore = create<AppState>()(
             llmProxyEnabled: false,
             llmProxyUrl: 'socks5://127.0.0.1:10808',
             llmDebugEnabled: false,
+            llmLongContextEnabled: false,
             llmDebugLogs: [],
 
             recentProjects: [],
@@ -155,6 +159,7 @@ export const useAppStore = create<AppState>()(
             setLlmProxyEnabled: (enabled) => set({ llmProxyEnabled: enabled }),
             setLlmProxyUrl: (url) => set({ llmProxyUrl: url }),
             setLlmDebugEnabled: (enabled) => set({ llmDebugEnabled: enabled }),
+            setLlmLongContextEnabled: (enabled) => set({ llmLongContextEnabled: enabled }),
             addLlmDebugLog: (log) => set((state) => ({
                 llmDebugLogs: [log, ...state.llmDebugLogs].slice(0, 80)
             })),
@@ -181,6 +186,7 @@ export const useAppStore = create<AppState>()(
                 llmProxyEnabled: state.llmProxyEnabled,
                 llmProxyUrl: state.llmProxyUrl,
                 llmDebugEnabled: state.llmDebugEnabled,
+                llmLongContextEnabled: state.llmLongContextEnabled,
                 recentProjects: state.recentProjects,
                 activeSkillIds: state.activeSkillIds,
             }),

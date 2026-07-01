@@ -130,16 +130,22 @@ pub async fn chat_stream(
     proxy_enabled: Option<bool>,
     proxy_url: Option<String>,
     llm_debug_enabled: Option<bool>,
+    llm_long_context_enabled: Option<bool>,
 ) -> Result<GenericResult, String> {
     let api_url = normalize_chat_url(&endpoint);
     eprintln!("[chat_stream] URL={}, model={}", api_url, model);
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
+    let default_max_tokens = if llm_long_context_enabled.unwrap_or(false) {
+        32768
+    } else {
+        4096
+    };
 
     let body = build_chat_completion_body(
         model,
         serde_json::json!(messages),
         temperature.unwrap_or(0.7),
-        max_tokens.unwrap_or(4096),
+        max_tokens.unwrap_or(default_max_tokens),
         true,
         None,
     );

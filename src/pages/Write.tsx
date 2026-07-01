@@ -6,7 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
 import { listSkills, type SkillMeta } from '../lib/api';
-import { getFallbackEndpoint, getFallbackModel } from '../lib/llmProviders';
+import { getFallbackEndpoint, getFallbackModel, longContextMaxTokens } from '../lib/llmProviders';
 
 // 借用大纲页面的类型定义，也可将其抽取为公共类型
 interface OutlineNode {
@@ -29,7 +29,7 @@ interface OutlineData {
 }
 
 export function Write() {
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds } = useAppStore();
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
 
@@ -484,6 +484,7 @@ ${localCustomReqs.trim() ? `## ⚠️ 本章特别要求（最高优先级，必
                 proxyEnabled: llmProxyEnabled,
                 proxyUrl: llmProxyUrl,
                 llmDebugEnabled,
+                llmLongContextEnabled,
                 volumeTitle: selectedChapter.volTitle,
                 chapterTitle: selectedChapter.node.title,
                 chapterIndex: chapIndex,
@@ -530,7 +531,7 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
 • ⚠️ 除了最后一步写小说正文外，你的思考必须全部放在 \`think_out_loud\` 的参数里，绝对不能直接将带有分析或计划的文字渲染出来！输出正文时，只需写小说内容，不要加任何元信息或解释。`,
                 userPrompt: prompt,
                 temperature: 0.8,
-                maxTokens: 4096,
+                maxTokens: longContextMaxTokens(llmLongContextEnabled, 4096),
                 maxToolRounds: null,
                 skillIds: activeSkillIds.length > 0 ? activeSkillIds : null
             });

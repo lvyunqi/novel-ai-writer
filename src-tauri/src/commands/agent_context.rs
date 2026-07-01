@@ -18,6 +18,7 @@ pub struct ChapterContextRequest {
     pub involved_characters: Vec<String>,
     pub max_previous_chapters: usize,
     pub include_summaries: bool,
+    pub long_context: bool,
 }
 
 impl ChapterContextRequest {
@@ -50,11 +51,15 @@ impl ChapterContextRequest {
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize)
                 .unwrap_or(2)
-                .clamp(1, 4),
+                .clamp(1, 20),
             include_summaries: args
                 .get("include_summaries")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
+            long_context: args
+                .get("long_context")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         }
     }
 
@@ -81,6 +86,7 @@ impl ChapterContextRequest {
         if self.max_previous_chapters == 0 {
             self.max_previous_chapters = defaults.max_previous_chapters.max(1);
         }
+        self.long_context = self.long_context || defaults.long_context;
         self
     }
 
@@ -93,6 +99,7 @@ impl ChapterContextRequest {
             "involved_characters": self.involved_characters,
             "max_previous_chapters": self.max_previous_chapters.max(1),
             "include_summaries": self.include_summaries,
+            "long_context": self.long_context,
         })
     }
 }
@@ -246,7 +253,19 @@ pub async fn prepare_chapter_context(project_path: &str, request: ChapterContext
     let volume_title = request.volume_title.as_deref().unwrap_or("");
     let volume_folder = sanitize_fs_name(volume_title);
     let chapter_title = request.chapter_title.as_deref().unwrap_or("");
-    let max_previous = request.max_previous_chapters.clamp(1, 4);
+    let max_previous = if request.long_context {
+        request.max_previous_chapters.clamp(1, 20)
+    } else {
+        request.max_previous_chapters.clamp(1, 4)
+    };
+    let previous_tail_chars = if request.long_context { 20000 } else { 5000 };
+    let summary_chars = if request.long_context { 8000 } else { 3000 };
+    let character_desc_chars = if request.long_context { 3000 } else { 1200 };
+    let plot_thread_chars = if request.long_context { 3000 } else { 1200 };
+    let summary_limit = if request.long_context { 20 } else { 6 };
+    let character_limit = if request.long_context { 30 } else { 12 };
+    let plot_thread_limit = if request.long_context { 40 } else { 12 };
+    let timeline_limit = if request.long_context { 10 } else { 3 };
 
     let outline_focus = load_outline_data(project_path)
         .map(|outline| {
@@ -301,7 +320,7 @@ pub async fn prepare_chapter_context(project_path: &str, request: ChapterContext
                 "volume": chapter.volume,
                 "filename": chapter.filename,
                 "title": chapter.title,
-                "tail_excerpt": tail_excerpt(&content, 5000),
+                "tail_excerpt": tail_excerpt(&content, previous_tail_chars),
             })
         });
 
@@ -325,14 +344,14 @@ pub async fn prepare_chapter_context(project_path: &str, request: ChapterContext
         matched.sort_by(|a, b| b.tier.cmp(&a.tier).then(b.created_at.cmp(&a.created_at)));
         matched
             .into_iter()
-            .take(6)
+            .take(summary_limit)
             .map(|summary| {
                 json!({
                     "id": summary.id,
                     "tier": summary.tier,
                     "title": summary.title,
                     "range": [summary.start_chapter, summary.end_chapter],
-                    "content": truncate_middle(&summary.content, 3000),
+                    "content": truncate_middle(&summary.content, summary_chars),
                 })
             })
             .collect::<Vec<_>>()
@@ -363,14 +382,14 @@ pub async fn prepare_chapter_context(project_path: &str, request: ChapterContext
 
     let all_entries = read_all_knowledge_entries(project_path);
     let mut characters = Vec::new();
-    for name in character_names.iter().take(12) {
+    for name in character_names.iter().take(character_limit) {
         let profile = all_entries
             .iter()
             .find(|entry| entry.category == "character" && entry.name == *name)
             .map(|entry| {
                 json!({
                     "name": entry.name,
-                    "description": truncate_middle(&entry.description, 1200),
+                    "description": truncate_middle(&entry.description, character_desc_chars),
                     "attributes": entry.attributes,
                     "first_appearance": entry.first_appearance,
                 })
@@ -399,11 +418,11 @@ pub async fn prepare_chapter_context(project_path: &str, request: ChapterContext
                 .unwrap_or("active")
                 != "abandoned"
         })
-        .take(12)
+        .take(plot_thread_limit)
         .map(|entry| {
             json!({
                 "name": entry.name,
-                "description": truncate_middle(&entry.description, 1200),
+                "description": truncate_middle(&entry.description, plot_thread_chars),
                 "attributes": entry.attributes,
             })
         })
@@ -412,7 +431,7 @@ pub async fn prepare_chapter_context(project_path: &str, request: ChapterContext
     let timelines = all_entries
         .iter()
         .filter(|entry| entry.category == "timeline")
-        .take(3)
+        .take(timeline_limit)
         .map(|entry| {
             json!({
                 "name": entry.name,
@@ -424,6 +443,7 @@ pub async fn prepare_chapter_context(project_path: &str, request: ChapterContext
 
     let context = json!({
         "context_pack_version": 1,
+        "long_context": request.long_context,
         "current_chapter": {
             "volume_title": request.volume_title,
             "volume_folder": volume_folder,

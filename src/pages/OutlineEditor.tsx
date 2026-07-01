@@ -6,7 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
-import { getFallbackEndpoint, getFallbackModel } from '../lib/llmProviders';
+import { getFallbackEndpoint, getFallbackModel, longContextMaxTokens } from '../lib/llmProviders';
 
 /**
  * 健壮的 JSON 数组解析器：多策略容错
@@ -91,7 +91,7 @@ interface OutlineData {
 }
 
 export function OutlineEditor() {
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, setActivePanel, setPendingChapterId } = useAppStore();
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, setActivePanel, setPendingChapterId } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const [outline, setOutline] = useState<OutlineNode[]>([]);
@@ -222,9 +222,10 @@ export function OutlineEditor() {
                 proxyEnabled: llmProxyEnabled,
                 proxyUrl: llmProxyUrl,
                 llmDebugEnabled,
+                llmLongContextEnabled,
                 messages: [{ role: 'user', content: prompt }],
                 temperature: 0.7,
-                maxTokens: 2048,
+                maxTokens: longContextMaxTokens(llmLongContextEnabled, 2048),
             });
 
             if (!res.success) {
@@ -282,9 +283,10 @@ export function OutlineEditor() {
                 proxyEnabled: llmProxyEnabled,
                 proxyUrl: llmProxyUrl,
                 llmDebugEnabled,
+                llmLongContextEnabled,
                 messages: [{ role: 'user', content: prompt }],
                 temperature: 0.7,
-                maxTokens: 3000,
+                maxTokens: longContextMaxTokens(llmLongContextEnabled, 3000),
             });
         } catch (err) {
             console.error(err);
@@ -438,12 +440,13 @@ ${previousSummariesContext ? `前序章节回顾：\n${previousSummariesContext}
                         proxyEnabled: llmProxyEnabled,
                         proxyUrl: llmProxyUrl,
                         llmDebugEnabled,
+                        llmLongContextEnabled,
                         messages: [
                             { role: 'system', content: '你是一个小说策划助手。你必须直接输出合法的原始 JSON 数组，禁止使用 Markdown 格式、代码围栏或任何非 JSON 文字。' },
                             { role: 'user', content: prompt }
                         ],
                         temperature: 0.7,
-                        maxTokens: 3000,
+                        maxTokens: longContextMaxTokens(llmLongContextEnabled, 3000),
                     }).catch(reject);
                 });
             } // end for
@@ -550,12 +553,13 @@ ${chapterList}
                         proxyEnabled: llmProxyEnabled,
                         proxyUrl: llmProxyUrl,
                         llmDebugEnabled,
+                        llmLongContextEnabled,
                         messages: [
                             { role: 'system', content: '你是一个小说命名助手。你必须直接输出合法的原始 JSON 数组，禁止使用 Markdown 格式、代码围栏或任何非 JSON 文字。' },
                             { role: 'user', content: prompt }
                         ],
                         temperature: 0.8,
-                        maxTokens: 2000,
+                        maxTokens: longContextMaxTokens(llmLongContextEnabled, 2000, 16384),
                     }).catch(reject);
                 });
             }

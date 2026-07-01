@@ -5,7 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useAppStore } from '../store';
-import { getFallbackEndpoint, getFallbackModel } from '../lib/llmProviders';
+import { getFallbackEndpoint, getFallbackModel, longContextMaxTokens } from '../lib/llmProviders';
 
 type ThemeEntity = Record<string, any> & {
     name: string;
@@ -642,7 +642,7 @@ function parseProjectThemeFromText(fullText: string): ProjectThemeParseResult {
 }
 
 export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
-    const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, setProjectPath, setActivePanel } = useAppStore();
+    const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, setProjectPath, setActivePanel } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
 
@@ -717,9 +717,10 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
                 proxyEnabled: llmProxyEnabled,
                 proxyUrl: llmProxyUrl,
                 llmDebugEnabled,
+                llmLongContextEnabled,
                 messages: [{ role: 'user', content: prompt }],
                 temperature: 0.7,
-                maxTokens: 8192,
+                maxTokens: longContextMaxTokens(llmLongContextEnabled, 8192),
             }).catch(err => {
                 console.error(err);
                 setIsGenerating(false);

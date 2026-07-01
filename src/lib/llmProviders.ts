@@ -54,3 +54,30 @@ export function getFallbackEndpoint(provider: LlmProvider, endpoint: string): st
     }
     return getProviderPreset(provider).endpoint
 }
+
+export function getLongContextModel(provider: LlmProvider, endpoint: string): string {
+    const normalizedEndpoint = endpoint.toLowerCase()
+    if (provider === 'deepseek' || normalizedEndpoint.includes('deepseek')) {
+        return 'deepseek-v4-flash'
+    }
+    if (provider === 'openai' || normalizedEndpoint.includes('openai.com')) {
+        return 'gpt-4.1'
+    }
+    return ''
+}
+
+export function prefersLongContextModel(provider: LlmProvider, endpoint: string, model: string): boolean {
+    const modelLower = model.toLowerCase()
+    const endpointLower = endpoint.toLowerCase()
+    if (provider === 'deepseek' || endpointLower.includes('deepseek')) {
+        return modelLower.startsWith('deepseek-v4')
+    }
+    if (provider === 'openai' || endpointLower.includes('openai.com')) {
+        return modelLower.startsWith('gpt-4.1')
+    }
+    return false
+}
+
+export function longContextMaxTokens(enabled: boolean, normal: number, long = 32768): number {
+    return enabled ? Math.max(normal, long) : normal
+}

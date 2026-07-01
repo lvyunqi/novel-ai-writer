@@ -58,12 +58,18 @@ pub async fn agent_chat(
     proxy_enabled: Option<bool>,
     proxy_url: Option<String>,
     llm_debug_enabled: Option<bool>,
+    llm_long_context_enabled: Option<bool>,
 ) -> Result<GenericResult, String> {
     use tauri::Emitter;
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     let debug = LlmDebugConfig::new(llm_debug_enabled, "agent_chat");
     let mut messages = messages.clone();
     let rounds = max_tool_rounds.unwrap_or(5);
+    let default_max_tokens = if llm_long_context_enabled.unwrap_or(false) {
+        32768
+    } else {
+        2048
+    };
 
     let tools = build_standard_tools(
         "在真正回答前，用于梳理思路、制定查阅计划或分析已有设定的内部思考通道。严禁输出给用户。",
@@ -81,7 +87,7 @@ pub async fn agent_chat(
             model.clone(),
             serde_json::json!(messages.clone()),
             temperature.unwrap_or(0.8),
-            max_tokens.unwrap_or(2048),
+            max_tokens.unwrap_or(default_max_tokens),
             true,
             None,
         );

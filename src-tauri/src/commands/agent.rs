@@ -471,9 +471,11 @@ pub async fn agent_write(
     proxy_enabled: Option<bool>,
     proxy_url: Option<String>,
     llm_debug_enabled: Option<bool>,
+    llm_long_context_enabled: Option<bool>,
 ) -> Result<GenericResult, String> {
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     let debug = LlmDebugConfig::new(llm_debug_enabled, "agent_write");
+    let long_context = llm_long_context_enabled.unwrap_or(false);
     let capabilities = LlmProviderCapabilities::detect(&endpoint, &model);
     let mut messages = vec![
         serde_json::json!({"role": "system", "content": system_prompt}),
@@ -486,8 +488,15 @@ pub async fn agent_write(
         chapter_title,
         chapter_index,
         involved_characters: involved_characters.unwrap_or_default(),
-        max_previous_chapters: if chapter_index.unwrap_or(1) > 2 { 3 } else { 1 },
+        max_previous_chapters: if long_context {
+            if chapter_index.unwrap_or(1) > 10 { 12 } else { 4 }
+        } else if chapter_index.unwrap_or(1) > 2 {
+            3
+        } else {
+            1
+        },
         include_summaries: true,
+        long_context,
     };
 
     let mut tools = build_standard_tools(

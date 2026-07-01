@@ -27,7 +27,7 @@ import { listen } from '@tauri-apps/api/event'
 import { useAppStore } from '../store'
 import { cn } from '../lib/utils'
 import { showToast } from '../components/ui/ToastContainer'
-import { getFallbackEndpoint, getFallbackModel } from '../lib/llmProviders'
+import { getFallbackEndpoint, getFallbackModel, longContextMaxTokens } from '../lib/llmProviders'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import './Inspiration.css'
@@ -67,7 +67,7 @@ const INSPIRATION_SYSTEM_PROMPT = `你是一个知识渊博、富有创造力的
 你的目标是成为作者大脑的延伸，不仅提供答案，更要激发灵感。`;
 
 export function Inspiration() {
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, setLlmModel } = useAppStore()
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, setLlmModel } = useAppStore()
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint)
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint)
     const [sessions, setSessions] = useState<InspirationSession[]>([])
@@ -259,6 +259,7 @@ export function Inspiration() {
                 proxyEnabled: llmProxyEnabled,
                 proxyUrl: llmProxyUrl,
                 llmDebugEnabled,
+                llmLongContextEnabled,
                 messages: [
                     { role: 'system', content: INSPIRATION_SYSTEM_PROMPT },
                     ...newMessages.map(m => {
@@ -266,7 +267,8 @@ export function Inspiration() {
                         return rest;
                     })
                 ],
-                temperature: 0.8
+                temperature: 0.8,
+                maxTokens: longContextMaxTokens(llmLongContextEnabled, 2048)
             })
 
             if (result.success && result.data) {
@@ -302,7 +304,7 @@ export function Inspiration() {
             unlistenAction()
             unlistenDone()
         }
-    }, [input, isStreaming, messages, fallbackEndpoint, llmApiKey, llmModel, fallbackModel, llmProxyEnabled, llmProxyUrl, projectPath, sessions, currentSessionId])
+    }, [input, isStreaming, messages, fallbackEndpoint, llmApiKey, llmModel, fallbackModel, llmProxyEnabled, llmProxyUrl, llmLongContextEnabled, projectPath, sessions, currentSessionId])
 
     return (
         <div className="h-full flex gap-4 overflow-hidden">

@@ -1,10 +1,10 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { fetchModels } from '../lib/api';
-import { RefreshCw, Moon, Sun, CheckCircle2, Eye, EyeOff, Wifi, WifiOff, Loader2, Bug, Trash2, Copy } from 'lucide-react';
+import { RefreshCw, Moon, Sun, CheckCircle2, Eye, EyeOff, Wifi, WifiOff, Loader2, Bug, Trash2, Copy, Maximize2 } from 'lucide-react';
 import { useAppStore } from '../store';
 import { cn } from '../lib/utils';
 import { showToast } from '../components/ui/ToastContainer';
-import { getProviderPreset, LLM_PROVIDER_PRESETS, type LlmProvider } from '../lib/llmProviders';
+import { getLongContextModel, getProviderPreset, LLM_PROVIDER_PRESETS, prefersLongContextModel, type LlmProvider } from '../lib/llmProviders';
 
 /**
  * 设置与偏好页面
@@ -21,6 +21,7 @@ export function Settings() {
         llmProxyEnabled, setLlmProxyEnabled,
         llmProxyUrl, setLlmProxyUrl,
         llmDebugEnabled, setLlmDebugEnabled,
+        llmLongContextEnabled, setLlmLongContextEnabled,
         llmDebugLogs, clearLlmDebugLogs,
     } = useAppStore();
 
@@ -32,6 +33,7 @@ export function Settings() {
     const [proxyEnabled, setProxyEnabled] = useState(llmProxyEnabled);
     const [proxyUrl, setProxyUrl] = useState(llmProxyUrl);
     const [debugEnabled, setDebugEnabled] = useState(llmDebugEnabled);
+    const [longContextEnabled, setLongContextEnabled] = useState(llmLongContextEnabled);
     const [loading, setLoading] = useState(false);
     const [models, setModels] = useState<string[]>([]);
     const [showKey, setShowKey] = useState(false);
@@ -52,7 +54,8 @@ export function Settings() {
         setProxyEnabled(llmProxyEnabled);
         setProxyUrl(llmProxyUrl);
         setDebugEnabled(llmDebugEnabled);
-    }, [llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled]);
+        setLongContextEnabled(llmLongContextEnabled);
+    }, [llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled]);
 
     // 自动保存：每次本地编辑态变化后 1.5 秒自动同步到 store
     const scheduleAutoSave = useCallback(() => {
@@ -65,15 +68,16 @@ export function Settings() {
             setLlmProxyEnabled(proxyEnabled);
             setLlmProxyUrl(proxyUrl);
             setLlmDebugEnabled(debugEnabled);
+            setLlmLongContextEnabled(longContextEnabled);
             setAutoSaved(true);
             setTimeout(() => setAutoSaved(false), 2500);
         }, 1500);
-    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, setLlmProvider, setLlmEndpoint, setLlmApiKey, setLlmModel, setLlmProxyEnabled, setLlmProxyUrl, setLlmDebugEnabled]);
+    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, setLlmProvider, setLlmEndpoint, setLlmApiKey, setLlmModel, setLlmProxyEnabled, setLlmProxyUrl, setLlmDebugEnabled, setLlmLongContextEnabled]);
 
     useEffect(() => {
         scheduleAutoSave();
         return () => { if (autoSaveRef.current) clearTimeout(autoSaveRef.current); };
-    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, scheduleAutoSave]);
+    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, scheduleAutoSave]);
 
     const handleProviderChange = (nextProvider: LlmProvider) => {
         const preset = getProviderPreset(nextProvider);
@@ -94,6 +98,9 @@ export function Settings() {
         { id: 'rose', label: '玫瑰红', colorClass: 'bg-rose-500' },
         { id: 'amber', label: '琥珀黄', colorClass: 'bg-amber-500' },
     ] as const;
+
+    const recommendedLongContextModel = getLongContextModel(provider, endpoint);
+    const currentModelSupportsLongContext = prefersLongContextModel(provider, endpoint, selectedModel);
 
     const handleFetchModels = async () => {
         if (!endpoint || !apiKey) {
@@ -273,6 +280,57 @@ export function Settings() {
                             placeholder="socks5://127.0.0.1:10808 或 http://127.0.0.1:7890"
                             className="w-full bg-background border border-border/50 rounded-lg px-4 py-2.5 focus:outline-none focus:ring-2 focus:ring-primary/50 transition-shadow disabled:opacity-50"
                         />
+                    </div>
+
+                    <div className="space-y-3 rounded-xl border border-border/50 bg-background/30 p-4">
+                        <div className="flex items-center justify-between gap-4">
+                            <div>
+                                <label className="text-sm font-medium text-muted-foreground flex items-center">
+                                    <Maximize2 className="w-4 h-4 mr-2" />
+                                    长上下文模式
+                                </label>
+                                <p className="text-xs text-muted-foreground mt-1">
+                                    该模式不会发送额外 API 参数，而是在应用侧允许更长上下文包和更大输出预算；是否接近 1M 取决于所选模型。
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setLongContextEnabled(!longContextEnabled)}
+                                className={cn(
+                                    "relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors",
+                                    longContextEnabled ? "bg-primary" : "bg-muted-foreground/30"
+                                )}
+                                title={longContextEnabled ? '关闭长上下文模式' : '启用长上下文模式'}
+                            >
+                                <span
+                                    className={cn(
+                                        "pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition",
+                                        longContextEnabled ? "translate-x-5" : "translate-x-0"
+                                    )}
+                                />
+                            </button>
+                        </div>
+
+                        <div className="rounded-lg border border-border/40 bg-background/50 px-4 py-3 text-xs text-muted-foreground leading-relaxed">
+                            <div>
+                                OpenAI 官方长上下文能力主要通过选择支持 1M 上下文的模型生效，例如 GPT-4.1 系列；Chat Completions 仍使用标准消息体和输出 token 参数。
+                            </div>
+                            <div className="mt-1">
+                                DeepSeek 官方 V4 模型提供 1M 上下文，应使用 <span className="font-mono text-foreground">deepseek-v4-flash</span> 或 <span className="font-mono text-foreground">deepseek-v4-pro</span>，端点仍是 OpenAI-compatible Chat Completions。
+                            </div>
+                            {longContextEnabled && recommendedLongContextModel && !currentModelSupportsLongContext && (
+                                <div className="mt-3 flex items-center justify-between gap-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-amber-700 dark:text-amber-300">
+                                    <span>当前模型可能不是 1M 长上下文模型，建议切换到 {recommendedLongContextModel}。</span>
+                                    <button
+                                        type="button"
+                                        onClick={() => setSelectedModel(recommendedLongContextModel)}
+                                        className="shrink-0 rounded-md bg-amber-500/20 px-2.5 py-1 font-medium hover:bg-amber-500/30"
+                                    >
+                                        使用推荐
+                                    </button>
+                                </div>
+                            )}
+                        </div>
                     </div>
 
                     <div className="space-y-3 rounded-xl border border-border/50 bg-background/30 p-4">
