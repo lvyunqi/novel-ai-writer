@@ -1,6 +1,6 @@
 import { useState, useRef } from 'react';
 import { motion } from 'framer-motion';
-import { Sparkles, Bot, FolderOpen, Check, X, Search, RefreshCw, PenTool } from 'lucide-react';
+import { Sparkles, Bot, FolderOpen, Check, X, Search, RefreshCw, PenTool, AlertTriangle } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
@@ -50,28 +50,28 @@ type ThemeEntityArrayKey =
     | 'system_rules'
     | 'key_locations';
 
-const THEME_GENERATION_PROMPT = `你是一位专业的小说策划师。请根据用户的想法，首先用富有感染力的自然语言（可使用 Markdown 排版）详细推演并描绘一个完整的小说题材方案。
+type ProjectThemeParseResult = {
+    data: ProjectThemeData;
+    source: 'json' | 'markdown';
+};
+
+const THEME_GENERATION_PROMPT = `你是一位专业的小说策划师。请根据用户的想法，生成一个可直接用于小说项目初始化的结构化方案。
 
 用户想法：
 "{user_idea}"
 
-你的推演内容需包含：
-1. 小说标题与项目英文简写名（用于文件夹命名，仅使用小写字母、数字和连字符）
-2. 类型分类与核心冲突
-3. 剧情大纲概述（生动描绘整个故事的发展走向）
-4. 构思的主要出场人物、势力组织、力量体系、关键地点等设定
-5. 卷结构规划与预计总章节数
-
-推演描绘完成后，**必须在最后输出一段 JSON 数据块**。JSON 是系统初始化项目的唯一数据来源，不能省略。
+你必须只输出一个 JSON 数据块。JSON 是系统初始化项目的唯一数据来源，不能省略，也不能被长篇正文挤到末尾。
 
 ⚠️ JSON 输出的严格规范（违反任何一条都会导致系统解析失败）：
 1. JSON 必须被 \`\`\`json 和 \`\`\` 独占一行包裹
-2. JSON 中禁止出现任何注释（// 或 /* */）
-3. JSON 中所有字符串值内的双引号必须用 \\" 转义，换行必须用 \\n 转义
-4. 确保 JSON 是完整闭合的，所有括号和花括号必须正确配对
-5. \`\`\`json 代码块在整个回复中只允许出现一次，且必须位于回复末尾
-6. 所有数组字段即使为空也必须输出 []，所有字符串字段即使未知也必须输出 ""
-7. volumes 至少输出 1 卷；每卷 chapters 至少输出 3 章，避免初始化校对页空白
+2. \`\`\`json 代码块前后禁止输出任何解释、标题、Markdown 正文或寒暄
+3. JSON 中禁止出现任何注释（// 或 /* */）
+4. JSON 中所有字符串值内的双引号必须用 \\" 转义，换行必须用 \\n 转义
+5. 确保 JSON 是完整闭合的，所有括号和花括号必须正确配对
+6. \`\`\`json 代码块在整个回复中只允许出现一次
+7. 所有数组字段即使为空也必须输出 []，所有字符串字段即使未知也必须输出 ""
+8. volumes 输出 3 到 5 卷；每卷 chapters 输出 3 到 5 个代表性章节即可，chapter_count 写该卷预计总章数
+9. 字段内容要凝练但可执行，避免超长铺陈导致 JSON 被截断
 
 JSON 结构如下（请严格遵循此结构，不要增减顶层字段）：
 \`\`\`json
@@ -293,6 +293,286 @@ function parseJsonCandidate(candidate: string): any | null {
     }
 }
 
+function cleanMarkdownInline(value: string): string {
+    return value
+        .replace(/^[#>\-\s*]+/, '')
+        .replace(/\*\*/g, '')
+        .replace(/`([^`]+)`/g, '$1')
+        .replace(/[《》]/g, '')
+        .trim();
+}
+
+function compactText(value: string, maxLength = 500): string {
+    const cleaned = value
+        .replace(/\r/g, '')
+        .replace(/```[\s\S]*?```/g, '')
+        .replace(/^#{1,6}\s*/gm, '')
+        .replace(/\*\*/g, '')
+        .replace(/`([^`]+)`/g, '$1')
+        .replace(/^---+$/gm, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    if (cleaned.length <= maxLength) return cleaned;
+    return `${cleaned.slice(0, maxLength).trim()}...`;
+}
+
+function firstMatch(text: string, patterns: RegExp[]): string {
+    for (const pattern of patterns) {
+        const match = text.match(pattern);
+        if (match?.[1]) return cleanMarkdownInline(match[1]);
+    }
+    return '';
+}
+
+function extractMarkdownSection(text: string, headingPatterns: RegExp[], maxLength = 900): string {
+    const lines = text.split(/\r?\n/);
+    const startIndex = lines.findIndex(line => headingPatterns.some(pattern => pattern.test(line)));
+    if (startIndex < 0) return '';
+
+    const sectionLines: string[] = [];
+    for (let i = startIndex + 1; i < lines.length; i++) {
+        const line = lines[i];
+        const trimmed = line.trim();
+        if (/^---+$/.test(trimmed) && sectionLines.some(Boolean)) break;
+        if (/^#{2,4}\s+/.test(trimmed) && sectionLines.some(Boolean)) break;
+        sectionLines.push(line);
+    }
+    return compactText(sectionLines.join('\n'), maxLength);
+}
+
+function estimateChapterCount(rangeText: string, fallback = 20): number {
+    const range = rangeText.match(/(\d+)\s*(?:-|~|至|—)\s*(\d+)/);
+    if (range) {
+        const start = Number(range[1]);
+        const end = Number(range[2]);
+        if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
+            return Math.max(1, end - start + 1);
+        }
+    }
+
+    const explicit = rangeText.match(/(?:预计|共计|约)?\s*(\d+)\s*章/);
+    if (explicit) {
+        const count = Number(explicit[1]);
+        if (Number.isFinite(count) && count > 0) return count;
+    }
+    return fallback;
+}
+
+function buildFallbackChapters(volumeTitle: string, summary: string): ThemeChapter[] {
+    const shortTitle = volumeTitle.replace(/^第[一二三四五六七八九十百零〇0-9]+卷[：:]\s*/, '').trim() || volumeTitle;
+    const baseSummary = compactText(summary, 180);
+    return [
+        {
+            title: `${shortTitle}：开端`,
+            summary: baseSummary || `${volumeTitle}的开端，建立主要目标、危机和行动方向。`,
+            key_events: [],
+            characters_involved: [],
+        },
+        {
+            title: `${shortTitle}：转折`,
+            summary: `${volumeTitle}进入中段，矛盾升级，主角阵营付出代价并获得新的线索。`,
+            key_events: [],
+            characters_involved: [],
+        },
+        {
+            title: `${shortTitle}：高潮`,
+            summary: `${volumeTitle}的阶段性决战与结果，为下一卷留下新的压力或目标。`,
+            key_events: [],
+            characters_involved: [],
+        },
+    ];
+}
+
+function ensureVolumeChapters(volume: ThemeVolume): ThemeVolume {
+    if (volume.chapters.length > 0) return volume;
+    return {
+        ...volume,
+        chapters: buildFallbackChapters(volume.title, volume.summary),
+    };
+}
+
+function extractMarkdownVolumes(text: string): ThemeVolume[] {
+    const volumeRegex = /^#{2,4}\s*(?:\*\*)?\s*(第[一二三四五六七八九十百零〇0-9]+卷[：:][^\n（(*]+)(?:[（(]([^）)]*)[）)])?.*$/gm;
+    const matches = [...text.matchAll(volumeRegex)];
+
+    return matches.map((match, index) => {
+        const title = cleanMarkdownInline(match[1] || `第${index + 1}卷`);
+        const rangeText = match[2] || '';
+        const start = (match.index || 0) + match[0].length;
+        const end = matches[index + 1]?.index ?? text.length;
+        const body = text.slice(start, end);
+        const summary = compactText(body, 800);
+        const chapterCount = estimateChapterCount(`${rangeText}\n${body}`, 20);
+
+        return ensureVolumeChapters({
+            title,
+            summary,
+            chapter_count: chapterCount,
+            chapters: [],
+        });
+    });
+}
+
+function describeTerm(text: string, term: string, fallback: string): string {
+    const index = text.indexOf(term);
+    if (index < 0) return fallback;
+    const startCandidates = ['。', '！', '？', '\n'];
+    const endCandidates = ['。', '！', '？', '\n'];
+    const start = Math.max(...startCandidates.map(mark => text.lastIndexOf(mark, index)));
+    const endPositions = endCandidates
+        .map(mark => text.indexOf(mark, index + term.length))
+        .filter(pos => pos >= 0);
+    const end = endPositions.length > 0 ? Math.min(...endPositions) + 1 : index + 160;
+    return compactText(text.slice(Math.max(0, start + 1), end), 180) || fallback;
+}
+
+function normalizeExtractedTerm(term: string): string {
+    return cleanMarkdownInline(term)
+        .replace(/^(?:重建|加入|名为|建立|进入|潜入|寻找|获得|发现|对抗|遭遇|来自|所谓|这座|一座|那方)/, '')
+        .replace(/[，。；：:、\s]+$/g, '')
+        .trim();
+}
+
+function collectTermsBySuffix(text: string, suffixes: string[], limit: number): string[] {
+    const suffixPattern = suffixes.join('|');
+    const regex = new RegExp(`([\\u4e00-\\u9fa5A-Za-z0-9·]{1,18}(?:${suffixPattern}))`, 'g');
+    const terms: string[] = [];
+    let match;
+    while ((match = regex.exec(text)) !== null) {
+        const term = normalizeExtractedTerm(match[1]);
+        if (term.length < 2 || term.length > 24) continue;
+        if (!terms.includes(term)) terms.push(term);
+        if (terms.length >= limit) break;
+    }
+    return terms;
+}
+
+function collectQuotedTerms(text: string, suffixes: string[], limit: number): string[] {
+    const quotedRegex = /[“《【]([^”》】]{2,24})[”》】]/g;
+    const terms: string[] = [];
+    let match;
+    while ((match = quotedRegex.exec(text)) !== null) {
+        const term = normalizeExtractedTerm(match[1]);
+        if (!suffixes.some(suffix => term.endsWith(suffix))) continue;
+        if (!terms.includes(term)) terms.push(term);
+        if (terms.length >= limit) break;
+    }
+    return terms;
+}
+
+function termsToEntities(text: string, terms: string[], fallbackLabel: string): ThemeEntity[] {
+    return terms.map(term => ({
+        name: term,
+        description: describeTerm(text, term, `从初始化正文中识别出的${fallbackLabel}，请在校对页补充细节。`),
+    }));
+}
+
+function extractMarkdownCharacters(text: string): ThemeEntity[] {
+    const terms: string[] = [];
+    const patterns = [
+        /主角\s*([\u4e00-\u9fa5]{2,5})/g,
+        /([\u4e00-\u9fa5]{2,5})醒来/g,
+        /女帝[——\-：:\s]*([\u4e00-\u9fa5]{2,5})/g,
+        /老怪物[“"]([^”"]{2,8})[”"]/g,
+    ];
+
+    for (const pattern of patterns) {
+        let match;
+        while ((match = pattern.exec(text)) !== null) {
+            const term = normalizeExtractedTerm(match[1]);
+            if (term && !terms.includes(term)) terms.push(term);
+            if (terms.length >= 8) break;
+        }
+    }
+
+    return termsToEntities(text, terms, '角色').map((entity, index) => ({
+        ...entity,
+        role: index === 0 ? '主角' : '重要角色',
+    }));
+}
+
+function buildMarkdownProjectTheme(fullText: string): ProjectThemeData | null {
+    const title = firstMatch(fullText, [
+        /\*\*中文标题[:：]\*\*\s*《?([^》\n]+)》?/,
+        /中文标题[:：]\s*《?([^》\n]+)》?/,
+        /^#\s+(.+)$/m,
+    ]);
+    const volumes = extractMarkdownVolumes(fullText);
+    const cleanedText = compactText(fullText, 8000);
+
+    if (!title && volumes.length === 0 && cleanedText.length < 120) {
+        return null;
+    }
+
+    const genre = [
+        firstMatch(fullText, [/\*\*主类型[:：]\*\*\s*([^\n]+)/, /主类型[:：]\s*([^\n]+)/]),
+        firstMatch(fullText, [/\*\*子类型[:：]\*\*\s*([^\n]+)/, /子类型[:：]\s*([^\n]+)/]),
+    ].filter(Boolean).join('；');
+
+    const coreConflict = extractMarkdownSection(fullText, [/核心冲突/], 1200);
+    const folderName = firstMatch(fullText, [
+        /(?:简写英文名|项目英文名|英文简写)[^\n`]*`([a-z0-9][a-z0-9-]{1,63})`/i,
+        /(?:folder_name|folderName|short_name|项目英文名|英文名)[:：\s]+([a-z0-9][a-z0-9-]{1,63})/i,
+    ]);
+    const totalChapters = estimateChapterCount(fullText, 0);
+    const normalizedVolumes = volumes.length > 0
+        ? volumes
+        : [ensureVolumeChapters({
+            title: '第一卷',
+            summary: cleanedText,
+            chapter_count: totalChapters || 20,
+            chapters: [],
+        })];
+    const volumeChapterTotal = normalizedVolumes.reduce((sum, volume) => sum + volume.chapter_count, 0);
+
+    const source = {
+        title: title || '未命名小说',
+        folder_name: folderName,
+        genre,
+        core_conflict: coreConflict || compactText(cleanedText, 700),
+        plot_outline: normalizedVolumes.map(volume => `【${volume.title}】${volume.summary}`).join('\n\n'),
+        target_chapters: volumes.length > 0 ? volumeChapterTotal : totalChapters || volumeChapterTotal,
+        volumes: normalizedVolumes,
+        main_characters: extractMarkdownCharacters(fullText),
+        main_relationships: collectQuotedTerms(fullText, ['契约', '同心结'], 6)
+            .map(term => ({ name: term, description: describeTerm(fullText, term, '从初始化正文中识别出的关系设定，请在校对页补充细节。') })),
+        main_factions: termsToEntities(
+            fullText,
+            [
+                ...collectTermsBySuffix(fullText, ['联盟', '商会', '军', '天庭', '枢密院', '世家', '豪门', '部', '族'], 10),
+                ...collectQuotedTerms(fullText, ['联盟', '商会', '军', '天庭', '枢密院', '世家', '豪门', '部', '族'], 10),
+            ].filter((term, index, arr) => arr.indexOf(term) === index).slice(0, 10),
+            '势力组织'
+        ),
+        system_rules: termsToEntities(
+            fullText,
+            [
+                ...collectQuotedTerms(fullText, ['系统', '契约', '之瞳', '道', '令', '功', '术', '法门', '体系'], 10),
+                ...collectTermsBySuffix(fullText, ['系统', '契约', '之瞳', '道', '令', '功', '术', '法门', '体系'], 10),
+            ].filter((term, index, arr) => arr.indexOf(term) === index).slice(0, 10),
+            '力量体系'
+        ),
+        key_locations: termsToEntities(
+            fullText,
+            collectTermsBySuffix(fullText, ['山脉', '暗河', '古墟', '雪原', '寂灭海', '碑林', '玄境', '天外天', '大陆', '上界'], 10),
+            '地点'
+        ),
+        important_items: termsToEntities(
+            fullText,
+            collectTermsBySuffix(fullText, ['碑', '梭', '印记', '焰', '器', '道果'], 10),
+            '重要物品'
+        ),
+        historical_events: termsToEntities(fullText, normalizedVolumes.map(volume => volume.title), '阶段事件'),
+        worldview_elements: termsToEntities(
+            fullText,
+            collectTermsBySuffix(fullText, ['纪元', '天命', '天道', '帝王体系', '轮回剧本', '众生令'], 10),
+            '世界观设定'
+        ),
+    };
+
+    return normalizeProjectThemeData(source);
+}
+
 function normalizeProjectThemeData(input: any): ProjectThemeData {
     const source = input?.project || input?.theme || input?.data || input;
     const title = asString(firstValue(source, ['title', 'book_title', 'bookTitle', 'name', '小说标题']), '未命名小说');
@@ -301,12 +581,12 @@ function normalizeProjectThemeData(input: any): ProjectThemeData {
         ? volumesRaw.map((volume, index) => normalizeVolume(volume, index))
         : [];
     const normalizedVolumes = volumes.length > 0
-        ? volumes
+        ? volumes.map(ensureVolumeChapters)
         : [{
             title: '第一卷',
             summary: asString(firstValue(source, ['plot_outline', 'outline', 'synopsis', '剧情大纲概述'])),
             chapter_count: 10,
-            chapters: [],
+            chapters: buildFallbackChapters('第一卷', asString(firstValue(source, ['plot_outline', 'outline', 'synopsis', '剧情大纲概述']))),
         }];
     const targetChapters = Number(firstValue(source, ['target_chapters', 'targetChapters', 'total_chapters', 'chapter_count', '预计总章节数'], 0));
 
@@ -339,7 +619,7 @@ function normalizeProjectThemeData(input: any): ProjectThemeData {
     return normalized;
 }
 
-function parseProjectThemeFromText(fullText: string): ProjectThemeData {
+function parseProjectThemeFromText(fullText: string): ProjectThemeParseResult {
     const candidates = [
         ...extractFencedJsonBlocks(fullText).reverse(),
         ...extractBalancedJsonCandidates(fullText).reverse(),
@@ -349,8 +629,13 @@ function parseProjectThemeFromText(fullText: string): ProjectThemeData {
     for (const candidate of candidates) {
         const parsed = parseJsonCandidate(candidate);
         if (parsed && typeof parsed === 'object') {
-            return normalizeProjectThemeData(parsed);
+            return { data: normalizeProjectThemeData(parsed), source: 'json' };
         }
+    }
+
+    const markdownTheme = buildMarkdownProjectTheme(fullText);
+    if (markdownTheme) {
+        return { data: markdownTheme, source: 'markdown' };
     }
 
     throw new Error('无法从模型输出中解析项目初始化 JSON');
@@ -372,6 +657,7 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
 
     // Step 3: 审查与编辑
     const [parsedData, setParsedData] = useState<ProjectThemeData | null>(null);
+    const [parseSource, setParseSource] = useState<'json' | 'markdown' | null>(null);
     const [isSaving, setIsSaving] = useState(false);
     const unlistenRef = useRef<(() => void) | null>(null);
     const unlistenDoneRef = useRef<(() => void) | null>(null);
@@ -401,6 +687,7 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
         setRawStreamText('');
         setParseError('');
         setParsedData(null);
+        setParseSource(null);
         fullStreamTextRef.current = '';
 
         const prompt = THEME_GENERATION_PROMPT.replace('{user_idea}', userIdea);
@@ -432,7 +719,7 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
                 llmDebugEnabled,
                 messages: [{ role: 'user', content: prompt }],
                 temperature: 0.7,
-                maxTokens: 4096,
+                maxTokens: 8192,
             }).catch(err => {
                 console.error(err);
                 setIsGenerating(false);
@@ -453,7 +740,8 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
         setParseError('');
         try {
             const jsonObj = parseProjectThemeFromText(fullText);
-            setParsedData(jsonObj);
+            setParsedData(jsonObj.data);
+            setParseSource(jsonObj.source);
             setStep(3);
         } catch (error) {
             console.error('所有 JSON 解析策略均失败，原文长度:', fullText.length, error);
@@ -625,6 +913,15 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
                     {/* 第三步：二次校对 */}
                     {step === 3 && parsedData && (
                         <div className="space-y-6 animate-in slide-in-from-right duration-500">
+                            {parseSource === 'markdown' && (
+                                <div className="flex items-start gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-700 dark:text-amber-300">
+                                    <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
+                                    <div>
+                                        <div className="font-semibold">已从模型正文恢复项目草案</div>
+                                        <div className="text-xs opacity-85 mt-0.5">模型没有返回标准 JSON，系统已根据标题、核心冲突和分卷正文自动整理结构。建议重点校对角色、势力和章节摘要。</div>
+                                    </div>
+                                </div>
+                            )}
                             <div className="grid grid-cols-2 gap-4">
                                 <div className="space-y-1">
                                     <label className="text-xs font-bold text-muted-foreground uppercase">书名 Title</label>

@@ -475,6 +475,7 @@ pub async fn send_streaming_request_with_options(
     let mut tool_calls_map: HashMap<usize, ToolCallTracker> = HashMap::new();
     let mut content = String::new();
     let mut reasoning_content = String::new();
+    let mut finish_reason: Option<String> = None;
 
     let read_timeout = std::time::Duration::from_secs(120); // 单个 chunk 读取超时
     let mut is_done = false;
@@ -517,6 +518,14 @@ pub async fn send_streaming_request_with_options(
                         }
 
                         if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
+                            if let Some(reason) = json
+                                .get("choices")
+                                .and_then(|c| c.get(0))
+                                .and_then(|c| c.get("finish_reason"))
+                                .and_then(|r| r.as_str())
+                            {
+                                finish_reason = Some(reason.to_string());
+                            }
                             if let Some(delta) = json
                                 .get("choices")
                                 .and_then(|c| c.get(0))
@@ -605,6 +614,7 @@ pub async fn send_streaming_request_with_options(
         Some(serde_json::json!({
             "content_chars": content.chars().count(),
             "reasoning_chars": reasoning_content.chars().count(),
+            "finish_reason": finish_reason,
             "tool_calls": tool_calls.iter().map(|call| {
                 serde_json::json!({
                     "id": call.id,
