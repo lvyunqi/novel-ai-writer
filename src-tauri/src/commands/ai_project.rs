@@ -4,8 +4,8 @@ use uuid::Uuid;
 
 use super::common::GenericResult;
 use super::knowledge::{
-    find_entry_by_name_category, merge_attributes, read_all_knowledge_entries,
-    write_knowledge_entries, KnowledgeEntryData,
+    find_entry_for_upsert, merge_attributes, normalize_knowledge_attributes,
+    read_all_knowledge_entries, write_knowledge_entries, KnowledgeEntryData,
 };
 use super::outline::{OutlineData, OutlineNodeData};
 use super::project::load_project;
@@ -305,7 +305,9 @@ pub async fn create_ai_project(
                     }
                 }
 
-                if let Some(idx) = find_entry_by_name_category(&kb_entries, &name, category) {
+                normalize_knowledge_attributes(category, &name, &mut attrs);
+
+                if let Some(idx) = find_entry_for_upsert(&kb_entries, &name, category, &attrs) {
                     // 同名同类已存在：合并 attributes
                     merge_attributes(&mut kb_entries[idx].attributes, &attrs);
                     if kb_entries[idx].description.is_empty()

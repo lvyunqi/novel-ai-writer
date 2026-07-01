@@ -13,6 +13,9 @@ interface KnowledgeEntry {
     name: string;
     description: string;
     attributes: Record<string, unknown>;
+    source_refs?: unknown[];
+    confidence?: number;
+    status?: 'confirmed' | 'candidate' | 'conflicted' | string;
     first_appearance: string;
     last_updated: string;
     related_entries: string[];
@@ -40,6 +43,7 @@ categories.forEach(c => { categoryLabelMap[c.id] = c.label; });
 interface CharacterForm {
     name: string;
     description: string;
+    aliases: string;
     role: string;
     gender: string;
     age: string;
@@ -74,7 +78,7 @@ interface CharacterForm {
 }
 
 const emptyCharacterForm: CharacterForm = {
-    name: '', description: '', role: 'supporting', gender: '', age: '',
+    name: '', description: '', aliases: '', role: 'supporting', gender: '', age: '',
     app_height: '', app_build: '', app_face: '', app_hair: '', app_marks: '', app_attire: '',
     core_traits: '', flaws: '', fears: '', desires: '',
     speech_style: '', catchphrases: '', speech_habits: '',
@@ -135,8 +139,15 @@ function splitLines(s: string): string[] {
     return s.split(/[,，\n]/).map(x => x.trim()).filter(Boolean);
 }
 
+function joinTextList(value: unknown): string {
+    if (Array.isArray(value)) return value.map(String).join('，');
+    if (typeof value === 'string') return value;
+    return '';
+}
+
 function characterFormToAttributes(f: CharacterForm): Record<string, unknown> {
     return {
+        aliases: splitLines(f.aliases),
         role: f.role,
         gender: f.gender,
         age: f.age,
@@ -180,6 +191,7 @@ function attributesToCharacterForm(attrs: Record<string, unknown>, name: string,
     const ab = a.abilities || {};
     return {
         name, description: desc,
+        aliases: joinTextList(a.aliases || a.alias || a.nicknames),
         role: a.role || 'supporting',
         gender: a.gender || '',
         age: a.age || '',
@@ -608,6 +620,9 @@ export function KnowledgeBase() {
             if (a.gender) parts.push(a.gender);
             const ab = a.abilities || {};
             if (ab.current_level) parts.push(ab.current_level);
+            if (Array.isArray(a.aliases) && a.aliases.length > 0) {
+                parts.push(`别名 ${a.aliases.slice(0, 3).join(' / ')}`);
+            }
             // 弧光类型
             const arc = a.character_arc || {};
             if (arc.arc_type) parts.push(arc.arc_type);
@@ -661,6 +676,9 @@ export function KnowledgeBase() {
                 <FormField label="年龄"><FormInput value={charForm.age} onChange={v => setCharForm(f => ({ ...f, age: v }))} placeholder="18" /></FormField>
             </div>
             <FormField label="简要描述"><FormTextarea value={charForm.description} onChange={v => setCharForm(f => ({ ...f, description: v }))} placeholder="一句话描述角色..." /></FormField>
+            <FormField label="别名/称呼" hint="逗号或换行分隔">
+                <FormInput value={charForm.aliases} onChange={v => setCharForm(f => ({ ...f, aliases: v }))} placeholder="小林，守闸人" />
+            </FormField>
 
             <SectionHeader title="外貌特征" />
             <div className="grid grid-cols-2 gap-3">

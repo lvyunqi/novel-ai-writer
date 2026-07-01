@@ -11,9 +11,11 @@
 - Long context mode is available in Settings: it recommends official 1M-capable models and expands writing context packs without sending non-standard API parameters.
 - Model max output tokens are configurable in Settings, defaulting to 32000, and are shared by chat, initialization, writing, summaries, knowledge extraction, and skill analysis calls.
 - Model debug mode is implemented for common LLM request paths, with in-memory frontend logs and backend request/response/error/stream-complete events that omit API keys and include stream finish reasons.
+- P6 knowledge identity normalization is implemented: character entries persist `aliases`/`canonical_key`, upserts can merge by unique alias, relationship entries persist `relationship_key` by participant pair/direction, and knowledge-base cards show aliases.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added P6 character alias and relationship identity normalization: manual CRUD, outline refinement, project initialization, chapter extraction, read/write sync, and dedup paths now normalize identity fields; relationships no longer use current relationship type as entity identity.
 - Added P6 knowledge conflict reporting: conflicted knowledge entries now surface as `knowledge_conflicts`, create blocking `context_gaps`, and display in the writing page context preview.
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 - Added P5 Stage 5 skill KB indexes: generated indexes now group entries by scene, emotion target, narrative function, and character relationship; retrieval scores execution instructions and index hits; the Skills page can filter KB entries by generated execution indexes.
@@ -23,9 +25,13 @@
 - Added P5 skill analysis mode plumbing: skill meta now records schema version and `analysis_mode`, default analysis is coherent serial with one chapter/worker, fast parallel remains an advanced frontend option, progress reports the active mode, and cancellation explains cached resume behavior.
 
 ## Next Step
-- Continue P6 by adding character alias normalization and relationship structured keys.
+- Continue P6 by adding plot-thread state-machine normalization and timeline ordering/story-time fields.
 
 ## Verification Baseline
+- `cargo test knowledge::tests` passed for P6 identity normalization: 4 tests.
+- `cargo check` passed for P6 identity normalization with only the existing `UnifiedBatchResult` dead_code warning.
+- `npm run build` passed for P6 knowledge identity UI with the existing large Vite chunk warning.
+- `git diff --check` passed for P6 identity normalization with only Windows LF-to-CRLF warnings.
 - `cargo test agent_context` passed for P6 knowledge conflict reporting and candidate exclusion: 6 tests.
 - `cargo check` passed for P6 knowledge conflict reporting with only the existing `UnifiedBatchResult` dead_code warning.
 - `npm run build` passed for P6 context conflict UI with the existing large Vite chunk warning.

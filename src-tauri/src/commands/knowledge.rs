@@ -158,6 +158,7 @@ pub fn sync_governance_from_attributes(entry: &mut KnowledgeEntryData) {
             .entry("source_refs".to_string())
             .or_insert_with(|| serde_json::json!(entry.source_refs.clone()));
     }
+    normalize_knowledge_attributes(&entry.category, &entry.name, &mut entry.attributes);
 }
 
 /// 知识库 YAML 文件顶层结构 (与 Python _save_to_disk / _load_from_disk 兼容)
@@ -273,8 +274,346 @@ fn normalize_name(name: &str) -> String {
         .to_string()
 }
 
-/// 按 (name, category) 在已有条目中查找，返回匹配条目的索引
-/// 支持模糊名称匹配（标准化后比较）
+/// 生成实体匹配键：去掉常见分隔符和空白，保留名字本身的语义字符。
+pub fn normalize_entity_key(input: &str) -> String {
+    let mut result = String::new();
+    for ch in input.trim().chars() {
+        if ch.is_whitespace()
+            || matches!(
+                ch,
+                '|' | '/'
+                    | '\\'
+                    | '-'
+                    | '_'
+                    | ':'
+                    | ';'
+                    | ','
+                    | '.'
+                    | '，'
+                    | '、'
+                    | '；'
+                    | '。'
+                    | '·'
+                    | '×'
+                    | '—'
+                    | '–'
+                    | '→'
+                    | '↔'
+            )
+        {
+            continue;
+        }
+        for lower in ch.to_lowercase() {
+            result.push(lower);
+        }
+    }
+    result
+}
+
+fn split_alias_text(text: &str) -> Vec<String> {
+    text.split(|ch| matches!(ch, ',' | ';' | '/' | '|' | '\n' | '，' | '、' | '；' | '。'))
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn collect_string_values(value: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    if let Some(items) = value.as_array() {
+        return items
+            .iter()
+            .filter_map(|item| item.as_str())
+            .flat_map(split_alias_text)
+            .collect();
+    }
+    value.as_str().map(split_alias_text).unwrap_or_default()
+}
+
+fn normalize_aliases(primary_name: &str, aliases: Vec<String>) -> Vec<String> {
+    let primary_key = normalize_entity_key(primary_name);
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for alias in aliases {
+        let alias = alias.trim();
+        let alias_key = normalize_entity_key(alias);
+        if alias.is_empty() || alias_key.is_empty() || alias_key == primary_key {
+            continue;
+        }
+        if seen.insert(alias_key) {
+            normalized.push(alias.to_string());
+        }
+    }
+    normalized
+}
+
+fn collect_character_identity_keys(
+    name: &str,
+    attrs: &HashMap<String, serde_json::Value>,
+) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    let name_key = normalize_entity_key(name);
+    if !name_key.is_empty() {
+        keys.insert(name_key);
+    }
+    if let Some(canonical_key) = attrs
+        .get("canonical_key")
+        .and_then(|value| value.as_str())
+        .map(normalize_entity_key)
+        .filter(|key| !key.is_empty())
+    {
+        keys.insert(canonical_key);
+    }
+    for alias in collect_string_values(attrs.get("aliases"))
+        .into_iter()
+        .chain(collect_string_values(attrs.get("alias")))
+        .chain(collect_string_values(attrs.get("nicknames")))
+        .chain(collect_string_values(attrs.get("also_known_as")))
+        .chain(collect_string_values(attrs.get("别名")))
+    {
+        let alias_key = normalize_entity_key(&alias);
+        if !alias_key.is_empty() {
+            keys.insert(alias_key);
+        }
+    }
+    keys
+}
+
+fn read_attr_string(attrs: &HashMap<String, serde_json::Value>, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .filter_map(|key| attrs.get(*key))
+        .find_map(|value| {
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        })
+        .map(ToOwned::to_owned)
+}
+
+fn split_relationship_name(name: &str) -> Option<(String, String)> {
+    for separator in [
+        "×", " X ", " x ", "->", "→", "↔", " - ", "—", "/", "与", "和",
+    ] {
+        if let Some((left, right)) = name.split_once(separator) {
+            let left = left.trim();
+            let right = right.trim();
+            if !left.is_empty() && !right.is_empty() {
+                return Some((left.to_string(), right.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn is_directional_relationship(rel_type: &str, attrs: &HashMap<String, serde_json::Value>) -> bool {
+    if !attrs
+        .get("bidirectional")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true)
+    {
+        return true;
+    }
+    matches!(
+        normalize_entity_key(rel_type).as_str(),
+        "mentor"
+            | "teacher"
+            | "master"
+            | "disciple"
+            | "parent"
+            | "leader"
+            | "subordinate"
+            | "师徒"
+            | "师父"
+            | "师傅"
+            | "弟子"
+            | "徒弟"
+            | "父子"
+            | "父女"
+            | "母子"
+            | "母女"
+            | "上下级"
+            | "主从"
+            | "首领"
+            | "下属"
+    )
+}
+
+fn relationship_key_from_parts(
+    source: &str,
+    target: &str,
+    rel_type: &str,
+    attrs: &HashMap<String, serde_json::Value>,
+) -> Option<String> {
+    let source_key = normalize_entity_key(source);
+    let target_key = normalize_entity_key(target);
+    if source_key.is_empty() || target_key.is_empty() {
+        return None;
+    }
+    let rel_type_key = {
+        let key = normalize_entity_key(rel_type);
+        if key.is_empty() {
+            "related".to_string()
+        } else {
+            key
+        }
+    };
+    if is_directional_relationship(&rel_type_key, attrs) {
+        return Some(format!(
+            "relationship:directed:{}:{}",
+            source_key, target_key
+        ));
+    }
+    let (left, right) = if source_key <= target_key {
+        (source_key, target_key)
+    } else {
+        (target_key, source_key)
+    };
+    Some(format!("relationship:pair:{}:{}", left, right))
+}
+
+fn relationship_key_from_attrs(
+    name: &str,
+    attrs: &HashMap<String, serde_json::Value>,
+) -> Option<String> {
+    let source = read_attr_string(
+        attrs,
+        &[
+            "source_character",
+            "source",
+            "character_a",
+            "from_character",
+        ],
+    );
+    let target = read_attr_string(
+        attrs,
+        &["target_character", "target", "character_b", "to_character"],
+    );
+    let (source, target) = match (source, target) {
+        (Some(source), Some(target)) => (source, target),
+        _ => split_relationship_name(name)?,
+    };
+    let rel_type = read_attr_string(attrs, &["relationship_type", "type", "relation"])
+        .unwrap_or_else(|| "related".to_string());
+    relationship_key_from_parts(&source, &target, &rel_type, attrs)
+}
+
+pub fn normalize_knowledge_attributes(
+    category: &str,
+    name: &str,
+    attrs: &mut HashMap<String, serde_json::Value>,
+) {
+    if category == "character" {
+        let aliases = collect_string_values(attrs.get("aliases"))
+            .into_iter()
+            .chain(collect_string_values(attrs.get("alias")))
+            .chain(collect_string_values(attrs.get("nicknames")))
+            .chain(collect_string_values(attrs.get("also_known_as")))
+            .chain(collect_string_values(attrs.get("别名")))
+            .collect::<Vec<_>>();
+        let aliases = normalize_aliases(name, aliases);
+        attrs.insert("aliases".to_string(), serde_json::json!(aliases));
+        attrs.insert(
+            "canonical_key".to_string(),
+            serde_json::json!(normalize_entity_key(name)),
+        );
+    }
+
+    if category == "relationship" {
+        let split_name = split_relationship_name(name);
+        let source = read_attr_string(
+            attrs,
+            &[
+                "source_character",
+                "source",
+                "character_a",
+                "from_character",
+            ],
+        )
+        .or_else(|| split_name.as_ref().map(|(source, _)| source.clone()));
+        let target = read_attr_string(
+            attrs,
+            &["target_character", "target", "character_b", "to_character"],
+        )
+        .or_else(|| split_name.as_ref().map(|(_, target)| target.clone()));
+
+        if let Some(source) = source {
+            attrs
+                .entry("source_character".to_string())
+                .or_insert_with(|| serde_json::json!(source));
+        }
+        if let Some(target) = target {
+            attrs
+                .entry("target_character".to_string())
+                .or_insert_with(|| serde_json::json!(target));
+        }
+        if let Some(source) = read_attr_string(attrs, &["source_character"]) {
+            attrs.insert(
+                "source_character_key".to_string(),
+                serde_json::json!(normalize_entity_key(&source)),
+            );
+        }
+        if let Some(target) = read_attr_string(attrs, &["target_character"]) {
+            attrs.insert(
+                "target_character_key".to_string(),
+                serde_json::json!(normalize_entity_key(&target)),
+            );
+        }
+        if let Some(key) = relationship_key_from_attrs(name, attrs) {
+            attrs.insert("relationship_key".to_string(), serde_json::json!(key));
+        }
+    }
+}
+
+pub fn find_entry_for_upsert(
+    entries: &[KnowledgeEntryData],
+    name: &str,
+    category: &str,
+    attrs: &HashMap<String, serde_json::Value>,
+) -> Option<usize> {
+    if category == "relationship" {
+        if let Some(key) = relationship_key_from_attrs(name, attrs) {
+            return entries.iter().position(|entry| {
+                entry.category == "relationship"
+                    && entry
+                        .attributes
+                        .get("relationship_key")
+                        .and_then(|value| value.as_str())
+                        == Some(key.as_str())
+            });
+        }
+        return find_entry_by_name_category(entries, name, category);
+    }
+
+    if let Some(idx) = find_entry_by_name_category(entries, name, category) {
+        return Some(idx);
+    }
+    if category == "character" {
+        let incoming_keys = collect_character_identity_keys(name, attrs);
+        if !incoming_keys.is_empty() {
+            let mut matches = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.category == "character")
+                .filter(|(_, entry)| {
+                    let entry_keys =
+                        collect_character_identity_keys(&entry.name, &entry.attributes);
+                    !entry_keys.is_disjoint(&incoming_keys)
+                })
+                .map(|(idx, _)| idx)
+                .collect::<Vec<_>>();
+            matches.sort_unstable();
+            matches.dedup();
+            if matches.len() == 1 {
+                return matches.first().copied();
+            }
+        }
+    }
+    None
+}
+
 pub fn find_entry_by_name_category(
     entries: &[KnowledgeEntryData],
     name: &str,
@@ -300,6 +639,16 @@ pub fn merge_attributes(
     incoming: &HashMap<String, serde_json::Value>,
 ) {
     for (k, v) in incoming {
+        if k == "aliases" {
+            let aliases = collect_string_values(existing.get(k))
+                .into_iter()
+                .chain(collect_string_values(Some(v)))
+                .collect::<Vec<_>>();
+            let merged_aliases = normalize_aliases("", aliases);
+            existing.insert(k.clone(), serde_json::json!(merged_aliases));
+            continue;
+        }
+
         let should_insert = match existing.get(k) {
             None => true,
             Some(old_v) => {
@@ -489,10 +838,6 @@ pub async fn refine_knowledge_from_outline(
 
     // 2. 获取当前知识库内容
     let current_kb = list_knowledge_entries(project_path.clone(), None).await?;
-    let mut existing_names: HashSet<String> = HashSet::new();
-    for entry in &current_kb {
-        existing_names.insert(normalize_name(&entry.name));
-    }
     let existing_kb_text = build_detailed_kb_text(&current_kb);
 
     let categories = [
@@ -698,7 +1043,30 @@ pub async fn refine_knowledge_from_outline(
                         all_new.extend(extracted.entries);
 
                         for new_entry in all_new {
-                            if !existing_names.contains(&normalize_name(&new_entry.name)) {
+                            let mut attrs = new_entry.attributes;
+                            normalize_knowledge_attributes(cat, &new_entry.name, &mut attrs);
+                            if let Some(idx) =
+                                find_entry_for_upsert(&all_entries, &new_entry.name, cat, &attrs)
+                            {
+                                merge_attributes(&mut all_entries[idx].attributes, &attrs);
+                                if !new_entry.description.is_empty()
+                                    && new_entry.description.len()
+                                        > all_entries[idx].description.len()
+                                {
+                                    all_entries[idx].description = new_entry.description;
+                                }
+                                if all_entries[idx].first_appearance.is_empty()
+                                    && !new_entry.first_appearance.is_empty()
+                                {
+                                    all_entries[idx].first_appearance =
+                                        new_entry.first_appearance.clone();
+                                }
+                                all_entries[idx].last_updated =
+                                    Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                                sync_governance_from_attributes(&mut all_entries[idx]);
+                                enriched_count += 1;
+                                cat_enriched += 1;
+                            } else {
                                 let first_appearance = new_entry.first_appearance.clone();
                                 let recorded_at =
                                     Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -706,11 +1074,10 @@ pub async fn refine_knowledge_from_outline(
                                     cat,
                                     new_entry.name.clone(),
                                     new_entry.description,
-                                    new_entry.attributes,
+                                    attrs,
                                     &first_appearance,
                                     &recorded_at,
                                 ));
-                                existing_names.insert(normalize_name(&new_entry.name));
                                 added_count += 1;
                                 cat_added += 1;
                             }
@@ -718,13 +1085,12 @@ pub async fn refine_knowledge_from_outline(
 
                         // 处理 enriched_entries：为已有条目补全属性
                         for enriched in extracted.enriched_entries {
+                            let mut attrs = enriched.attributes;
+                            normalize_knowledge_attributes(cat, &enriched.name, &mut attrs);
                             if let Some(idx) =
-                                find_entry_by_name_category(&all_entries, &enriched.name, cat)
+                                find_entry_for_upsert(&all_entries, &enriched.name, cat, &attrs)
                             {
-                                merge_attributes(
-                                    &mut all_entries[idx].attributes,
-                                    &enriched.attributes,
-                                );
+                                merge_attributes(&mut all_entries[idx].attributes, &attrs);
                                 // 更新 description 如果新的更详细
                                 if !enriched.description.is_empty()
                                     && enriched.description.len()
@@ -734,6 +1100,7 @@ pub async fn refine_knowledge_from_outline(
                                 }
                                 all_entries[idx].last_updated =
                                     Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                                sync_governance_from_attributes(&mut all_entries[idx]);
                                 enriched_count += 1;
                                 cat_enriched += 1;
                             }
@@ -797,9 +1164,10 @@ pub async fn add_knowledge_entry(
     first_appearance: Option<String>,
 ) -> Result<KnowledgeEntryData, String> {
     let mut entries = read_all_knowledge_entries(&project_path);
-    let incoming_attrs = attributes.unwrap_or_default();
+    let mut incoming_attrs = attributes.unwrap_or_default();
+    normalize_knowledge_attributes(&category, &name, &mut incoming_attrs);
 
-    if let Some(idx) = find_entry_by_name_category(&entries, &name, &category) {
+    if let Some(idx) = find_entry_for_upsert(&entries, &name, &category, &incoming_attrs) {
         // 合并 attributes
         merge_attributes(&mut entries[idx].attributes, &incoming_attrs);
         // 仅当旧 desc 为空或新 desc 更长时覆盖
@@ -810,11 +1178,12 @@ pub async fn add_knowledge_entry(
             }
         }
         entries[idx].last_updated = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+        sync_governance_from_attributes(&mut entries[idx]);
         let result = entries[idx].clone();
         write_knowledge_entries(&project_path, &entries)?;
         Ok(result)
     } else {
-        let new_entry = KnowledgeEntryData {
+        let mut new_entry = KnowledgeEntryData {
             id: Uuid::new_v4().to_string(),
             category,
             name,
@@ -827,6 +1196,7 @@ pub async fn add_knowledge_entry(
             last_updated: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
             related_entries: vec![],
         };
+        sync_governance_from_attributes(&mut new_entry);
         entries.push(new_entry.clone());
         write_knowledge_entries(&project_path, &entries)?;
         Ok(new_entry)
@@ -861,6 +1231,7 @@ pub async fn update_knowledge_entry(
                 entry.attributes = a;
             }
             entry.last_updated = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+            sync_governance_from_attributes(entry);
 
             write_knowledge_entries(&project_path, &entries)?;
 
@@ -1165,17 +1536,18 @@ pub async fn extract_knowledge_from_chapter(
                 }
             }
 
-            if existing_names.contains(&normalize_name(&name)) {
+            normalize_knowledge_attributes("character", &name, &mut attrs);
+
+            if let Some(idx) = find_entry_for_upsert(&all_entries, &name, "character", &attrs) {
                 // 已有角色：合并属性
-                if let Some(idx) = find_entry_by_name_category(&all_entries, &name, "character") {
-                    merge_attributes(&mut all_entries[idx].attributes, &attrs);
-                    if !desc.is_empty() && desc.len() > all_entries[idx].description.len() {
-                        all_entries[idx].description = desc;
-                    }
-                    all_entries[idx].last_updated = now.clone();
-                    merged_count += 1;
-                    let _ = app.emit("kb-extract-progress", format!("🔍 补全角色属性: {}", name));
+                merge_attributes(&mut all_entries[idx].attributes, &attrs);
+                if !desc.is_empty() && desc.len() > all_entries[idx].description.len() {
+                    all_entries[idx].description = desc;
                 }
+                all_entries[idx].last_updated = now.clone();
+                sync_governance_from_attributes(&mut all_entries[idx]);
+                merged_count += 1;
+                let _ = app.emit("kb-extract-progress", format!("🔍 补全角色属性: {}", name));
             } else {
                 all_entries.push(new_candidate_knowledge_entry(
                     "character",
@@ -1221,18 +1593,18 @@ pub async fn extract_knowledge_from_chapter(
                 }
             }
 
-            if existing_names.contains(&normalize_name(&name)) {
+            normalize_knowledge_attributes("relationship", &name, &mut attrs);
+
+            if let Some(idx) = find_entry_for_upsert(&all_entries, &name, "relationship", &attrs) {
                 // 已有关系：合并属性
-                if let Some(idx) = find_entry_by_name_category(&all_entries, &name, "relationship")
-                {
-                    merge_attributes(&mut all_entries[idx].attributes, &attrs);
-                    if !desc.is_empty() && desc.len() > all_entries[idx].description.len() {
-                        all_entries[idx].description = desc;
-                    }
-                    all_entries[idx].last_updated = now.clone();
-                    merged_count += 1;
-                    let _ = app.emit("kb-extract-progress", format!("🔍 补全关系属性: {}", name));
+                merge_attributes(&mut all_entries[idx].attributes, &attrs);
+                if !desc.is_empty() && desc.len() > all_entries[idx].description.len() {
+                    all_entries[idx].description = desc;
                 }
+                all_entries[idx].last_updated = now.clone();
+                sync_governance_from_attributes(&mut all_entries[idx]);
+                merged_count += 1;
+                let _ = app.emit("kb-extract-progress", format!("🔍 补全关系属性: {}", name));
             } else {
                 // 添加 evolution 初始条目
                 attrs.insert("evolution".to_string(), serde_json::json!([{
@@ -1771,7 +2143,17 @@ pub async fn deduplicate_knowledge(project_path: String) -> Result<GenericResult
     // 按 (normalized_name, category) 分组，这样 "林尘与白离" / "林尘 - 白离" / "林尘 × 白离" 会归为一组
     let mut groups: HashMap<(String, String), Vec<KnowledgeEntryData>> = HashMap::new();
     for entry in entries {
-        let key = (normalize_name(&entry.name), entry.category.clone());
+        let identity_key = if entry.category == "relationship" {
+            entry
+                .attributes
+                .get("relationship_key")
+                .and_then(|value| value.as_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| normalize_name(&entry.name))
+        } else {
+            normalize_name(&entry.name)
+        };
+        let key = (identity_key, entry.category.clone());
         groups.entry(key).or_default().push(entry);
     }
 
@@ -1838,4 +2220,115 @@ pub async fn deduplicate_knowledge(project_path: String) -> Result<GenericResult
         data: Some(summary),
         error: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_entry(
+        category: &str,
+        name: &str,
+        attributes: HashMap<String, serde_json::Value>,
+    ) -> KnowledgeEntryData {
+        KnowledgeEntryData {
+            id: format!("{}-{}", category, name),
+            category: category.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            attributes,
+            source_refs: Vec::new(),
+            confidence: 1.0,
+            status: "confirmed".to_string(),
+            first_appearance: String::new(),
+            last_updated: String::new(),
+            related_entries: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn character_aliases_are_normalized_to_canonical_alias_table() {
+        let mut attrs = HashMap::new();
+        attrs.insert("alias".to_string(), serde_json::json!("小林, 林照"));
+        attrs.insert(
+            "nicknames".to_string(),
+            serde_json::json!(["守闸人", "小林"]),
+        );
+
+        normalize_knowledge_attributes("character", "林照", &mut attrs);
+
+        let aliases = attrs
+            .get("aliases")
+            .and_then(|value| value.as_array())
+            .expect("aliases should be written");
+        assert_eq!(
+            aliases,
+            &vec![serde_json::json!("小林"), serde_json::json!("守闸人")]
+        );
+        assert_eq!(
+            attrs.get("canonical_key"),
+            Some(&serde_json::json!(normalize_entity_key("林照")))
+        );
+    }
+
+    #[test]
+    fn character_upsert_matches_unique_alias() {
+        let mut existing_attrs = HashMap::new();
+        existing_attrs.insert("aliases".to_string(), serde_json::json!(["守闸人"]));
+        normalize_knowledge_attributes("character", "林照", &mut existing_attrs);
+        let entries = vec![test_entry("character", "林照", existing_attrs)];
+
+        let mut incoming_attrs = HashMap::new();
+        normalize_knowledge_attributes("character", "守闸人", &mut incoming_attrs);
+
+        assert_eq!(
+            find_entry_for_upsert(&entries, "守闸人", "character", &incoming_attrs),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn relationship_upsert_matches_existing_structured_key_before_name() {
+        let mut existing_attrs = HashMap::new();
+        existing_attrs.insert("source_character".to_string(), serde_json::json!("林照"));
+        existing_attrs.insert("target_character".to_string(), serde_json::json!("白霜"));
+        existing_attrs.insert("relationship_type".to_string(), serde_json::json!("friend"));
+        normalize_knowledge_attributes("relationship", "林照与白霜", &mut existing_attrs);
+        let entries = vec![test_entry("relationship", "林照与白霜", existing_attrs)];
+
+        let mut incoming_attrs = HashMap::new();
+        incoming_attrs.insert("source_character".to_string(), serde_json::json!("白霜"));
+        incoming_attrs.insert("target_character".to_string(), serde_json::json!("林照"));
+        incoming_attrs.insert("relationship_type".to_string(), serde_json::json!("friend"));
+        normalize_knowledge_attributes("relationship", "白霜 × 林照", &mut incoming_attrs);
+
+        assert_eq!(
+            find_entry_for_upsert(&entries, "白霜 × 林照", "relationship", &incoming_attrs),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn relationship_key_keeps_current_type_out_of_identity() {
+        let mut existing_attrs = HashMap::new();
+        existing_attrs.insert("source_character".to_string(), serde_json::json!("林照"));
+        existing_attrs.insert("target_character".to_string(), serde_json::json!("白霜"));
+        existing_attrs.insert("relationship_type".to_string(), serde_json::json!("rival"));
+        normalize_knowledge_attributes("relationship", "林照与白霜", &mut existing_attrs);
+        let entries = vec![test_entry("relationship", "林照与白霜", existing_attrs)];
+
+        let mut incoming_attrs = HashMap::new();
+        incoming_attrs.insert("source_character".to_string(), serde_json::json!("林照"));
+        incoming_attrs.insert("target_character".to_string(), serde_json::json!("白霜"));
+        incoming_attrs.insert(
+            "relationship_type".to_string(),
+            serde_json::json!("alliance"),
+        );
+        normalize_knowledge_attributes("relationship", "林照与白霜", &mut incoming_attrs);
+
+        assert_eq!(
+            find_entry_for_upsert(&entries, "林照与白霜", "relationship", &incoming_attrs),
+            Some(0)
+        );
+    }
 }

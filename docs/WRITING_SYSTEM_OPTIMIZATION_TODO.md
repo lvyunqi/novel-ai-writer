@@ -359,8 +359,8 @@
   - [x] `confirmed`
   - [x] `candidate`
   - [x] `conflicted`
-- [ ] 角色增加 alias 表。
-- [ ] 关系使用结构化 key，避免纯文本名称误合并。
+- [x] 角色增加 alias 表。
+- [x] 关系使用结构化 key，避免纯文本名称误合并。
 - [ ] 伏笔增加状态机：
   - [ ] `planted`
   - [ ] `hinted`
