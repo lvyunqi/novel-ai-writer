@@ -544,10 +544,14 @@ export interface AnalysisDimension {
 }
 
 export interface AnalysisConfig {
+    schema_version: number;
+    analysis_mode: AnalysisMode;
     batch_size: number;
     max_parallel_workers: number;
     analysis_dimensions: AnalysisDimension[];
 }
+
+export type AnalysisMode = 'coherent_serial' | 'fast_parallel';
 
 export interface SkillMeta {
     id: string;
@@ -602,6 +606,7 @@ export interface ImportResult {
 }
 
 export interface AnalysisProgress {
+    analysis_mode: AnalysisMode;
     total_tasks: number;
     completed_tasks: number;
     failed_tasks: number;
@@ -696,13 +701,14 @@ export async function startSkillAnalysis(
     batchSize?: number,
     maxWorkers?: number,
     dimensions?: string[],
+    analysisMode?: AnalysisMode,
     contextLength?: number,
     proxyEnabled?: boolean,
     proxyUrl?: string,
     maxTokens?: number
 ): Promise<GenericResult> {
     try {
-        return await invoke<GenericResult>('start_skill_analysis', { skillId, novelId, batchSize, maxWorkers, dimensions, endpoint, apiKey, model, contextLength, proxyEnabled, proxyUrl, maxTokens });
+        return await invoke<GenericResult>('start_skill_analysis', { skillId, novelId, batchSize, maxWorkers, dimensions, analysisMode, endpoint, apiKey, model, contextLength, proxyEnabled, proxyUrl, maxTokens });
     } catch (error) {
         return { success: false, error: String(error) };
     }
@@ -735,7 +741,7 @@ export async function getAnalysisProgress(skillId: string): Promise<AnalysisProg
     try {
         return await invoke<AnalysisProgress>('get_analysis_progress', { skillId });
     } catch (error) {
-        return { total_tasks: 0, completed_tasks: 0, failed_tasks: 0, current_workers: [], discovered_techniques: 0, latest_technique: '', phase: 'idle', phase_detail: '' };
+        return { analysis_mode: 'coherent_serial', total_tasks: 0, completed_tasks: 0, failed_tasks: 0, current_workers: [], discovered_techniques: 0, latest_technique: '', phase: 'idle', phase_detail: '' };
     }
 }
 

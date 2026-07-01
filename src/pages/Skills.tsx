@@ -14,7 +14,7 @@ import {
     listSkills, getSkill, createSkill, deleteSkill,
     importNovelToSkill, startSkillAnalysis, getAnalysisProgress, cancelSkillAnalysis,
     listSkillKBEntries, deleteSkillKBEntry, previewNovelChapters, queryModelContext,
-    type SkillMeta, type SkillKBEntry, type AnalysisProgress, type ImportResult, type ModelContextInfo
+    type SkillMeta, type SkillKBEntry, type AnalysisProgress, type ImportResult, type ModelContextInfo, type AnalysisMode
 } from '../lib/api';
 
 // Dimension metadata
@@ -33,6 +33,11 @@ const DIMENSIONS = [
 
 const dimNameMap: Record<string, string> = {};
 DIMENSIONS.forEach(d => { dimNameMap[d.id] = d.name; });
+
+const analysisModeLabel: Record<AnalysisMode, string> = {
+    coherent_serial: '连贯读文',
+    fast_parallel: '快速并行',
+};
 
 type SkillView = 'list' | 'detail' | 'import' | 'analysis';
 
@@ -61,8 +66,9 @@ export function Skills() {
     const [importAuthor, setImportAuthor] = useState('');
     const [importPattern, setImportPattern] = useState('');
     const [importResult, setImportResult] = useState<ImportResult | null>(null);
-    const [importBatchSize, setImportBatchSize] = useState(15);
-    const [importWorkers, setImportWorkers] = useState(3);
+    const [importAnalysisMode, setImportAnalysisMode] = useState<AnalysisMode>('coherent_serial');
+    const [importBatchSize, setImportBatchSize] = useState(1);
+    const [importWorkers, setImportWorkers] = useState(1);
     const [importDimensions, setImportDimensions] = useState<string[]>(DIMENSIONS.map(d => d.id));
     const [importing, setImporting] = useState(false);
     const [previewData, setPreviewData] = useState<Record<string, unknown> | null>(null);
@@ -201,7 +207,10 @@ export function Skills() {
         const result = await startSkillAnalysis(
             selectedSkillId, importResult.novel_id,
             fallbackEndpoint, llmApiKey, effectiveModel,
-            importBatchSize, importWorkers, importDimensions,
+            importAnalysisMode === 'coherent_serial' ? 1 : importBatchSize,
+            importAnalysisMode === 'coherent_serial' ? 1 : importWorkers,
+            importDimensions,
+            importAnalysisMode,
             modelContext?.context,
             llmProxyEnabled,
             llmProxyUrl,
@@ -231,7 +240,7 @@ export function Skills() {
         const result = await startSkillAnalysis(
             selectedSkillId, novelId,
             fallbackEndpoint, llmApiKey, effectiveModel,
-            undefined, undefined, undefined, undefined,
+            undefined, undefined, undefined, undefined, undefined,
             llmProxyEnabled,
             llmProxyUrl,
             normalizeMaxTokens(llmMaxTokens)
@@ -287,12 +296,15 @@ export function Skills() {
     // Helper: estimate batch count based on model context
     const estimateBatchCount = () => {
         if (!importResult) return 0;
-        if (!previewData) return Math.ceil(importResult.total_chapters / importBatchSize);
+        const effectiveBatchSize = importAnalysisMode === 'coherent_serial' ? 1 : importBatchSize;
+        if (!previewData) return Math.ceil(importResult.total_chapters / effectiveBatchSize);
         const totalChars = (previewData as Record<string, unknown>).total_chars as number || 0;
         const avgCharsPerChapter = importResult.total_chapters > 0 ? totalChars / importResult.total_chapters : 3000;
         const budget = modelContext ? calcBatchCharBudget(modelContext.context) : 60000;
         // Estimate how many chapters fit per batch
-        const chaptersPerBatch = Math.max(1, Math.min(importBatchSize, Math.floor(budget / avgCharsPerChapter)));
+        const chaptersPerBatch = importAnalysisMode === 'coherent_serial'
+            ? 1
+            : Math.max(1, Math.min(effectiveBatchSize, Math.floor(budget / avgCharsPerChapter)));
         return Math.ceil(importResult.total_chapters / chaptersPerBatch);
     };
 
@@ -875,27 +887,69 @@ export function Skills() {
                         </div>
 
                         <div>
+                            <label className="text-sm text-muted-foreground mb-2 block">分析模式</label>
+                            <div className="grid grid-cols-2 gap-2">
+                                {(['coherent_serial', 'fast_parallel'] as AnalysisMode[]).map(mode => (
+                                    <button
+                                        key={mode}
+                                        type="button"
+                                        onClick={() => {
+                                            setImportAnalysisMode(mode);
+                                            if (mode === 'coherent_serial') {
+                                                setImportBatchSize(1);
+                                                setImportWorkers(1);
+                                            } else {
+                                                setImportBatchSize(prev => Math.max(prev, 15));
+                                                setImportWorkers(prev => Math.max(prev, 3));
+                                            }
+                                        }}
+                                        className={`text-left rounded-lg border px-3 py-2 transition-colors ${
+                                            importAnalysisMode === mode
+                                                ? 'border-primary/50 bg-primary/10 text-primary'
+                                                : 'border-border/30 hover:bg-muted/40'
+                                        }`}
+                                    >
+                                        <div className="text-sm font-medium">{analysisModeLabel[mode]}</div>
+                                        <div className="text-xs text-muted-foreground mt-1">
+                                            {mode === 'coherent_serial'
+                                                ? '默认逐章串行，保留全书连续性'
+                                                : '高级旧流程，多批次并行提速'}
+                                        </div>
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+
+                        <div>
                             <label className="text-sm text-muted-foreground mb-2 block">每批章节数</label>
                             <div className="flex items-center gap-3">
                                 <input
-                                    type="range" min={5} max={30} value={importBatchSize}
+                                    type="range" min={importAnalysisMode === 'coherent_serial' ? 1 : 5} max={30} value={importAnalysisMode === 'coherent_serial' ? 1 : importBatchSize}
                                     onChange={e => setImportBatchSize(Number(e.target.value))}
+                                    disabled={importAnalysisMode === 'coherent_serial'}
                                     className="flex-1"
                                 />
-                                <span className="text-sm font-mono w-8 text-right">{importBatchSize}</span>
+                                <span className="text-sm font-mono w-8 text-right">{importAnalysisMode === 'coherent_serial' ? 1 : importBatchSize}</span>
                             </div>
+                            {importAnalysisMode === 'coherent_serial' && (
+                                <p className="text-xs text-muted-foreground mt-1">连贯读文固定每次 1 章，便于后续接入滚动记忆。</p>
+                            )}
                         </div>
 
                         <div>
                             <label className="text-sm text-muted-foreground mb-2 block">并行Worker数</label>
                             <div className="flex items-center gap-3">
                                 <input
-                                    type="range" min={1} max={5} value={importWorkers}
+                                    type="range" min={1} max={5} value={importAnalysisMode === 'coherent_serial' ? 1 : importWorkers}
                                     onChange={e => setImportWorkers(Number(e.target.value))}
+                                    disabled={importAnalysisMode === 'coherent_serial'}
                                     className="flex-1"
                                 />
-                                <span className="text-sm font-mono w-8 text-right">{importWorkers}</span>
+                                <span className="text-sm font-mono w-8 text-right">{importAnalysisMode === 'coherent_serial' ? 1 : importWorkers}</span>
                             </div>
+                            {importAnalysisMode === 'coherent_serial' && (
+                                <p className="text-xs text-muted-foreground mt-1">连贯读文固定单 Agent 串行执行；快速并行仍可手动调高。</p>
+                            )}
                         </div>
 
                         <div>
@@ -1043,6 +1097,14 @@ export function Skills() {
                                 {p.phase_detail}
                             </div>
                         )}
+
+                        {/* Progress bar */}
+                        <div className="glass-panel border border-border/30 rounded-lg px-4 py-3">
+                            <div className="text-xs text-muted-foreground">分析模式</div>
+                            <div className="text-sm font-medium mt-1">
+                                {analysisModeLabel[p?.analysis_mode || 'coherent_serial']}
+                            </div>
+                        </div>
 
                         {/* Progress bar */}
                         <div>

@@ -14,14 +14,14 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added P5 skill analysis mode plumbing: skill meta now records schema version and `analysis_mode`, default analysis is coherent serial with one chapter/worker, fast parallel remains an advanced frontend option, progress reports the active mode, and cancellation explains cached resume behavior.
 - Added StateDelta sync tracking and rollback: confirmed writes now record a chapter content hash, the writing page warns on stale state, and users can re-extract or rollback per-chapter knowledge/state/summary artifacts.
 - Added a chapter-level generation lock to `agent_write` so multiple windows cannot generate the same project/volume/chapter at once, and added lock regression coverage for both generation and StateDelta confirmation.
 - Added deterministic write-after summaries for confirmed StateDelta changes, upserting a Tier 1 chapter status brief that ContextPackV2 can read without another model call.
 - Extended confirmed StateDelta write-in to character state snapshots and added an agent-context regression test proving the next chapter context pack reads the newly written latest state.
-- Added the StateDelta confirmation/write path: Tauri `apply_state_delta`, frontend candidate selection and write button, backend revalidation, blocked-candidate refusal, alias merge, main-timeline append, source/evidence history, and removal of the old direct model extraction from manual save.
 
 ## Next Step
-- Start P5 skill coherent reading refactor: add analysis mode plumbing while preserving fast parallel as an advanced option.
+- Implement Stage 0 chapter boundary table and confirmed boundary cache for skill analysis.
 
 ## Verification Baseline
 - `cargo test state_delta` passed for StateDelta rollback/resync support: 14 tests.

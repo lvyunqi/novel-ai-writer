@@ -1,18 +1,21 @@
-use std::collections::{HashMap, VecDeque};
+use chrono::Local;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 use tokio::sync::Mutex;
 use uuid::Uuid;
-use chrono::Local;
-use futures_util::StreamExt;
 
 use tauri::Manager;
 
 use super::common::GenericResult;
-use super::llm_shared::{build_chat_completion_body, build_http_client, normalize_chat_url, LlmProxyConfig, DEFAULT_LLM_MAX_TOKENS};
+use super::llm_shared::{
+    build_chat_completion_body, build_http_client, normalize_chat_url, LlmProxyConfig,
+    DEFAULT_LLM_MAX_TOKENS,
+};
 
 // ============================================================
 // Data Models
@@ -44,6 +47,10 @@ pub struct SourceNovel {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct AnalysisConfig {
+    #[serde(default = "default_analysis_schema_version")]
+    pub schema_version: u32,
+    #[serde(default = "default_analysis_mode")]
+    pub analysis_mode: String,
     pub batch_size: usize,
     pub max_parallel_workers: usize,
     pub analysis_dimensions: Vec<AnalysisDimension>,
@@ -52,10 +59,30 @@ pub struct AnalysisConfig {
 impl Default for AnalysisConfig {
     fn default() -> Self {
         Self {
-            batch_size: 15,
-            max_parallel_workers: 3,
+            schema_version: default_analysis_schema_version(),
+            analysis_mode: default_analysis_mode(),
+            batch_size: 1,
+            max_parallel_workers: 1,
             analysis_dimensions: default_dimensions(),
         }
+    }
+}
+
+const ANALYSIS_MODE_COHERENT_SERIAL: &str = "coherent_serial";
+const ANALYSIS_MODE_FAST_PARALLEL: &str = "fast_parallel";
+
+fn default_analysis_schema_version() -> u32 {
+    2
+}
+
+fn default_analysis_mode() -> String {
+    ANALYSIS_MODE_COHERENT_SERIAL.into()
+}
+
+fn normalize_analysis_mode(mode: Option<&str>) -> String {
+    match mode.unwrap_or(ANALYSIS_MODE_COHERENT_SERIAL).trim() {
+        ANALYSIS_MODE_FAST_PARALLEL => ANALYSIS_MODE_FAST_PARALLEL.into(),
+        _ => ANALYSIS_MODE_COHERENT_SERIAL.into(),
     }
 }
 
@@ -138,6 +165,7 @@ pub struct ImportResult {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct AnalysisProgress {
+    pub analysis_mode: String,
     pub total_tasks: usize,
     pub completed_tasks: usize,
     pub failed_tasks: usize,
@@ -155,8 +183,8 @@ pub struct WorkerStatus {
     pub batch_range: String,
     pub status: String, // "idle" | "analyzing" | "retrying" | "done" | "error"
     pub generated_chars: usize, // streaming output char count
-    pub retry_count: usize,     // current retry attempt (0 = first try)
-    pub error_message: String,  // last error message (empty if no error)
+    pub retry_count: usize, // current retry attempt (0 = first try)
+    pub error_message: String, // last error message (empty if no error)
 }
 
 struct AnalysisState {
@@ -199,7 +227,9 @@ struct ExtractedPattern {
 // ============================================================
 
 fn get_skills_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let data_dir = app.path().app_data_dir()
+    let data_dir = app
+        .path()
+        .app_data_dir()
         .map_err(|e| format!("无法获取 app data 目录: {}", e))?;
     let skills_dir = data_dir.join("skills");
     Ok(skills_dir)
@@ -211,22 +241,50 @@ fn get_skill_dir(app: &tauri::AppHandle, skill_id: &str) -> Result<PathBuf, Stri
 
 fn read_skill_meta(skill_dir: &Path) -> Result<SkillMeta, String> {
     let path = skill_dir.join("skill.yaml");
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| format!("读取技能元数据失败: {}", e))?;
-    serde_yaml::from_str(&content)
-        .map_err(|e| format!("解析技能元数据失败: {}", e))
+    let content =
+        std::fs::read_to_string(&path).map_err(|e| format!("读取技能元数据失败: {}", e))?;
+    let mut meta: SkillMeta =
+        serde_yaml::from_str(&content).map_err(|e| format!("解析技能元数据失败: {}", e))?;
+    normalize_skill_meta_analysis_config(&mut meta);
+    Ok(meta)
 }
 
 fn write_skill_meta(skill_dir: &Path, meta: &SkillMeta) -> Result<(), String> {
     let path = skill_dir.join("skill.yaml");
-    let content = serde_yaml::to_string(meta)
-        .map_err(|e| format!("序列化技能元数据失败: {}", e))?;
-    std::fs::write(&path, content)
-        .map_err(|e| format!("写入技能元数据失败: {}", e))
+    let content =
+        serde_yaml::to_string(meta).map_err(|e| format!("序列化技能元数据失败: {}", e))?;
+    std::fs::write(&path, content).map_err(|e| format!("写入技能元数据失败: {}", e))
+}
+
+fn normalize_skill_meta_analysis_config(meta: &mut SkillMeta) {
+    meta.analysis_config.schema_version = default_analysis_schema_version();
+    meta.analysis_config.analysis_mode =
+        normalize_analysis_mode(Some(&meta.analysis_config.analysis_mode));
+    if meta.analysis_config.analysis_dimensions.is_empty() {
+        meta.analysis_config.analysis_dimensions = default_dimensions();
+    }
+    if meta.analysis_config.batch_size == 0 {
+        meta.analysis_config.batch_size =
+            if meta.analysis_config.analysis_mode == ANALYSIS_MODE_FAST_PARALLEL {
+                15
+            } else {
+                1
+            };
+    }
+    if meta.analysis_config.max_parallel_workers == 0 {
+        meta.analysis_config.max_parallel_workers =
+            if meta.analysis_config.analysis_mode == ANALYSIS_MODE_FAST_PARALLEL {
+                3
+            } else {
+                1
+            };
+    }
 }
 
 fn read_skill_kb(skill_dir: &Path, category: &str) -> Vec<SkillKBEntry> {
-    let path = skill_dir.join("knowledge").join(format!("{}.yaml", category));
+    let path = skill_dir
+        .join("knowledge")
+        .join(format!("{}.yaml", category));
     if !path.exists() {
         return Vec::new();
     }
@@ -237,15 +295,16 @@ fn read_skill_kb(skill_dir: &Path, category: &str) -> Vec<SkillKBEntry> {
     serde_yaml::from_str(&content).unwrap_or_default()
 }
 
-fn write_skill_kb(skill_dir: &Path, category: &str, entries: &[SkillKBEntry]) -> Result<(), String> {
+fn write_skill_kb(
+    skill_dir: &Path,
+    category: &str,
+    entries: &[SkillKBEntry],
+) -> Result<(), String> {
     let kb_dir = skill_dir.join("knowledge");
-    std::fs::create_dir_all(&kb_dir)
-        .map_err(|e| format!("创建knowledge目录失败: {}", e))?;
+    std::fs::create_dir_all(&kb_dir).map_err(|e| format!("创建knowledge目录失败: {}", e))?;
     let path = kb_dir.join(format!("{}.yaml", category));
-    let content = serde_yaml::to_string(entries)
-        .map_err(|e| format!("序列化KB失败: {}", e))?;
-    std::fs::write(&path, content)
-        .map_err(|e| format!("写入KB失败: {}", e))
+    let content = serde_yaml::to_string(entries).map_err(|e| format!("序列化KB失败: {}", e))?;
+    std::fs::write(&path, content).map_err(|e| format!("写入KB失败: {}", e))
 }
 
 fn read_skill_indexes(skill_dir: &Path) -> Vec<SkillIndex> {
@@ -262,10 +321,8 @@ fn read_skill_indexes(skill_dir: &Path) -> Vec<SkillIndex> {
 
 fn write_skill_indexes(skill_dir: &Path, indexes: &[SkillIndex]) -> Result<(), String> {
     let path = skill_dir.join("indexes.yaml");
-    let content = serde_yaml::to_string(indexes)
-        .map_err(|e| format!("序列化索引失败: {}", e))?;
-    std::fs::write(&path, content)
-        .map_err(|e| format!("写入索引失败: {}", e))
+    let content = serde_yaml::to_string(indexes).map_err(|e| format!("序列化索引失败: {}", e))?;
+    std::fs::write(&path, content).map_err(|e| format!("写入索引失败: {}", e))
 }
 
 fn read_skill_summary(skill_dir: &Path) -> SkillSummary {
@@ -282,10 +339,8 @@ fn read_skill_summary(skill_dir: &Path) -> SkillSummary {
 
 fn write_skill_summary(skill_dir: &Path, summary: &SkillSummary) -> Result<(), String> {
     let path = skill_dir.join("summary.yaml");
-    let content = serde_yaml::to_string(summary)
-        .map_err(|e| format!("序列化总结失败: {}", e))?;
-    std::fs::write(&path, content)
-        .map_err(|e| format!("写入总结失败: {}", e))
+    let content = serde_yaml::to_string(summary).map_err(|e| format!("序列化总结失败: {}", e))?;
+    std::fs::write(&path, content).map_err(|e| format!("写入总结失败: {}", e))
 }
 
 /// Read all KB entries across all dimension categories for a skill
@@ -708,19 +763,25 @@ const PROMPT_SYNTHESIS: &str = r#"你是一位专业的文学评论家。以下�
 
 /// Build a unified prompt that asks the LLM to analyze ALL selected dimensions in one call.
 fn build_unified_analysis_prompt(dimensions: &[AnalysisDimension]) -> String {
-    let dim_descriptions: Vec<String> = dimensions.iter().enumerate().map(|(i, d)| {
-        // Extract the focus points from the original prompt template
-        let focus = d.prompt_template
-            .lines()
-            .skip_while(|l| !l.contains("重点关注"))
-            .skip(1)
-            .take_while(|l| !l.contains("请输出"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!("{}. **{}** (id: `{}`)\n{}", i + 1, d.name, d.id, focus)
-    }).collect();
+    let dim_descriptions: Vec<String> = dimensions
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            // Extract the focus points from the original prompt template
+            let focus = d
+                .prompt_template
+                .lines()
+                .skip_while(|l| !l.contains("重点关注"))
+                .skip(1)
+                .take_while(|l| !l.contains("请输出"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("{}. **{}** (id: `{}`)\n{}", i + 1, d.name, d.id, focus)
+        })
+        .collect();
 
-    format!(r#"你是一位专业的文学评论家和写作技巧研究者。请全面分析以下小说章节，同时从以下所有维度提取写作技巧和模式。
+    format!(
+        r#"你是一位专业的文学评论家和写作技巧研究者。请全面分析以下小说章节，同时从以下所有维度提取写作技巧和模式。
 
 ## 分析维度
 
@@ -759,7 +820,8 @@ fn build_unified_analysis_prompt(dimensions: &[AnalysisDimension]) -> String {
 - 不同维度的分析结果应互不重叠
 - 如果某个维度在当前章节中没有明显特征，该维度可以返回空数组
 - 重质量轻数量，宁可少提取也不要凑数"#,
-        dim_descriptions.join("\n\n"))
+        dim_descriptions.join("\n\n")
+    )
 }
 
 const PROMPT_STYLE_SUMMARY: &str = r#"你是一位专业的文学评论家。根据以下从一部小说中提取的写作技巧分析，生成一份整体风格概述。
@@ -781,32 +843,40 @@ fn parse_patterns_from_json(dim_data: &serde_json::Value) -> Vec<ExtractedPatter
         Some(a) => a,
         None => return Vec::new(),
     };
-    arr.iter().filter_map(|p| {
-        let name = p["name"].as_str().unwrap_or("").to_string();
-        if name.is_empty() { return None; }
-        let mut exemplary = Vec::new();
-        if let Some(passages) = p["exemplary_passages"].as_array() {
-            for ep in passages {
-                exemplary.push(ExemplaryPassage {
-                    text: ep["text"].as_str().unwrap_or("").to_string(),
-                    chapter: ep["chapter"].as_u64().unwrap_or(0) as usize,
-                    context: ep["context"].as_str().unwrap_or("").to_string(),
-                    technique_notes: ep["technique_notes"].as_str().unwrap_or("").to_string(),
-                });
+    arr.iter()
+        .filter_map(|p| {
+            let name = p["name"].as_str().unwrap_or("").to_string();
+            if name.is_empty() {
+                return None;
             }
-        }
-        Some(ExtractedPattern {
-            name,
-            description: p["description"].as_str().unwrap_or("").to_string(),
-            exemplary_passages: exemplary,
-            frequency: p["frequency"].as_str().unwrap_or("中").to_string(),
-            applicable_scenes: p["applicable_scenes"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                .unwrap_or_default(),
-            quality_score: p["quality_score"].as_f64().unwrap_or(0.5),
+            let mut exemplary = Vec::new();
+            if let Some(passages) = p["exemplary_passages"].as_array() {
+                for ep in passages {
+                    exemplary.push(ExemplaryPassage {
+                        text: ep["text"].as_str().unwrap_or("").to_string(),
+                        chapter: ep["chapter"].as_u64().unwrap_or(0) as usize,
+                        context: ep["context"].as_str().unwrap_or("").to_string(),
+                        technique_notes: ep["technique_notes"].as_str().unwrap_or("").to_string(),
+                    });
+                }
+            }
+            Some(ExtractedPattern {
+                name,
+                description: p["description"].as_str().unwrap_or("").to_string(),
+                exemplary_passages: exemplary,
+                frequency: p["frequency"].as_str().unwrap_or("中").to_string(),
+                applicable_scenes: p["applicable_scenes"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                quality_score: p["quality_score"].as_f64().unwrap_or(0.5),
+            })
         })
-    }).collect()
+        .collect()
 }
 
 // ============================================================
@@ -814,9 +884,11 @@ fn parse_patterns_from_json(dim_data: &serde_json::Value) -> Vec<ExtractedPatter
 // ============================================================
 
 use std::sync::OnceLock;
-static ANALYSIS_STATES: OnceLock<tokio::sync::Mutex<HashMap<String, Arc<Mutex<AnalysisState>>>>> = OnceLock::new();
+static ANALYSIS_STATES: OnceLock<tokio::sync::Mutex<HashMap<String, Arc<Mutex<AnalysisState>>>>> =
+    OnceLock::new();
 
-fn get_analysis_states() -> &'static tokio::sync::Mutex<HashMap<String, Arc<Mutex<AnalysisState>>>> {
+fn get_analysis_states() -> &'static tokio::sync::Mutex<HashMap<String, Arc<Mutex<AnalysisState>>>>
+{
     ANALYSIS_STATES.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
 }
 
@@ -831,8 +903,7 @@ pub async fn list_skills(app: tauri::AppHandle) -> Result<Vec<SkillMeta>, String
         return Ok(Vec::new());
     }
     let mut skills = Vec::new();
-    let entries = std::fs::read_dir(&skills_dir)
-        .map_err(|e| format!("读取技能目录失败: {}", e))?;
+    let entries = std::fs::read_dir(&skills_dir).map_err(|e| format!("读取技能目录失败: {}", e))?;
     for entry in entries.flatten() {
         if entry.path().is_dir() {
             if let Ok(meta) = read_skill_meta(&entry.path()) {
@@ -860,8 +931,7 @@ pub async fn create_skill(
     let id = Uuid::new_v4().to_string();
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let skill_dir = get_skill_dir(&app, &id)?;
-    std::fs::create_dir_all(&skill_dir)
-        .map_err(|e| format!("创建技能目录失败: {}", e))?;
+    std::fs::create_dir_all(&skill_dir).map_err(|e| format!("创建技能目录失败: {}", e))?;
     std::fs::create_dir_all(skill_dir.join("knowledge"))
         .map_err(|e| format!("创建知识目录失败: {}", e))?;
     std::fs::create_dir_all(skill_dir.join("novels"))
@@ -894,22 +964,34 @@ pub async fn update_skill(
 ) -> Result<SkillMeta, String> {
     let skill_dir = get_skill_dir(&app, &skill_id)?;
     let mut meta = read_skill_meta(&skill_dir)?;
-    if let Some(n) = name { meta.name = n; }
-    if let Some(d) = description { meta.description = d; }
-    if let Some(t) = tags { meta.tags = t; }
+    if let Some(n) = name {
+        meta.name = n;
+    }
+    if let Some(d) = description {
+        meta.description = d;
+    }
+    if let Some(t) = tags {
+        meta.tags = t;
+    }
     meta.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     write_skill_meta(&skill_dir, &meta)?;
     Ok(meta)
 }
 
 #[tauri::command]
-pub async fn delete_skill(app: tauri::AppHandle, skill_id: String) -> Result<GenericResult, String> {
+pub async fn delete_skill(
+    app: tauri::AppHandle,
+    skill_id: String,
+) -> Result<GenericResult, String> {
     let skill_dir = get_skill_dir(&app, &skill_id)?;
     if skill_dir.exists() {
-        std::fs::remove_dir_all(&skill_dir)
-            .map_err(|e| format!("删除技能失败: {}", e))?;
+        std::fs::remove_dir_all(&skill_dir).map_err(|e| format!("删除技能失败: {}", e))?;
     }
-    Ok(GenericResult { success: true, data: None, error: None })
+    Ok(GenericResult {
+        success: true,
+        data: None,
+        error: None,
+    })
 }
 
 // ============================================================
@@ -948,24 +1030,30 @@ fn chapter_candidate_patterns() -> Vec<(&'static str, regex::Regex)> {
         // ---- Bare numeric: "001.", "1.", "001 ", standalone number lines ----
         ("数字章节", r"(?m)^\s*\d{1,4}[.、]\s*\S[^\n]*".to_string()),
         // ---- "卷X 章X" combo ----
-        ("卷X章X", format!(r"(?m)^\s*卷{cn_num}\s+第?{cn_num}章[^\n]*")),
+        (
+            "卷X章X",
+            format!(r"(?m)^\s*卷{cn_num}\s+第?{cn_num}章[^\n]*"),
+        ),
         // ---- "正文 第X章" (some sites prepend 正文) ----
         ("正文第X章", format!(r"(?m)^\s*正文\s+第{cn_num}章[^\n]*")),
         // ---- "引子/楔子/序章/序/尾声/番外" as standalone section headers ----
-        ("特殊章节", r"(?m)^\s*(引子|楔子|序章|序幕|序言|尾声|番外|终章|后记|前言|楔|序)[^\n]*".to_string()),
+        (
+            "特殊章节",
+            r"(?m)^\s*(引子|楔子|序章|序幕|序言|尾声|番外|终章|后记|前言|楔|序)[^\n]*".to_string(),
+        ),
     ];
 
-    patterns.into_iter()
-        .filter_map(|(name, pat)| {
-            regex::Regex::new(&pat).ok().map(|re| (name, re))
-        })
+    patterns
+        .into_iter()
+        .filter_map(|(name, pat)| regex::Regex::new(&pat).ok().map(|re| (name, re)))
         .collect()
 }
 
 /// Split text using a regex. Captures the whole line containing the match as title.
 fn split_by_regex(text: &str, re: &regex::Regex) -> Vec<(String, String)> {
     // Find all match positions; for each match, expand to the full line for the title
-    let matches: Vec<(usize, String)> = re.find_iter(text)
+    let matches: Vec<(usize, String)> = re
+        .find_iter(text)
         .map(|m| {
             let title = m.as_str().trim().to_string();
             // Use the start of the line (start of match after trimming is fine)
@@ -1048,9 +1136,7 @@ fn auto_split_chapters(text: &str) -> Vec<(String, String)> {
     }
 
     match best {
-        Some((_, chapters, _)) => {
-            chapters
-        }
+        Some((_, chapters, _)) => chapters,
         None => {
             // Last resort: try splitting by blank-line separated blocks if they look like chapters
             // Or just return the whole text
@@ -1070,8 +1156,7 @@ pub async fn preview_novel_chapters(
     chapter_pattern: Option<String>,
 ) -> Result<serde_json::Value, String> {
     // Read with encoding detection
-    let bytes = std::fs::read(&file_path)
-        .map_err(|e| format!("读取文件失败: {}", e))?;
+    let bytes = std::fs::read(&file_path).map_err(|e| format!("读取文件失败: {}", e))?;
 
     let raw = match String::from_utf8(bytes.clone()) {
         Ok(s) => s,
@@ -1093,7 +1178,15 @@ pub async fn preview_novel_chapters(
     let has_crlf = raw.contains("\r\n");
     let has_cr_only = !has_crlf && raw.contains('\r');
     let has_lf = raw.contains('\n');
-    let line_ending = if has_crlf { "CRLF (\\r\\n)" } else if has_cr_only { "CR only (\\r)" } else if has_lf { "LF (\\n)" } else { "No line breaks found!" };
+    let line_ending = if has_crlf {
+        "CRLF (\\r\\n)"
+    } else if has_cr_only {
+        "CR only (\\r)"
+    } else if has_lf {
+        "LF (\\n)"
+    } else {
+        "No line breaks found!"
+    };
 
     let line_count = raw.lines().count();
 
@@ -1102,7 +1195,11 @@ pub async fn preview_novel_chapters(
 
     if let Some(ref custom) = chapter_pattern {
         if let Ok(re) = regex::Regex::new(custom) {
-            let matches: Vec<String> = re.find_iter(&raw).take(5).map(|m| m.as_str().trim().to_string()).collect();
+            let matches: Vec<String> = re
+                .find_iter(&raw)
+                .take(5)
+                .map(|m| m.as_str().trim().to_string())
+                .collect();
             let count = re.find_iter(&raw).count();
             pattern_results.push(serde_json::json!({
                 "pattern": custom,
@@ -1115,7 +1212,11 @@ pub async fn preview_novel_chapters(
 
     for (name, re) in chapter_candidate_patterns() {
         let count = re.find_iter(&raw).count();
-        let first_5: Vec<String> = re.find_iter(&raw).take(5).map(|m| m.as_str().trim().to_string()).collect();
+        let first_5: Vec<String> = re
+            .find_iter(&raw)
+            .take(5)
+            .map(|m| m.as_str().trim().to_string())
+            .collect();
         pattern_results.push(serde_json::json!({
             "pattern": re.as_str(),
             "name": name,
@@ -1152,13 +1253,11 @@ pub async fn import_novel_to_skill(
     let novel_id = Uuid::new_v4().to_string();
     let novel_dir = skill_dir.join("novels").join(&novel_id);
     let chapters_dir = novel_dir.join("chapters");
-    std::fs::create_dir_all(&chapters_dir)
-        .map_err(|e| format!("创建小说目录失败: {}", e))?;
+    std::fs::create_dir_all(&chapters_dir).map_err(|e| format!("创建小说目录失败: {}", e))?;
 
     // Read the whole txt file, with encoding detection for GBK/GB2312/etc.
     let raw = {
-        let bytes = std::fs::read(&file_path)
-            .map_err(|e| format!("读取文件失败: {}", e))?;
+        let bytes = std::fs::read(&file_path).map_err(|e| format!("读取文件失败: {}", e))?;
         match String::from_utf8(bytes.clone()) {
             Ok(s) => s,
             Err(_) => {
@@ -1173,8 +1272,7 @@ pub async fn import_novel_to_skill(
     // Chapter splitting: use user pattern or auto-detect
     let chapters: Vec<(String, String)> = if let Some(ref custom) = chapter_pattern {
         // User-provided custom regex
-        let re = regex::Regex::new(custom)
-            .map_err(|e| format!("章节正则无效: {}", e))?;
+        let re = regex::Regex::new(custom).map_err(|e| format!("章节正则无效: {}", e))?;
         split_by_regex(&raw, &re)
     } else {
         // Auto-detect: try multiple common patterns, pick the one that gives best results
@@ -1201,8 +1299,8 @@ pub async fn import_novel_to_skill(
         imported_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
     };
     let novel_meta_path = novel_dir.join("meta.yaml");
-    let novel_yaml = serde_yaml::to_string(&novel)
-        .map_err(|e| format!("序列化小说元数据失败: {}", e))?;
+    let novel_yaml =
+        serde_yaml::to_string(&novel).map_err(|e| format!("序列化小说元数据失败: {}", e))?;
     std::fs::write(&novel_meta_path, novel_yaml)
         .map_err(|e| format!("写入小说元数据失败: {}", e))?;
 
@@ -1227,9 +1325,12 @@ pub async fn import_novel_to_skill(
 // ============================================================
 
 /// Cached models.dev data (provider -> model -> context)
-static MODELS_DEV_CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>> = std::sync::OnceLock::new();
+static MODELS_DEV_CACHE: std::sync::OnceLock<
+    tokio::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>,
+> = std::sync::OnceLock::new();
 
-fn models_dev_mutex() -> &'static tokio::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>> {
+fn models_dev_mutex() -> &'static tokio::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>
+{
     MODELS_DEV_CACHE.get_or_init(|| tokio::sync::Mutex::new(None))
 }
 
@@ -1283,8 +1384,14 @@ pub async fn query_model_context(
                 // Match: "gpt-4o" in "openai/gpt-4o", or "claude-sonnet-4-20250514" contains "claude-sonnet-4"
                 if mid_lower.contains(&model_lower)
                     || model_lower.contains(&mid_lower)
-                    || mid_lower.split('/').last().map_or(false, |s| s == model_lower)
-                    || mid_lower.split('/').last().map_or(false, |s| model_lower.contains(s))
+                    || mid_lower
+                        .split('/')
+                        .last()
+                        .map_or(false, |s| s == model_lower)
+                    || mid_lower
+                        .split('/')
+                        .last()
+                        .map_or(false, |s| model_lower.contains(s))
                 {
                     return Ok(build_model_info(provider_id, mid, mdata));
                 }
@@ -1296,9 +1403,18 @@ pub async fn query_model_context(
 }
 
 fn build_model_info(provider: &str, model_id: &str, data: &serde_json::Value) -> serde_json::Value {
-    let context = data.pointer("/limit/context").and_then(|v| v.as_u64()).unwrap_or(0);
-    let output = data.pointer("/limit/output").and_then(|v| v.as_u64()).unwrap_or(0);
-    let name = data.get("name").and_then(|v| v.as_str()).unwrap_or(model_id);
+    let context = data
+        .pointer("/limit/context")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output = data
+        .pointer("/limit/output")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let name = data
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(model_id);
     serde_json::json!({
         "context": context,
         "output": output,
@@ -1310,13 +1426,16 @@ fn build_model_info(provider: &str, model_id: &str, data: &serde_json::Value) ->
 
 async fn fetch_models_dev(proxy_config: &LlmProxyConfig) -> Result<serde_json::Value, String> {
     let client = build_http_client(Some(std::time::Duration::from_secs(15)), proxy_config)?;
-    let resp = client.get("https://models.dev/api.json")
-        .send().await
+    let resp = client
+        .get("https://models.dev/api.json")
+        .send()
+        .await
         .map_err(|e| format!("请求 models.dev 失败: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("models.dev 返回 {}", resp.status()));
     }
-    resp.json::<serde_json::Value>().await
+    resp.json::<serde_json::Value>()
+        .await
         .map_err(|e| format!("解析 models.dev 响应失败: {}", e))
 }
 
@@ -1344,10 +1463,11 @@ pub async fn start_skill_analysis(
     batch_size: Option<usize>,
     max_workers: Option<usize>,
     dimensions: Option<Vec<String>>,
+    analysis_mode: Option<String>,
     endpoint: String,
     api_key: String,
     model: String,
-    context_length: Option<usize>,  // model context window in tokens (from models.dev)
+    context_length: Option<usize>, // model context window in tokens (from models.dev)
     proxy_enabled: Option<bool>,
     proxy_url: Option<String>,
     max_tokens: Option<u32>,
@@ -1357,12 +1477,30 @@ pub async fn start_skill_analysis(
     let skill_dir = get_skill_dir(&app, &skill_id)?;
     let mut meta = read_skill_meta(&skill_dir)?;
 
-    let batch_sz = batch_size.unwrap_or(meta.analysis_config.batch_size);
-    let workers = max_workers.unwrap_or(meta.analysis_config.max_parallel_workers);
+    let active_analysis_mode = normalize_analysis_mode(
+        analysis_mode
+            .as_deref()
+            .or(Some(meta.analysis_config.analysis_mode.as_str())),
+    );
+    let (batch_sz, workers) = if active_analysis_mode == ANALYSIS_MODE_FAST_PARALLEL {
+        (
+            batch_size
+                .unwrap_or(meta.analysis_config.batch_size.max(1))
+                .max(1),
+            max_workers
+                .unwrap_or(meta.analysis_config.max_parallel_workers.max(1))
+                .clamp(1, 5),
+        )
+    } else {
+        // 连贯读文模式必须按章节顺序串行处理，避免并发 batch 丢失全书连续感。
+        (1, 1)
+    };
 
     // Get selected dimensions
     let selected_dims: Vec<AnalysisDimension> = if let Some(dim_ids) = dimensions {
-        meta.analysis_config.analysis_dimensions.iter()
+        meta.analysis_config
+            .analysis_dimensions
+            .iter()
             .filter(|d| dim_ids.contains(&d.id))
             .cloned()
             .collect()
@@ -1371,7 +1509,11 @@ pub async fn start_skill_analysis(
     };
 
     if selected_dims.is_empty() {
-        return Ok(GenericResult { success: false, data: None, error: Some("未选择分析维度".into()) });
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some("未选择分析维度".into()),
+        });
     }
 
     // Read chapter files
@@ -1388,7 +1530,11 @@ pub async fn start_skill_analysis(
     chapter_files.sort();
 
     if chapter_files.is_empty() {
-        return Ok(GenericResult { success: false, data: None, error: Some("未找到章节文件".into()) });
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some("未找到章节文件".into()),
+        });
     }
 
     // Read all chapter texts (no truncation — full content preserved)
@@ -1445,7 +1591,10 @@ pub async fn start_skill_analysis(
     if let Ok(entries) = std::fs::read_dir(&analysis_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().map_or(false, |e| e == "yaml" || e == "yml") {
+            if path
+                .extension()
+                .map_or(false, |e| e == "yaml" || e == "yml")
+            {
                 if let Ok(content) = std::fs::read_to_string(&path) {
                     if let Ok(result) = serde_yaml::from_str::<BatchAnalysisResult>(&content) {
                         // Only count results for dimensions we're analyzing
@@ -1463,13 +1612,15 @@ pub async fn start_skill_analysis(
     }
 
     // A batch is "complete" if it has results for ALL selected dimensions
-    let completed_batches: std::collections::HashSet<usize> = cached_batch_dims.iter()
+    let completed_batches: HashSet<usize> = cached_batch_dims
+        .iter()
         .filter(|(_, dims)| dim_ids.iter().all(|d| dims.contains(d)))
         .map(|(batch_idx, _)| *batch_idx)
         .collect();
 
     let resumed_count = completed_batches.len();
-    let resumed_techniques: usize = cached_results.iter()
+    let resumed_techniques: usize = cached_results
+        .iter()
         .filter(|r| completed_batches.contains(&r.batch_index))
         .map(|r| r.patterns.len())
         .sum();
@@ -1485,7 +1636,7 @@ pub async fn start_skill_analysis(
         }
     }
 
-    let total_tasks = batches.len();  // total = all batches (including cached)
+    let total_tasks = batches.len(); // total = all batches (including cached)
     let cancelled = Arc::new(AtomicBool::new(false));
 
     let initial_workers: Vec<WorkerStatus> = (0..workers)
@@ -1501,15 +1652,19 @@ pub async fn start_skill_analysis(
         .collect();
 
     let resume_detail = if resumed_count > 0 {
-        format!("已从缓存恢复 {}/{} 个批次（{}个技巧），继续分析剩余批次...", resumed_count, total_tasks, resumed_techniques)
+        format!(
+            "已从缓存恢复 {}/{} 个批次（{}个技巧），继续分析剩余批次...",
+            resumed_count, total_tasks, resumed_techniques
+        )
     } else {
         String::new()
     };
 
     let state = Arc::new(Mutex::new(AnalysisState {
         progress: AnalysisProgress {
+            analysis_mode: active_analysis_mode.clone(),
             total_tasks,
-            completed_tasks: resumed_count,  // start from cached count
+            completed_tasks: resumed_count, // start from cached count
             failed_tasks: 0,
             current_workers: initial_workers,
             discovered_techniques: resumed_techniques,
@@ -1528,6 +1683,10 @@ pub async fn start_skill_analysis(
 
     // Update skill status
     meta.status = "analyzing".into();
+    meta.analysis_config.schema_version = default_analysis_schema_version();
+    meta.analysis_config.analysis_mode = active_analysis_mode.clone();
+    meta.analysis_config.batch_size = batch_sz;
+    meta.analysis_config.max_parallel_workers = workers;
     meta.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     write_skill_meta(&skill_dir, &meta)?;
 
@@ -1538,11 +1697,13 @@ pub async fn start_skill_analysis(
     let skill_dir_clone = skill_dir.clone();
     let work_queue = Arc::new(Mutex::new(work_items));
     // Pre-populate results with cached analysis (only from completed batches)
-    let cached_for_results: Vec<BatchAnalysisResult> = cached_results.into_iter()
+    let cached_for_results: Vec<BatchAnalysisResult> = cached_results
+        .into_iter()
         .filter(|r| completed_batches.contains(&r.batch_index))
         .collect();
     let results: Arc<Mutex<Vec<BatchAnalysisResult>>> = Arc::new(Mutex::new(cached_for_results));
     let proxy_config_clone = proxy_config.clone();
+    let active_analysis_mode_clone = active_analysis_mode.clone();
 
     tokio::spawn(async move {
         let all_cached = work_queue.lock().await.is_empty();
@@ -1550,7 +1711,10 @@ pub async fn start_skill_analysis(
         // Emit initial progress (shows resume info if applicable)
         {
             let s = state.lock().await;
-            let _ = app_clone.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+            let _ = app_clone.emit(
+                "skill-analysis-progress",
+                serde_json::to_string(&s.progress).unwrap_or_default(),
+            );
         }
 
         let api_url = normalize_chat_url(&endpoint);
@@ -1564,26 +1728,25 @@ pub async fn start_skill_analysis(
         };
 
         if !all_cached {
+            // Spawn workers — each worker picks batches from the queue and analyzes ALL dimensions at once
+            let mut handles = Vec::new();
+            for worker_id in 0..workers {
+                let queue = work_queue.clone();
+                let state = state.clone();
+                let results = results.clone();
+                let cancelled = cancelled.clone();
+                let client = client.clone();
+                let api_url = api_url.clone();
+                let api_key = api_key.clone();
+                let model = model.clone();
+                let app = app_clone.clone();
+                let skill_dir = skill_dir_clone.clone();
+                let novel_id = novel_id_clone.clone();
+                let unified_prompt = unified_prompt.clone();
+                let dim_ids = dim_ids.clone();
+                let output_max_tokens = output_max_tokens;
 
-        // Spawn workers — each worker picks batches from the queue and analyzes ALL dimensions at once
-        let mut handles = Vec::new();
-        for worker_id in 0..workers {
-            let queue = work_queue.clone();
-            let state = state.clone();
-            let results = results.clone();
-            let cancelled = cancelled.clone();
-            let client = client.clone();
-            let api_url = api_url.clone();
-            let api_key = api_key.clone();
-            let model = model.clone();
-            let app = app_clone.clone();
-            let skill_dir = skill_dir_clone.clone();
-            let novel_id = novel_id_clone.clone();
-            let unified_prompt = unified_prompt.clone();
-            let dim_ids = dim_ids.clone();
-            let output_max_tokens = output_max_tokens;
-
-            handles.push(tokio::spawn(async move {
+                handles.push(tokio::spawn(async move {
                 loop {
                     if cancelled.load(Ordering::Relaxed) {
                         break;
@@ -1863,40 +2026,50 @@ pub async fn start_skill_analysis(
                     }
                 }
             }));
-        }
+            }
 
-        // Wait for all workers, detect panics
-        for (i, h) in handles.into_iter().enumerate() {
-            match h.await {
-                Ok(_) => {}
-                Err(e) => {
-                    eprintln!("[skill_analysis] Worker {} panicked: {:?}", i, e);
-                    let mut s = state.lock().await;
-                    if let Some(w) = s.progress.current_workers.get_mut(i) {
-                        w.status = "error".into();
-                        w.error_message = format!("Worker异常退出: {}", e);
+            // Wait for all workers, detect panics
+            for (i, h) in handles.into_iter().enumerate() {
+                match h.await {
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!("[skill_analysis] Worker {} panicked: {:?}", i, e);
+                        let mut s = state.lock().await;
+                        if let Some(w) = s.progress.current_workers.get_mut(i) {
+                            w.status = "error".into();
+                            w.error_message = format!("Worker异常退出: {}", e);
+                        }
+                        s.progress.failed_tasks += 1;
+                        let _ = app_clone.emit(
+                            "skill-analysis-progress",
+                            serde_json::to_string(&s.progress).unwrap_or_default(),
+                        );
                     }
-                    s.progress.failed_tasks += 1;
-                    let _ = app_clone.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
                 }
             }
-        }
 
-        // Check cancellation
-        if cancelled.load(Ordering::Relaxed) {
-            let mut s = state.lock().await;
-            s.progress.phase = "cancelled".into();
-            s.progress.phase_detail = "用户取消了分析".into();
-            let _ = app_clone.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+            // Check cancellation
+            if cancelled.load(Ordering::Relaxed) {
+                let mut s = state.lock().await;
+                s.progress.phase = "cancelled".into();
+                s.progress.phase_detail =
+                    "用户取消了分析，已完成批次会保留为阶段缓存，下次可继续。".into();
+                let _ = app_clone.emit(
+                    "skill-analysis-progress",
+                    serde_json::to_string(&s.progress).unwrap_or_default(),
+                );
 
-            if let Ok(mut meta) = read_skill_meta(&skill_dir_clone) {
-                meta.status = "draft".into();
-                meta.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-                let _ = write_skill_meta(&skill_dir_clone, &meta);
+                if let Ok(mut meta) = read_skill_meta(&skill_dir_clone) {
+                    meta.status = "draft".into();
+                    meta.analysis_config.schema_version = default_analysis_schema_version();
+                    meta.analysis_config.analysis_mode = active_analysis_mode_clone.clone();
+                    meta.analysis_config.batch_size = batch_sz;
+                    meta.analysis_config.max_parallel_workers = workers;
+                    meta.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                    let _ = write_skill_meta(&skill_dir_clone, &meta);
+                }
+                return;
             }
-            return;
-        }
-
         } // end if !all_cached
 
         // Synthesis phase
@@ -1904,7 +2077,10 @@ pub async fn start_skill_analysis(
             let mut s = state.lock().await;
             s.progress.phase = "synthesizing".into();
             s.progress.phase_detail = "正在合并分析结果...".into();
-            let _ = app_clone.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+            let _ = app_clone.emit(
+                "skill-analysis-progress",
+                serde_json::to_string(&s.progress).unwrap_or_default(),
+            );
         }
 
         let all_results = results.lock().await.clone();
@@ -1914,10 +2090,17 @@ pub async fn start_skill_analysis(
             let mut s = state.lock().await;
             s.progress.phase = "error".into();
             s.progress.phase_detail = "所有分析任务均失败，未获得任何结果".into();
-            let _ = app_clone.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+            let _ = app_clone.emit(
+                "skill-analysis-progress",
+                serde_json::to_string(&s.progress).unwrap_or_default(),
+            );
 
             if let Ok(mut meta) = read_skill_meta(&skill_dir_clone) {
                 meta.status = "error".into();
+                meta.analysis_config.schema_version = default_analysis_schema_version();
+                meta.analysis_config.analysis_mode = active_analysis_mode_clone.clone();
+                meta.analysis_config.batch_size = batch_sz;
+                meta.analysis_config.max_parallel_workers = workers;
                 meta.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                 let _ = write_skill_meta(&skill_dir_clone, &meta);
             }
@@ -1935,7 +2118,8 @@ pub async fn start_skill_analysis(
         let total_dims = by_dimension.len();
 
         for (dim_idx, (dim_id, batch_results)) in by_dimension.iter().enumerate() {
-            let dim_name = selected_dims.iter()
+            let dim_name = selected_dims
+                .iter()
                 .find(|d| d.id == *dim_id)
                 .map(|d| d.name.clone())
                 .unwrap_or_else(|| dim_id.clone());
@@ -1943,12 +2127,17 @@ pub async fn start_skill_analysis(
             // Update phase detail
             {
                 let mut s = state.lock().await;
-                s.progress.phase_detail = format!("合成维度: {} ({}/{})", dim_name, dim_idx + 1, total_dims);
-                let _ = app_clone.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+                s.progress.phase_detail =
+                    format!("合成维度: {} ({}/{})", dim_name, dim_idx + 1, total_dims);
+                let _ = app_clone.emit(
+                    "skill-analysis-progress",
+                    serde_json::to_string(&s.progress).unwrap_or_default(),
+                );
             }
 
             // Collect all patterns for this dimension
-            let all_patterns: Vec<&ExtractedPattern> = batch_results.iter()
+            let all_patterns: Vec<&ExtractedPattern> = batch_results
+                .iter()
                 .flat_map(|r| r.patterns.iter())
                 .collect();
 
@@ -1976,18 +2165,23 @@ pub async fn start_skill_analysis(
 
                 let resp = tokio::time::timeout(
                     std::time::Duration::from_secs(120),
-                    client.post(&api_url)
+                    client
+                        .post(&api_url)
                         .header("Authorization", format!("Bearer {}", api_key))
                         .header("Content-Type", "application/json")
                         .json(&body)
-                        .send()
-                ).await;
+                        .send(),
+                )
+                .await;
 
                 match resp {
                     Ok(Ok(r)) if r.status().is_success() => {
                         if let Ok(json) = r.json::<serde_json::Value>().await {
-                            if let Some(content) = json["choices"][0]["message"]["content"].as_str() {
-                                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(content) {
+                            if let Some(content) = json["choices"][0]["message"]["content"].as_str()
+                            {
+                                if let Ok(parsed) =
+                                    serde_json::from_str::<serde_json::Value>(content)
+                                {
                                     let synthesized = parse_patterns_from_json(&parsed);
                                     if synthesized.is_empty() {
                                         all_patterns.into_iter().cloned().collect()
@@ -2005,15 +2199,25 @@ pub async fn start_skill_analysis(
                         }
                     }
                     Ok(Ok(r)) => {
-                        eprintln!("[skill_analysis] Synthesis LLM error for {}: HTTP {}", dim_id, r.status());
+                        eprintln!(
+                            "[skill_analysis] Synthesis LLM error for {}: HTTP {}",
+                            dim_id,
+                            r.status()
+                        );
                         all_patterns.into_iter().cloned().collect()
                     }
                     Ok(Err(e)) => {
-                        eprintln!("[skill_analysis] Synthesis LLM request error for {}: {}", dim_id, e);
+                        eprintln!(
+                            "[skill_analysis] Synthesis LLM request error for {}: {}",
+                            dim_id, e
+                        );
                         all_patterns.into_iter().cloned().collect()
                     }
                     Err(_) => {
-                        eprintln!("[skill_analysis] Synthesis LLM timeout for {} (120s)", dim_id);
+                        eprintln!(
+                            "[skill_analysis] Synthesis LLM timeout for {} (120s)",
+                            dim_id
+                        );
                         all_patterns.into_iter().cloned().collect()
                     }
                 }
@@ -2023,8 +2227,9 @@ pub async fn start_skill_analysis(
 
             // Convert to KB entries
             let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-            let kb_entries: Vec<SkillKBEntry> = final_patterns.iter().map(|p| {
-                SkillKBEntry {
+            let kb_entries: Vec<SkillKBEntry> = final_patterns
+                .iter()
+                .map(|p| SkillKBEntry {
                     id: Uuid::new_v4().to_string(),
                     category: dim_id.clone(),
                     name: p.name.clone(),
@@ -2036,8 +2241,8 @@ pub async fn start_skill_analysis(
                     tags: p.applicable_scenes.clone(),
                     quality_score: p.quality_score,
                     created_at: now.clone(),
-                }
-            }).collect();
+                })
+                .collect();
 
             // Calculate capability score for this dimension
             let avg_quality = if kb_entries.is_empty() {
@@ -2064,11 +2269,19 @@ pub async fn start_skill_analysis(
             let mut s = state.lock().await;
             s.progress.phase = "summarizing".into();
             s.progress.phase_detail = "正在生成整体风格总结...".into();
-            let _ = app_clone.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+            let _ = app_clone.emit(
+                "skill-analysis-progress",
+                serde_json::to_string(&s.progress).unwrap_or_default(),
+            );
         }
 
-        let all_entries_summary: Vec<String> = all_kb_entries.iter()
-            .flat_map(|(_, entries)| entries.iter().map(|e| format!("[{}] {}: {}", e.dimension, e.name, e.description)))
+        let all_entries_summary: Vec<String> = all_kb_entries
+            .iter()
+            .flat_map(|(_, entries)| {
+                entries
+                    .iter()
+                    .map(|e| format!("[{}] {}: {}", e.dimension, e.name, e.description))
+            })
             .take(50) // Limit for prompt size
             .collect();
 
@@ -2087,12 +2300,14 @@ pub async fn start_skill_analysis(
 
         let style_summary = match tokio::time::timeout(
             std::time::Duration::from_secs(120),
-            client.post(&api_url)
+            client
+                .post(&api_url)
                 .header("Authorization", format!("Bearer {}", api_key))
                 .header("Content-Type", "application/json")
                 .json(&summary_body)
-                .send()
-        ).await
+                .send(),
+        )
+        .await
         {
             Ok(Ok(r)) if r.status().is_success() => {
                 if let Ok(json) = r.json::<serde_json::Value>().await {
@@ -2123,6 +2338,10 @@ pub async fn start_skill_analysis(
         // Update skill meta
         if let Ok(mut meta) = read_skill_meta(&skill_dir_clone) {
             meta.status = "ready".into();
+            meta.analysis_config.schema_version = default_analysis_schema_version();
+            meta.analysis_config.analysis_mode = active_analysis_mode_clone;
+            meta.analysis_config.batch_size = batch_sz;
+            meta.analysis_config.max_parallel_workers = workers;
             meta.capability_scores = capability_scores;
             meta.dimensions = selected_dims.iter().map(|d| d.id.clone()).collect();
             meta.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -2139,7 +2358,10 @@ pub async fn start_skill_analysis(
             } else {
                 "分析完成".into()
             };
-            let _ = app_clone.emit("skill-analysis-progress", serde_json::to_string(&s.progress).unwrap_or_default());
+            let _ = app_clone.emit(
+                "skill-analysis-progress",
+                serde_json::to_string(&s.progress).unwrap_or_default(),
+            );
         }
         let _ = app_clone.emit("skill-analysis-done", skill_id_clone.clone());
 
@@ -2151,19 +2373,22 @@ pub async fn start_skill_analysis(
         }
     });
 
-    Ok(GenericResult { success: true, data: Some("分析已启动".into()), error: None })
+    Ok(GenericResult {
+        success: true,
+        data: Some("分析已启动".into()),
+        error: None,
+    })
 }
 
 #[tauri::command]
-pub async fn get_analysis_progress(
-    skill_id: String,
-) -> Result<AnalysisProgress, String> {
+pub async fn get_analysis_progress(skill_id: String) -> Result<AnalysisProgress, String> {
     let states = get_analysis_states().lock().await;
     if let Some(state) = states.get(&skill_id) {
         let s = state.lock().await;
         Ok(s.progress.clone())
     } else {
         Ok(AnalysisProgress {
+            analysis_mode: default_analysis_mode(),
             total_tasks: 0,
             completed_tasks: 0,
             failed_tasks: 0,
@@ -2177,16 +2402,22 @@ pub async fn get_analysis_progress(
 }
 
 #[tauri::command]
-pub async fn cancel_skill_analysis(
-    skill_id: String,
-) -> Result<GenericResult, String> {
+pub async fn cancel_skill_analysis(skill_id: String) -> Result<GenericResult, String> {
     let states = get_analysis_states().lock().await;
     if let Some(state) = states.get(&skill_id) {
         let s = state.lock().await;
         s.cancelled.store(true, Ordering::Relaxed);
-        Ok(GenericResult { success: true, data: Some("取消信号已发送".into()), error: None })
+        Ok(GenericResult {
+            success: true,
+            data: Some("取消信号已发送".into()),
+            error: None,
+        })
     } else {
-        Ok(GenericResult { success: false, data: None, error: Some("未找到分析任务".into()) })
+        Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some("未找到分析任务".into()),
+        })
     }
 }
 
@@ -2223,7 +2454,8 @@ pub async fn search_skill_kb(
     };
 
     let query_lower = query.to_lowercase();
-    let mut scored: Vec<(i32, SkillKBEntry)> = entries.into_iter()
+    let mut scored: Vec<(i32, SkillKBEntry)> = entries
+        .into_iter()
         .filter_map(|e| {
             let name_lower = e.name.to_lowercase();
             let desc_lower = e.description.to_lowercase();
@@ -2239,10 +2471,15 @@ pub async fn search_skill_kb(
                 Some((3, e))
             } else {
                 // Check exemplary passages
-                let has_passage_match = e.exemplary_passages.iter()
-                    .any(|p| p.text.to_lowercase().contains(&query_lower)
-                        || p.technique_notes.to_lowercase().contains(&query_lower));
-                if has_passage_match { Some((4, e)) } else { None }
+                let has_passage_match = e.exemplary_passages.iter().any(|p| {
+                    p.text.to_lowercase().contains(&query_lower)
+                        || p.technique_notes.to_lowercase().contains(&query_lower)
+                });
+                if has_passage_match {
+                    Some((4, e))
+                } else {
+                    None
+                }
             }
         })
         .collect();
@@ -2296,14 +2533,30 @@ pub async fn update_skill_kb_entry(
     let skill_dir = get_skill_dir(&app, &skill_id)?;
     let mut entries = read_skill_kb(&skill_dir, &category);
     if let Some(entry) = entries.iter_mut().find(|e| e.id == entry_id) {
-        if let Some(n) = name { entry.name = n; }
-        if let Some(d) = description { entry.description = d; }
-        if let Some(t) = tags { entry.tags = t; }
-        if let Some(q) = quality_score { entry.quality_score = q; }
+        if let Some(n) = name {
+            entry.name = n;
+        }
+        if let Some(d) = description {
+            entry.description = d;
+        }
+        if let Some(t) = tags {
+            entry.tags = t;
+        }
+        if let Some(q) = quality_score {
+            entry.quality_score = q;
+        }
         write_skill_kb(&skill_dir, &category, &entries)?;
-        Ok(GenericResult { success: true, data: None, error: None })
+        Ok(GenericResult {
+            success: true,
+            data: None,
+            error: None,
+        })
     } else {
-        Ok(GenericResult { success: false, data: None, error: Some("未找到条目".into()) })
+        Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some("未找到条目".into()),
+        })
     }
 }
 
@@ -2320,9 +2573,17 @@ pub async fn delete_skill_kb_entry(
     entries.retain(|e| e.id != entry_id);
     if entries.len() < orig_len {
         write_skill_kb(&skill_dir, &category, &entries)?;
-        Ok(GenericResult { success: true, data: None, error: None })
+        Ok(GenericResult {
+            success: true,
+            data: None,
+            error: None,
+        })
     } else {
-        Ok(GenericResult { success: false, data: None, error: Some("未找到条目".into()) })
+        Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some("未找到条目".into()),
+        })
     }
 }
 
@@ -2370,12 +2631,15 @@ pub async fn query_skill_index(
 ) -> Result<Vec<SkillKBEntry>, String> {
     let skill_dir = get_skill_dir(&app, &skill_id)?;
     let indexes = read_skill_indexes(&skill_dir);
-    let index = indexes.iter().find(|i| i.id == index_id)
+    let index = indexes
+        .iter()
+        .find(|i| i.id == index_id)
         .ok_or_else(|| "未找到索引".to_string())?;
 
     let all_entries = read_all_skill_kb_entries(&skill_dir);
 
-    let mut results: Vec<SkillKBEntry> = all_entries.into_iter()
+    let mut results: Vec<SkillKBEntry> = all_entries
+        .into_iter()
         .filter(|e| {
             // Match by explicit entry IDs
             if index.entry_ids.contains(&e.id) {
@@ -2389,7 +2653,11 @@ pub async fn query_skill_index(
         })
         .collect();
 
-    results.sort_by(|a, b| b.quality_score.partial_cmp(&a.quality_score).unwrap_or(std::cmp::Ordering::Equal));
+    results.sort_by(|a, b| {
+        b.quality_score
+            .partial_cmp(&a.quality_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     Ok(results)
 }
 
@@ -2408,12 +2676,15 @@ pub fn query_writing_skill_internal(
         return Err("没有激活的写作技能。请先在写作页面选择技能。".into());
     }
     if query.trim().is_empty() {
-        return Err("查询内容为空。请提供具体的查询关键词，如'战斗场景描写'、'对话节奏'等。".into());
+        return Err(
+            "查询内容为空。请提供具体的查询关键词，如'战斗场景描写'、'对话节奏'等。".into(),
+        );
     }
 
     let query_lower = query.to_lowercase();
     // Split query into individual keywords for fuzzy matching
-    let keywords: Vec<&str> = query_lower.split(|c: char| c.is_whitespace() || c == '，' || c == '、' || c == ',')
+    let keywords: Vec<&str> = query_lower
+        .split(|c: char| c.is_whitespace() || c == '，' || c == '、' || c == ',')
         .filter(|s| s.len() >= 2) // skip single chars
         .collect();
 
@@ -2432,9 +2703,13 @@ pub fn query_writing_skill_internal(
             let desc_lower = e.description.to_lowercase();
             let tags_str = e.tags.join(" ").to_lowercase();
             let dim_name = e.dimension.to_lowercase();
-            let passages_text: String = e.exemplary_passages.iter()
+            let passages_text: String = e
+                .exemplary_passages
+                .iter()
                 .map(|p| format!("{} {}", p.technique_notes, p.context))
-                .collect::<Vec<_>>().join(" ").to_lowercase();
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
 
             // Exact full-query match (highest priority)
             let full_match = name_lower.contains(&query_lower)
@@ -2449,8 +2724,14 @@ pub fn query_writing_skill_internal(
 
             // Keyword fuzzy match: count how many keywords hit
             if !keywords.is_empty() {
-                let searchable = format!("{} {} {} {} {}", name_lower, desc_lower, tags_str, dim_name, passages_text);
-                let hit_count = keywords.iter().filter(|kw| searchable.contains(**kw)).count();
+                let searchable = format!(
+                    "{} {} {} {} {}",
+                    name_lower, desc_lower, tags_str, dim_name, passages_text
+                );
+                let hit_count = keywords
+                    .iter()
+                    .filter(|kw| searchable.contains(**kw))
+                    .count();
                 if hit_count > 0 {
                     // More keyword hits = higher priority (lower score number)
                     scored_results.push((keywords.len() - hit_count + 1, e));
@@ -2460,11 +2741,18 @@ pub fn query_writing_skill_internal(
     }
 
     scored_results.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then(b.1.quality_score.partial_cmp(&a.1.quality_score).unwrap_or(std::cmp::Ordering::Equal))
+        a.0.cmp(&b.0).then(
+            b.1.quality_score
+                .partial_cmp(&a.1.quality_score)
+                .unwrap_or(std::cmp::Ordering::Equal),
+        )
     });
 
-    let results: Vec<SkillKBEntry> = scored_results.into_iter().map(|(_, e)| e).take(10).collect();
+    let results: Vec<SkillKBEntry> = scored_results
+        .into_iter()
+        .map(|(_, e)| e)
+        .take(10)
+        .collect();
     Ok(results)
 }
 
@@ -2491,7 +2779,34 @@ pub fn get_writing_style_guide_internal(
         "capability_scores": meta.capability_scores,
     });
 
-    serde_json::to_string_pretty(&result)
-        .map_err(|e| format!("序列化失败: {}", e))
+    serde_json::to_string_pretty(&result).map_err(|e| format!("序列化失败: {}", e))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analysis_config_defaults_to_coherent_serial_schema_v2() {
+        let config = AnalysisConfig::default();
+
+        assert_eq!(config.schema_version, 2);
+        assert_eq!(config.analysis_mode, ANALYSIS_MODE_COHERENT_SERIAL);
+        assert_eq!(config.batch_size, 1);
+        assert_eq!(config.max_parallel_workers, 1);
+        assert!(!config.analysis_dimensions.is_empty());
+    }
+
+    #[test]
+    fn normalize_analysis_mode_keeps_only_supported_modes() {
+        assert_eq!(
+            normalize_analysis_mode(Some(ANALYSIS_MODE_FAST_PARALLEL)),
+            ANALYSIS_MODE_FAST_PARALLEL
+        );
+        assert_eq!(
+            normalize_analysis_mode(Some("unknown")),
+            ANALYSIS_MODE_COHERENT_SERIAL
+        );
+        assert_eq!(normalize_analysis_mode(None), ANALYSIS_MODE_COHERENT_SERIAL);
+    }
+}
