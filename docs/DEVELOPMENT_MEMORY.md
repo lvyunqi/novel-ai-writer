@@ -6,6 +6,7 @@
 - Long-form writing optimization has a concrete TODO in `docs/WRITING_SYSTEM_OPTIMIZATION_TODO.md`: ContextPackV2, writing contract, quality gate, serial state update, coherent skill reading, and UI observability.
 - ContextPackV2 is implemented and exposed through `preview_chapter_context`; the writing page can preview chapter contract, previous-bridge, gaps, and token budget before generation.
 - Basic Quality Gate is implemented through `check_write_quality`; the writing page can show/copy/debug-log a report after generation/manual checks, run warning-level opening-bridge/required-beat checks from the context preview, and skip automatic knowledge extraction when blocked.
+- P4 state update modernization has started with a `preview_state_delta` candidate-delta command and writing-page preview; it returns source/evidence-bearing candidates without writing long-term memory.
 - Project initialization wizard now prefers compact JSON-only generation and can recover a confirmation draft from Markdown prose when a model omits/truncates JSON.
 - Long context mode is available in Settings: it recommends official 1M-capable models and expands writing context packs without sending non-standard API parameters.
 - Model max output tokens are configurable in Settings, defaulting to 32000, and are shared by chat, initialization, writing, summaries, knowledge extraction, and skill analysis calls.
@@ -13,6 +14,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added `StateDelta` candidate preview: backend `preview_state_delta` reads existing KB/state, asks the model for evidence-backed candidate changes, emits debug logs, and never writes memory; the writing page can preview candidates after quality checks.
 - Added a debug handoff for QualityReport: the writing page can copy the full report JSON or push it into the existing in-memory model debug log with chapter and context-pack metadata.
 - Extended Quality Gate with context-aware warning checks for opening bridge continuity and required beats. The frontend now passes `opening_bridge.previous_tail_excerpt` and `chapter_contract.required_beats` into `check_write_quality` and shows whether those checks ran.
 - Added the first `write_quality` Quality Gate slice: deterministic story tag extraction, empty/short output checks, abnormal finish reason checks, repetition/loop detection, engineering-term leakage, Markdown/JSON leakage, target-length warning, Tauri command, frontend API, and writing-page report UI.
@@ -28,9 +30,12 @@
 - Hardened `ProjectWizard` parsing with fenced/balanced JSON extraction, output repair, alias normalization, and default structure filling for missing arrays/volumes.
 
 ## Next Step
-- Start P4 by introducing a `StateDelta` draft schema and backend command that extracts candidate post-chapter state changes without writing them into long-term memory.
+- Add deterministic validation for `StateDelta` candidates: required source/evidence, category/change-type allowlists, duplicate/conflict warnings, and confidence normalization before any future confirmation UI.
 
 ## Verification Baseline
+- `cargo test state_delta` passed for StateDelta candidate parsing: 1 test.
+- `cargo check` passed for StateDelta preview with only the existing `UnifiedBatchResult` dead_code warning.
+- `npm run build` passed for StateDelta preview UI with the existing large Vite chunk warning.
 - `npm run build` passed for QualityReport copy/debug-log UI with the existing large Vite chunk warning.
 - `cargo test write_quality` passed for context-aware Quality Gate: 7 tests.
 - `cargo check` passed for context-aware Quality Gate with only the existing `UnifiedBatchResult` dead_code warning.

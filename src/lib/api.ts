@@ -139,6 +139,26 @@ export interface QualityContext {
     required_beats?: string[];
 }
 
+export interface StateDeltaCandidate {
+    category: string;
+    name: string;
+    change_type: string;
+    summary: string;
+    before?: string;
+    after?: string;
+    source_chapter: string;
+    evidence: string;
+    confidence: number;
+}
+
+export interface StateDeltaReport {
+    version: number;
+    chapter_ref: string;
+    candidates: StateDeltaCandidate[];
+    warnings: string[];
+    raw_model_text: string;
+}
+
 /** 读取项目配置 YAML */
 export async function readConfig(projectPath: string): Promise<GenericResult> {
     try {
@@ -233,6 +253,42 @@ export async function checkWriteQuality(
         return JSON.parse(result.data) as QualityReport;
     } catch (error) {
         console.error('Check write quality error:', error);
+        return null;
+    }
+}
+
+/** 预览章节写后状态变化候选，不写入长期记忆 */
+export async function previewStateDelta(
+    projectPath: string,
+    content: string,
+    volumeTitle: string,
+    chapterTitle: string,
+    endpoint: string,
+    apiKey: string,
+    model: string,
+    proxyEnabled?: boolean,
+    proxyUrl?: string,
+    llmDebugEnabled?: boolean,
+    maxTokens?: number
+): Promise<StateDeltaReport | null> {
+    try {
+        const result = await invoke<GenericResult>('preview_state_delta', {
+            projectPath,
+            content,
+            volumeTitle,
+            chapterTitle,
+            endpoint,
+            apiKey,
+            model,
+            proxyEnabled,
+            proxyUrl,
+            llmDebugEnabled,
+            maxTokens,
+        });
+        if (!result.success || !result.data) return null;
+        return JSON.parse(result.data) as StateDeltaReport;
+    } catch (error) {
+        console.error('Preview state delta error:', error);
         return null;
     }
 }

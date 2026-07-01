@@ -5,7 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
-import { checkWriteQuality, listSkills, previewChapterContext, type ChapterContextPreview, type QualityContext, type QualityReport, type SkillMeta } from '../lib/api';
+import { checkWriteQuality, listSkills, previewChapterContext, previewStateDelta, type ChapterContextPreview, type QualityContext, type QualityReport, type SkillMeta, type StateDeltaReport } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 
 // 借用大纲页面的类型定义，也可将其抽取为公共类型
@@ -59,6 +59,9 @@ export function Write() {
     const [isCheckingQuality, setIsCheckingQuality] = useState(false);
     const [qualityError, setQualityError] = useState('');
     const [isQualityStale, setIsQualityStale] = useState(false);
+    const [stateDeltaReport, setStateDeltaReport] = useState<StateDeltaReport | null>(null);
+    const [isPreviewingStateDelta, setIsPreviewingStateDelta] = useState(false);
+    const [stateDeltaError, setStateDeltaError] = useState('');
 
     // 自动保存 + dirty 标记
     const [isDirty, setIsDirty] = useState(false);
@@ -156,6 +159,39 @@ export function Write() {
         showToast('质检报告已加入调试日志', 'success');
     }, [addLlmDebugLog, buildQualityDebugPayload, qualityReport]);
 
+    const handlePreviewStateDelta = useCallback(async () => {
+        if (!projectPath || !selectedChapter || !content.trim()) return;
+        setIsPreviewingStateDelta(true);
+        setStateDeltaError('');
+        try {
+            const report = await previewStateDelta(
+                projectPath,
+                content,
+                selectedChapter.volTitle,
+                selectedChapter.node.title,
+                fallbackEndpoint,
+                llmApiKey || '',
+                llmModel || fallbackModel,
+                llmProxyEnabled,
+                llmProxyUrl,
+                llmDebugEnabled,
+                normalizeMaxTokens(llmMaxTokens)
+            );
+            if (!report) {
+                setStateDeltaReport(null);
+                setStateDeltaError('状态变化候选生成失败');
+                return;
+            }
+            setStateDeltaReport(report);
+            showToast(`已生成 ${report.candidates.length} 条候选状态变化`, 'success');
+        } catch (error) {
+            setStateDeltaReport(null);
+            setStateDeltaError(String(error));
+        } finally {
+            setIsPreviewingStateDelta(false);
+        }
+    }, [content, fallbackEndpoint, fallbackModel, llmApiKey, llmDebugEnabled, llmMaxTokens, llmModel, llmProxyEnabled, llmProxyUrl, projectPath, selectedChapter]);
+
     const runQualityCheck = useCallback(async (options?: {
         content?: string;
         rawContent?: string;
@@ -212,6 +248,10 @@ export function Write() {
         if (qualityReport) {
             setIsQualityStale(true);
         }
+        if (stateDeltaReport) {
+            setStateDeltaReport(null);
+        }
+        setStateDeltaError('');
         setQualityError('');
         // 重置自动保存计时器
         if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
@@ -219,7 +259,7 @@ export function Write() {
             // 触发自动保存
             setAutoSaveStatus('saving');
         }, 30000); // 30秒无操作自动保存
-    }, [qualityReport]);
+    }, [qualityReport, stateDeltaReport]);
 
     // 自动保存执行
     useEffect(() => {
@@ -299,6 +339,8 @@ export function Write() {
         setQualityReport(null);
         setQualityError('');
         setIsQualityStale(false);
+        setStateDeltaReport(null);
+        setStateDeltaError('');
         setIsDirty(false);
         if (!projectPath) return;
 
@@ -1236,6 +1278,64 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                         <p className="text-xs text-muted-foreground">
                                             生成完成后会自动质检；也可以在编辑正文后手动重新质检。
                                         </p>
+                                    )}
+                                </div>
+
+                                <div className="space-y-2 pt-4 border-t border-border/50">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <h4 className="font-bold text-foreground text-xs flex items-center">
+                                            <Brain className="w-3 h-3 mr-1 text-indigo-400" />
+                                            状态变化候选
+                                        </h4>
+                                        <button
+                                            onClick={handlePreviewStateDelta}
+                                            disabled={isPreviewingStateDelta || !content.trim() || qualityReport?.status === 'blocked'}
+                                            className="flex items-center px-2 py-1 bg-indigo-500/10 text-indigo-400 rounded-md hover:bg-indigo-500/20 transition-colors text-[11px] font-medium disabled:opacity-50"
+                                        >
+                                            <RefreshCw className={`w-3 h-3 mr-1 ${isPreviewingStateDelta ? 'animate-spin' : ''}`} />
+                                            预览
+                                        </button>
+                                    </div>
+                                    <p className="text-[11px] text-muted-foreground leading-relaxed">
+                                        只生成候选 delta，不写入知识库；后续需要人工确认后再入长期记忆。
+                                    </p>
+                                    {stateDeltaError && (
+                                        <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg p-2">
+                                            {stateDeltaError}
+                                        </div>
+                                    )}
+                                    {stateDeltaReport && (
+                                        <div className="space-y-2">
+                                            <div className="rounded-lg border border-indigo-500/20 bg-indigo-500/10 p-3 text-xs text-indigo-300">
+                                                {stateDeltaReport.chapter_ref} · {stateDeltaReport.candidates.length} 条候选
+                                            </div>
+                                            {stateDeltaReport.warnings.length > 0 && (
+                                                <div className="rounded-lg border border-amber-500/20 bg-amber-500/10 p-3 space-y-1">
+                                                    {stateDeltaReport.warnings.slice(0, 3).map((warning, idx) => (
+                                                        <div key={idx} className="text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                                                            {warning}
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
+                                            <div className="space-y-2">
+                                                {stateDeltaReport.candidates.slice(0, 6).map((candidate, idx) => (
+                                                    <div key={`${candidate.category}-${candidate.name}-${idx}`} className="rounded-lg border border-border/50 bg-muted/20 p-3">
+                                                        <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                                                            <span>{candidate.category} · {candidate.change_type}</span>
+                                                            <span>{Math.round(candidate.confidence * 100)}%</span>
+                                                        </div>
+                                                        <div className="text-xs font-semibold text-foreground mt-1">{candidate.name}</div>
+                                                        <p className="text-xs text-muted-foreground leading-relaxed mt-1">{candidate.summary}</p>
+                                                        {candidate.evidence && (
+                                                            <p className="text-[11px] text-foreground/70 leading-relaxed mt-2 border-l-2 border-indigo-500/30 pl-2">
+                                                                {candidate.evidence}
+                                                            </p>
+                                                        )}
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
                                     )}
                                 </div>
 
