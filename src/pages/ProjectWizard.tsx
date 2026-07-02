@@ -261,14 +261,21 @@ function stripJsonComments(input: string): string {
         .replace(/\/\*[\s\S]*?\*\//g, '');
 }
 
-function repairJsonCandidate(input: string): string {
-    return stripJsonComments(input)
+function repairJsonCandidate(input: string, normalizeSmartQuotes = false): string {
+    const cleaned = stripJsonComments(input)
         .replace(/^\uFEFF/, '')
         .replace(/```(?:json|JSON)?/g, '')
         .replace(/```/g, '')
+        .replace(/,\s*([}\]])/g, '$1')
+        .trim();
+
+    // 中文弯引号在 JSON 字符串值内是合法内容，不能默认替换成英文双引号；
+    // 只有在模型真的把 JSON 语法引号写成中文引号时，才作为第二轮修复策略尝试。
+    if (!normalizeSmartQuotes) return cleaned;
+
+    return cleaned
         .replace(/[“”]/g, '"')
         .replace(/[‘’]/g, "'")
-        .replace(/,\s*([}\]])/g, '$1')
         .trim();
 }
 
@@ -327,13 +334,16 @@ function extractBalancedJsonCandidates(text: string): string[] {
 }
 
 function parseJsonCandidate(candidate: string): any | null {
-    const repaired = repairJsonCandidate(candidate);
-    if (!repaired) return null;
-    try {
-        return JSON.parse(repaired);
-    } catch {
-        return null;
+    for (const normalizeSmartQuotes of [false, true]) {
+        const repaired = repairJsonCandidate(candidate, normalizeSmartQuotes);
+        if (!repaired) continue;
+        try {
+            return JSON.parse(repaired);
+        } catch {
+            // 继续尝试下一种修复策略
+        }
     }
+    return null;
 }
 
 function cleanMarkdownInline(value: string): string {
