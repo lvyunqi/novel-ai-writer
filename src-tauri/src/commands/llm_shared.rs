@@ -62,6 +62,7 @@ pub struct LlmProviderCapabilities {
     pub flavor: LlmProviderFlavor,
     pub supports_tools: bool,
     pub strict_tools: bool,
+    pub supports_tool_choice: bool,
     pub supports_named_tool_choice: bool,
     pub supports_parallel_tool_calls: bool,
     pub omit_temperature: bool,
@@ -92,6 +93,7 @@ impl LlmProviderCapabilities {
                 flavor: LlmProviderFlavor::DeepSeek,
                 supports_tools: false,
                 strict_tools: false,
+                supports_tool_choice: false,
                 supports_named_tool_choice: false,
                 supports_parallel_tool_calls: false,
                 omit_temperature: true,
@@ -104,7 +106,8 @@ impl LlmProviderCapabilities {
                 flavor: LlmProviderFlavor::DeepSeek,
                 supports_tools: true,
                 strict_tools: is_deepseek_beta,
-                supports_named_tool_choice: true,
+                supports_tool_choice: false,
+                supports_named_tool_choice: false,
                 supports_parallel_tool_calls: false,
                 omit_temperature: false,
                 uses_max_completion_tokens: false,
@@ -116,6 +119,7 @@ impl LlmProviderCapabilities {
                 flavor: LlmProviderFlavor::OpenAi,
                 supports_tools: true,
                 strict_tools: true,
+                supports_tool_choice: true,
                 supports_named_tool_choice: true,
                 supports_parallel_tool_calls: true,
                 omit_temperature: is_openai_reasoning_model,
@@ -127,6 +131,7 @@ impl LlmProviderCapabilities {
             flavor: LlmProviderFlavor::OpenAiCompatible,
             supports_tools: true,
             strict_tools: false,
+            supports_tool_choice: false,
             supports_named_tool_choice: false,
             supports_parallel_tool_calls: false,
             omit_temperature: false,
@@ -636,8 +641,9 @@ pub async fn send_streaming_request_with_options(
 /// 构建包含 tool_calls 数组的 assistant 消息 JSON
 pub fn build_assistant_tool_message(
     content: &str,
-    _reasoning_content: &str,
+    reasoning_content: &str,
     tool_calls: &[ToolCallTracker],
+    preserve_reasoning_content: bool,
 ) -> serde_json::Value {
     let mapped: Vec<serde_json::Value> = tool_calls
         .iter()
@@ -653,11 +659,17 @@ pub fn build_assistant_tool_message(
         })
         .collect();
 
-    serde_json::json!({
+    let mut message = serde_json::json!({
         "role": "assistant",
         "content": if content.is_empty() { serde_json::json!("") } else { serde_json::json!(content) },
         "tool_calls": mapped
-    })
+    });
+
+    if preserve_reasoning_content && !reasoning_content.is_empty() {
+        message["reasoning_content"] = serde_json::json!(reasoning_content);
+    }
+
+    message
 }
 
 /// 构建标准 tool 响应消息；严格兼容端只需要 tool_call_id 与 content。
@@ -766,6 +778,10 @@ pub fn attach_tools_to_body(
     required_tool: Option<&str>,
 ) {
     body["tools"] = tools;
+    if !capabilities.supports_tool_choice {
+        return;
+    }
+
     body["tool_choice"] = if let Some(tool_name) = required_tool {
         if capabilities.supports_named_tool_choice {
             serde_json::json!({
@@ -1224,6 +1240,7 @@ mod tests {
         assert!(!capabilities.supports_tools);
         assert!(capabilities.omit_temperature);
         assert!(!capabilities.strict_tools);
+        assert!(!capabilities.supports_tool_choice);
     }
 
     #[test]
@@ -1233,6 +1250,7 @@ mod tests {
         assert_eq!(capabilities.flavor, LlmProviderFlavor::OpenAi);
         assert!(capabilities.supports_tools);
         assert!(capabilities.strict_tools);
+        assert!(capabilities.supports_tool_choice);
         assert!(capabilities.supports_named_tool_choice);
         assert!(capabilities.supports_parallel_tool_calls);
         assert!(!capabilities.omit_temperature);
@@ -1257,6 +1275,7 @@ mod tests {
         assert_eq!(capabilities.flavor, LlmProviderFlavor::OpenAiCompatible);
         assert!(capabilities.supports_tools);
         assert!(!capabilities.strict_tools);
+        assert!(!capabilities.supports_tool_choice);
         assert!(!capabilities.supports_named_tool_choice);
     }
 
@@ -1304,8 +1323,85 @@ mod tests {
         assert_eq!(capabilities.flavor, LlmProviderFlavor::DeepSeek);
         assert!(capabilities.supports_tools);
         assert!(!capabilities.strict_tools);
-        assert!(capabilities.supports_named_tool_choice);
+        assert!(!capabilities.supports_tool_choice);
+        assert!(!capabilities.supports_named_tool_choice);
         assert!(!capabilities.supports_parallel_tool_calls);
+    }
+
+    #[test]
+    fn deepseek_tool_body_omits_tool_choice_for_thinking_mode() {
+        let capabilities =
+            LlmProviderCapabilities::detect("https://api.deepseek.com", "deepseek-v4-pro");
+        let mut body = build_chat_completion_body_with_capabilities(
+            "deepseek-v4-pro".to_string(),
+            serde_json::json!([]),
+            0.7,
+            1024,
+            true,
+            None,
+            capabilities,
+        );
+        let tools = build_standard_tools("think", capabilities.strict_tools, true);
+
+        attach_tools_to_body(
+            &mut body,
+            tools,
+            capabilities,
+            Some("prepare_chapter_context"),
+        );
+
+        assert!(body.get("tools").is_some());
+        assert!(body.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn openai_tool_body_keeps_named_tool_choice() {
+        let capabilities = LlmProviderCapabilities::detect("https://api.openai.com/v1", "gpt-4.1");
+        let mut body = build_chat_completion_body_with_capabilities(
+            "gpt-4.1".to_string(),
+            serde_json::json!([]),
+            0.7,
+            1024,
+            true,
+            None,
+            capabilities,
+        );
+        let tools = build_standard_tools("think", capabilities.strict_tools, true);
+
+        attach_tools_to_body(
+            &mut body,
+            tools,
+            capabilities,
+            Some("prepare_chapter_context"),
+        );
+
+        assert_eq!(
+            body["tool_choice"],
+            serde_json::json!({
+                "type": "function",
+                "function": { "name": "prepare_chapter_context" }
+            })
+        );
+    }
+
+    #[test]
+    fn assistant_tool_message_preserves_reasoning_only_when_requested() {
+        let tool_calls = vec![ToolCallTracker {
+            id: "call_1".to_string(),
+            name: "prepare_chapter_context".to_string(),
+            arguments: "{}".to_string(),
+        }];
+
+        let deepseek_message =
+            build_assistant_tool_message("", "thinking trace", &tool_calls, true);
+        let generic_message =
+            build_assistant_tool_message("", "thinking trace", &tool_calls, false);
+
+        assert_eq!(
+            deepseek_message["reasoning_content"],
+            serde_json::json!("thinking trace")
+        );
+        assert!(generic_message.get("reasoning_content").is_none());
     }
 
     #[test]

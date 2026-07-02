@@ -9,12 +9,12 @@ use super::agent_context::{prepare_chapter_context, ChapterContextRequest};
 use super::common::GenericResult;
 use super::knowledge::search_knowledge;
 use super::llm_shared::{
-    attach_tools_to_body, build_assistant_tool_message, build_chat_completion_body,
+    attach_tools_to_body, build_assistant_tool_message,
     build_chat_completion_body_with_capabilities, build_function_tool, build_http_client,
     build_standard_tools, build_streaming_client, build_tool_result_message, emit_llm_error,
     execute_tool, filter_tools_by_names, normalize_chat_url, object_schema,
-    send_streaming_request_with_options, LlmDebugConfig, LlmProviderCapabilities, LlmProxyConfig,
-    StreamEmitOptions, DEFAULT_LLM_MAX_TOKENS,
+    send_streaming_request_with_options, LlmDebugConfig, LlmProviderCapabilities,
+    LlmProviderFlavor, LlmProxyConfig, StreamEmitOptions, DEFAULT_LLM_MAX_TOKENS,
 };
 use super::skill::{get_writing_style_guide_internal, query_writing_skill_internal};
 use super::summaries::{read_summary_store, write_summary_store, TieredSummary};
@@ -273,13 +273,15 @@ pub async fn generate_tiered_summary(
             ),
         );
 
-        let mut body = build_chat_completion_body(
+        let capabilities = LlmProviderCapabilities::detect(&endpoint, &model);
+        let mut body = build_chat_completion_body_with_capabilities(
             model.clone(),
             serde_json::json!(messages.clone()),
             0.7,
             max_tokens.unwrap_or(DEFAULT_LLM_MAX_TOKENS),
             false,
             None,
+            capabilities,
         );
         body["tools"] = serde_json::json!([
             {
@@ -312,7 +314,9 @@ pub async fn generate_tiered_summary(
                 }
             }
         ]);
-        body["tool_choice"] = serde_json::json!("auto");
+        if capabilities.supports_tool_choice {
+            body["tool_choice"] = serde_json::json!("auto");
+        }
 
         let response_json = match call_llm_json(&endpoint, &api_key, &body, &proxy_config).await {
             Ok(json) => json,
@@ -841,6 +845,7 @@ pub async fn agent_write(
                 &result.content,
                 &result.reasoning_content,
                 &result.tool_calls,
+                capabilities.flavor == LlmProviderFlavor::DeepSeek,
             ));
 
             for t in &result.tool_calls {
@@ -1146,8 +1151,7 @@ mod tests {
         })
         .to_string();
 
-        let pack =
-            prepare_effective_context_pack(&project_path, &defaults, Some(&confirmed)).await;
+        let pack = prepare_effective_context_pack(&project_path, &defaults, Some(&confirmed)).await;
 
         assert_eq!(pack, confirmed);
         assert!(pack.contains("用户确认后的本章目标"));
