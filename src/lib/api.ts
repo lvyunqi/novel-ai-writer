@@ -65,6 +65,7 @@ export interface ChapterContextPreview {
     context_pack_version: number;
     schema?: string;
     current_chapter?: Record<string, unknown>;
+    project_bible?: Record<string, unknown>;
     chapter_contract?: {
         volume_title?: string;
         chapter_title?: string;

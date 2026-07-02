@@ -300,6 +300,71 @@ fn get_json_string(value: &serde_json::Value, key: &str) -> String {
         .to_string()
 }
 
+fn read_project_bible(project_path: &str) -> Option<serde_json::Value> {
+    let path = Path::new(project_path).join("config").join("theme.yaml");
+    let content = std::fs::read_to_string(path).ok()?;
+    serde_yaml::from_str::<serde_json::Value>(&content).ok()
+}
+
+fn json_string_vec(value: &serde_json::Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(|item| item.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn compact_project_bible(theme: Option<&serde_json::Value>) -> serde_json::Value {
+    let Some(theme) = theme else {
+        return json!({
+            "available": false,
+            "usage_instruction": "未读取到 config/theme.yaml；写作只能依赖大纲、前文和知识库。"
+        });
+    };
+
+    let volume_roles = theme
+        .get("volumes")
+        .and_then(|item| item.as_array())
+        .map(|volumes| {
+            volumes
+                .iter()
+                .take(8)
+                .map(|volume| {
+                    json!({
+                        "title": get_json_string(volume, "title"),
+                        "role": truncate_middle(&get_json_string(volume, "role"), 260),
+                        "summary": truncate_middle(&get_json_string(volume, "summary"), 320),
+                        "ending_handoff": truncate_middle(&get_json_string(volume, "ending_handoff"), 260),
+                        "forbidden_moves": json_string_vec(volume, "forbidden_moves"),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    json!({
+        "available": true,
+        "title": get_json_string(theme, "title"),
+        "genre": get_json_string(theme, "genre"),
+        "core_conflict": truncate_middle(&get_json_string(theme, "core_conflict"), 520),
+        "plot_outline": truncate_middle(&get_json_string(theme, "plot_outline"), 900),
+        "themes": json_string_vec(theme, "themes"),
+        "ending_direction": truncate_middle(&get_json_string(theme, "ending_direction"), 520),
+        "protagonist_arc": truncate_middle(&get_json_string(theme, "protagonist_arc"), 520),
+        "forbidden_moves": json_string_vec(theme, "forbidden_moves"),
+        "volume_roles": volume_roles,
+        "usage_instruction": "这是初始化小说时确认的全书方向，写作时必须保持题材、核心冲突、主题表达、结局方向和主角弧线一致；它不替代当前章节契约，但用于防止剧情跑偏。"
+    })
+}
+
 fn estimate_tokens_from_chars(chars: usize) -> usize {
     ((chars as f64) / 1.5).ceil() as usize
 }
@@ -1499,6 +1564,8 @@ pub async fn build_chapter_context_pack(
     }
 
     let outline_data = load_outline_data(project_path);
+    let project_bible_source = read_project_bible(project_path);
+    let project_bible = compact_project_bible(project_bible_source.as_ref());
     let chapter_contract =
         build_chapter_contract(outline_data.as_ref(), &request, &volume_folder, &mut gaps);
     let opening_bridge = build_opening_bridge(&previous);
@@ -1509,6 +1576,7 @@ pub async fn build_chapter_context_pack(
         &timelines,
     );
     let source_refs = json!({
+        "project_bible": if project_bible_source.is_some() { json!("config/theme.yaml") } else { serde_json::Value::Null },
         "outline": if outline_data.is_some() { json!("outline.yaml") } else { serde_json::Value::Null },
         "previous_chapters": previous.iter().map(|item| {
             json!({
@@ -1530,7 +1598,11 @@ pub async fn build_chapter_context_pack(
     let style_directives =
         build_style_directives(None, &request.active_skill_ids, &chapter_contract);
     let estimated_chars = legacy_text.chars().count();
-    let context_hash = stable_hash_hex(&legacy_text);
+    let context_hash = stable_hash_hex(&format!(
+        "{}\n{}",
+        legacy_text,
+        serde_json::to_string(&project_bible).unwrap_or_default()
+    ));
 
     let mut context = legacy.as_object().cloned().unwrap_or_default();
     context.insert("context_pack_version".to_string(), json!(2));
@@ -1541,6 +1613,7 @@ pub async fn build_chapter_context_pack(
     context.insert("chapter_contract".to_string(), chapter_contract);
     context.insert("opening_bridge".to_string(), opening_bridge);
     context.insert("continuity_facts".to_string(), json!(continuity_facts));
+    context.insert("project_bible".to_string(), project_bible);
     context.insert("context_gaps".to_string(), json!(gaps));
     context.insert(
         "knowledge_conflicts".to_string(),
@@ -1563,7 +1636,7 @@ pub async fn build_chapter_context_pack(
     context.insert("legacy".to_string(), legacy);
     context.insert(
         "usage_instruction".to_string(),
-        json!("写作前请优先读取 chapter_contract 与 opening_bridge；continuity_facts 是不可违背事实源；knowledge_conflicts 与 context_gaps 中标记 must_not_invent 的信息不得自行补设定。旧字段保留在 legacy 和同名顶层字段中用于兼容。"),
+        json!("写作前请优先读取 project_bible、chapter_contract 与 opening_bridge；project_bible 来自初始化时确认的全书方向，用于约束题材、核心冲突、主题表达、结局方向和主角弧线；continuity_facts 是不可违背事实源；knowledge_conflicts 与 context_gaps 中标记 must_not_invent 的信息不得自行补设定。旧字段保留在 legacy 和同名顶层字段中用于兼容。"),
     );
 
     serde_json::Value::Object(context)
@@ -1851,6 +1924,66 @@ mod tests {
         assert!(gaps
             .iter()
             .any(|gap| gap["kind"] == "previous_chapters_missing"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn context_pack_injects_project_bible_from_initial_theme() {
+        let dir = temp_project_dir();
+        let config_dir = dir.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("theme.yaml"),
+            r#"
+title: 双姝临朝
+genre: 穿越重生·古代权谋
+core_conflict: 双女主在前世敌对和今世朝堂危机之间寻找新秩序。
+plot_outline: 第一卷重生破局，第二卷夺回朝局主动权，最终重塑朝堂规则。
+themes:
+  - 信任重建
+  - 权力代价
+ending_direction: 双姝共同临朝，以制度而非私怨收束终局。
+protagonist_arc: 从互相猜忌到共同承担天下秩序。
+forbidden_moves:
+  - 不能让前世仇恨无代价消失
+volumes:
+  - title: 第一卷
+    role: 重生开局与临时结盟
+    summary: 双女主确认危机来源。
+    ending_handoff: 兽潮危机转入朝堂追查。
+    forbidden_moves:
+      - 不能提前彻底和解
+"#,
+        )
+        .unwrap();
+
+        let context =
+            build_chapter_context_pack(dir.to_str().unwrap(), ChapterContextRequest::default())
+                .await;
+
+        assert_eq!(context["project_bible"]["available"], json!(true));
+        assert_eq!(context["project_bible"]["title"], json!("双姝临朝"));
+        assert_eq!(
+            context["project_bible"]["genre"],
+            json!("穿越重生·古代权谋")
+        );
+        assert!(context["project_bible"]["core_conflict"]
+            .as_str()
+            .unwrap_or("")
+            .contains("前世敌对"));
+        assert!(context["project_bible"]["themes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("信任重建")));
+        assert_eq!(
+            context["source_refs"]["project_bible"],
+            json!("config/theme.yaml")
+        );
+        assert!(context["usage_instruction"]
+            .as_str()
+            .unwrap_or("")
+            .contains("初始化时确认的全书方向"));
 
         let _ = std::fs::remove_dir_all(dir);
     }

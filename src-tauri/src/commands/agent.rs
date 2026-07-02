@@ -20,7 +20,7 @@ use super::skill::{get_writing_style_guide_internal, query_writing_skill_interna
 use super::summaries::{read_summary_store, write_summary_store, TieredSummary};
 
 static CHAPTER_GENERATION_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-const WRITING_PROMPT_VERSION: &str = "novel_ai_writer.write.v2";
+const WRITING_PROMPT_VERSION: &str = "novel_ai_writer.write.v2.1";
 
 struct ChapterGenerationLockGuard {
     key: String,
@@ -524,14 +524,15 @@ fn build_final_writing_prompt(context_pack: &str) -> String {
         "最终正文阶段开始。\n\
 写作提示词版本：{version}\n\n\
 【最高优先级事实源】\n\
-以下确定性上下文包是本章最高事实源。必须优先遵守 `chapter_contract`、`opening_bridge`、`continuity_facts`、`context_gaps`、`knowledge_conflicts`。\n\n\
+以下确定性上下文包是本章最高事实源。必须优先遵守 `project_bible`、`chapter_contract`、`opening_bridge`、`continuity_facts`、`context_gaps`、`knowledge_conflicts`。\n\n\
 ```json\n{context_pack}\n```\n\n\
 【硬性规则】\n\
 1. 必须兑现 `chapter_contract.required_beats`，不得遗漏或替换成无关事件。\n\
 2. 必须从 `opening_bridge` 自然承接；若存在缺口，只能按缺口处理，不得补设定。\n\
 3. 必须遵守 `chapter_contract.forbidden_moves`。\n\
-4. 不得违背 `continuity_facts`；`context_gaps` 和 `knowledge_conflicts` 中的信息不得自行发明答案。\n\
-5. <story> 标签内只能写小说正文，不能写分析、提纲、读者说明、工具痕迹或 Markdown 报告。\n\n\
+4. `project_bible` 是初始化时确认的全书方向，必须保持题材、核心冲突、主题表达、主角弧线、结局方向和本卷角色不漂移；它不替代当前章节契约，但限制临场乱改大方向。\n\
+5. 不得违背 `continuity_facts`；`context_gaps` 和 `knowledge_conflicts` 中的信息不得自行发明答案。\n\
+6. <story> 标签内只能写小说正文，不能写分析、提纲、读者说明、工具痕迹或 Markdown 报告。\n\n\
 【风格建议】\n\
 风格建议服务于可读性，不能覆盖硬性事实规则。保持前文衔接、动作和对话具体、描写克制、长篇连贯。\n\n\
 现在禁止继续请求工具，只输出最终小说正文。必须使用 <story> 和 </story> 包裹正文，标签外不要输出任何解释。",
@@ -1162,6 +1163,11 @@ mod tests {
     fn final_writing_prompt_preserves_core_contract_rules() {
         let context_pack = serde_json::json!({
             "context_pack_version": 2,
+            "project_bible": {
+                "genre": "穿越重生·古代权谋",
+                "core_conflict": "双女主前世敌对，今世临时结盟。",
+                "ending_direction": "共同临朝"
+            },
             "chapter_contract": {
                 "required_beats": ["必须发生的事件"],
                 "forbidden_moves": ["禁止推进的关系"]
@@ -1180,6 +1186,8 @@ mod tests {
 
         assert!(prompt.contains(WRITING_PROMPT_VERSION));
         assert!(prompt.contains("最高事实源"));
+        assert!(prompt.contains("project_bible"));
+        assert!(prompt.contains("初始化时确认的全书方向"));
         assert!(prompt.contains("chapter_contract.required_beats"));
         assert!(prompt.contains("opening_bridge"));
         assert!(prompt.contains("chapter_contract.forbidden_moves"));

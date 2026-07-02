@@ -71,6 +71,16 @@ const splitRequirementItems = (text: string) => text
     .map(item => item.trim())
     .filter(Boolean);
 
+const previewString = (value: unknown) => typeof value === 'string' ? value.trim() : '';
+
+const previewStringList = (value: unknown) => Array.isArray(value)
+    ? value.map(item => previewString(item)).filter(Boolean)
+    : [];
+
+const truncatePreviewText = (value: string, max = 90) => (
+    value.length > max ? `${value.slice(0, max)}…` : value
+);
+
 const splitLabeledLine = (line: string): [string, string] | null => {
     const match = line.match(/^([^:：]{1,40})[:：](.+)$/);
     if (!match) return null;
@@ -1843,6 +1853,34 @@ export function Write() {
                                                     </span>
                                                     <span className="font-mono">{contextPreview.budget?.hash?.slice(0, 8)}</span>
                                                 </div>
+                                                {contextPreview.project_bible?.available === true && (
+                                                    <div className="rounded-md border border-primary/15 bg-primary/5 p-2 space-y-1.5">
+                                                        <div className="flex items-center justify-between gap-2">
+                                                            <div className="text-xs font-semibold text-foreground">全书方向</div>
+                                                            <span className="text-[10px] text-primary">已注入</span>
+                                                        </div>
+                                                        <div className="space-y-1 text-[11px] text-muted-foreground leading-relaxed">
+                                                            {previewString(contextPreview.project_bible.genre) && (
+                                                                <div>题材：{previewString(contextPreview.project_bible.genre)}</div>
+                                                            )}
+                                                            {previewString(contextPreview.project_bible.core_conflict) && (
+                                                                <div>核心冲突：{truncatePreviewText(previewString(contextPreview.project_bible.core_conflict))}</div>
+                                                            )}
+                                                            {previewStringList(contextPreview.project_bible.themes).length > 0 && (
+                                                                <div>主题：{previewStringList(contextPreview.project_bible.themes).slice(0, 4).join('、')}</div>
+                                                            )}
+                                                            {previewString(contextPreview.project_bible.protagonist_arc) && (
+                                                                <div>主角弧线：{truncatePreviewText(previewString(contextPreview.project_bible.protagonist_arc))}</div>
+                                                            )}
+                                                            {previewString(contextPreview.project_bible.ending_direction) && (
+                                                                <div>结局方向：{truncatePreviewText(previewString(contextPreview.project_bible.ending_direction))}</div>
+                                                            )}
+                                                            {previewStringList(contextPreview.project_bible.forbidden_moves).length > 0 && (
+                                                                <div>全书禁写：{previewStringList(contextPreview.project_bible.forbidden_moves).slice(0, 3).join('；')}</div>
+                                                            )}
+                                                        </div>
+                                                    </div>
+                                                )}
                                                 <div className="flex items-center justify-between">
                                                     <div className="text-xs font-semibold text-foreground">本章契约</div>
                                                     <span className={`text-[10px] ${isContractConfirmed ? 'text-green-500' : 'text-amber-500'}`}>

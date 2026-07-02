@@ -1,6 +1,6 @@
 import type { AiQualityReviewReport, ChapterContextPreview, SkillMeta } from './api';
 
-export const WRITING_PROMPT_VERSION = 'novel_ai_writer.write.v2';
+export const WRITING_PROMPT_VERSION = 'novel_ai_writer.write.v2.1';
 
 interface ChapterPromptInput {
     volumeTitle: string;
@@ -111,8 +111,9 @@ export function buildWritingUserPrompt(input: ChapterPromptInput) {
 
 ${customRequirements.trim() ? `## 本章特别要求（最高优先级，必须严格遵守）\n${customRequirements.trim()}\n` : ''}## 写作前准备
 1. 工具模型必须先完成资料查阅；非工具模型必须直接使用后端注入的确定性上下文包。
-2. 'chapter_contract'、'opening_bridge'、'continuity_facts'、'context_gaps' 是本章写作的核心契约。
-3. 遇到 'context_gaps' 或未确认信息，只能按缺口处理，不得自行补设定。
+2. 'project_bible' 是初始化时确认的全书方向，约束题材、核心冲突、主题表达、主角弧线、结局方向和本卷定位。
+3. 'chapter_contract'、'opening_bridge'、'continuity_facts'、'context_gaps' 是本章写作的核心契约。
+4. 遇到 'context_gaps' 或未确认信息，只能按缺口处理，不得自行补设定。
 
 ## 写作风格建议
 1. **开头衔接**：从 'opening_bridge' 自然承接上一章末尾，不重复交代，不突兀换场。
@@ -179,7 +180,7 @@ ${currentDraft.trim()}
 \`\`\`
 
 ## 修复原则
-1. 最高事实源仍是用户确认后的上下文包，尤其是 'chapter_contract'、'opening_bridge'、'continuity_facts'、'context_gaps'。
+1. 最高事实源仍是用户确认后的上下文包，尤其是 'project_bible'、'chapter_contract'、'opening_bridge'、'continuity_facts'、'context_gaps'。
 2. 优先修复本地质检和 AI 复检问题：缺失必写点、开头承接不足、状态/伏笔/时间线冲突、人物名称/身份不一致、禁写内容、截断、复读、工程提示泄漏。
 3. 保留旧稿中合格的场景、对白、情绪和节奏；不要为了修复而整章推翻，除非旧稿明显违背契约。
 4. 缺失的 required_beats 必须写成正文场景或有效对白，不能用总结式清单带过。
@@ -208,16 +209,17 @@ context_pack_version=${contextVersion(contextPack)}
 context_pack_hash=${contextHash(contextPack)}
 
 【硬性事实规则】
-1. 上下文包是最高事实源；若工具结果、记忆或用户临时要求冲突，以用户确认后的上下文包和章节契约为准。
+1. 上下文包是最高事实源；若工具结果、记忆或用户临时要求冲突，以用户确认后的上下文包、全书方向和章节契约为准。
 2. 'chapter_contract.required_beats' 必须兑现；不得遗漏、替换成无关事件或只用概述带过。
 3. 必须从 'opening_bridge' 自然承接上一章；若上下文包声明缺口，正文中不得自行补写未知前情。
 4. 必须遵守 'chapter_contract.forbidden_moves'，不得推进被禁止的剧情、关系、状态或设定。
-5. 'continuity_facts' 是不可违背事实；'context_gaps' 和 'knowledge_conflicts' 只能作为缺口处理，不能编造答案。
-6. 正文不得输出分析、提纲、读者说明、工具痕迹、Markdown 报告或“我将如何写”等元叙述。
+5. 'project_bible' 来自初始化确认稿，必须保持题材、核心冲突、主题、主角弧线、结局方向和本卷定位不漂移；它不替代章节契约，但禁止临场改写全书方向。
+6. 'continuity_facts' 是不可违背事实；'context_gaps' 和 'knowledge_conflicts' 只能作为缺口处理，不能编造答案。
+7. 正文不得输出分析、提纲、读者说明、工具痕迹、Markdown 报告或“我将如何写”等元叙述。
 
 【可用工具】
 • think_out_loud — 在执行其他操作前制定查阅计划；所有推演只能放在工具参数中。
-• prepare_chapter_context — 获取后端整理好的当前章节写作上下文包（大纲、前文、摘要、角色、伏笔、时间线）。
+• prepare_chapter_context — 获取后端整理好的当前章节写作上下文包（初始化全书方向、大纲、前文、摘要、角色、伏笔、时间线）。
 • get_outline — 查看整本小说的大纲，掌握全局走向。
 • search_knowledge — 搜索知识库中的人物、势力、地点、体系等设定详情。
 • list_chapters — 查看已写完的章节列表。
@@ -238,7 +240,7 @@ ${skillList}
 
 ` : ''}【工具阶段流程】
 1. 先调用 \`think_out_loud\`，列出需核实的事实、前文衔接点、required_beats、forbidden_moves${hasSkills ? ' 和 skill 执行重点' : ''}。
-2. 必须调用 \`prepare_chapter_context\`，优先使用其返回的 \`chapter_contract\`、\`opening_bridge\`、\`previous_chapters\`、角色状态、伏笔和时间线。
+2. 必须调用 \`prepare_chapter_context\`，优先使用其返回的 \`project_bible\`、\`chapter_contract\`、\`opening_bridge\`、\`previous_chapters\`、角色状态、伏笔和时间线。
 3. 上下文包不足时，再按需调用角色、伏笔、时间线、章节或知识库工具补齐细节；不要为了填充而重复查阅。
 4. 遇到不确定的人名、地名、门派名、功法名或状态变化，必须核实；核实不到就保留为缺口，不得编造。
 ${hasSkills ? '5. 查询和执行 skill 时必须保留优先级：先查 P1，再按需要查 P2/P3；冲突时说明内部取舍并服从更高优先级。\n6. 写作技巧查询必须转化为“本章执行指令”：叙事节奏、对话方式、情绪推进、禁用句式或场景处理，不要停留在泛泛技巧。\n7. 最后再次调用 `think_out_loud`，整理只供内部使用的写前提纲，确认事实约束与风格建议已分清。' : '5. 最后再次调用 `think_out_loud`，整理只供内部使用的写前提纲，确认事实约束与风格建议已分清。'}

@@ -1041,23 +1041,153 @@ fn project_style_skill_id(project_path: &str) -> String {
     format!("project_style_{}", stable_content_hash(project_path))
 }
 
-fn default_project_style_summary(project_title: &str) -> SkillSummary {
+fn read_project_theme(project_path: &str) -> Option<serde_json::Value> {
+    let path = Path::new(project_path).join("config").join("theme.yaml");
+    let content = std::fs::read_to_string(path).ok()?;
+    serde_yaml::from_str::<serde_json::Value>(&content).ok()
+}
+
+fn json_theme_string(theme: Option<&serde_json::Value>, key: &str) -> String {
+    theme
+        .and_then(|value| value.get(key))
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn json_theme_string_vec(theme: Option<&serde_json::Value>, key: &str) -> Vec<String> {
+    theme
+        .and_then(|value| value.get(key))
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn push_unique_summary_line(lines: &mut Vec<String>, line: impl Into<String>) {
+    let line = line.into();
+    let trimmed = line.trim();
+    if !trimmed.is_empty() && !lines.iter().any(|item| item == trimmed) {
+        lines.push(trimmed.to_string());
+    }
+}
+
+fn default_project_style_summary(
+    project_title: &str,
+    theme: Option<&serde_json::Value>,
+) -> SkillSummary {
+    let genre = json_theme_string(theme, "genre");
+    let core_conflict = json_theme_string(theme, "core_conflict");
+    let plot_outline = json_theme_string(theme, "plot_outline");
+    let ending_direction = json_theme_string(theme, "ending_direction");
+    let protagonist_arc = json_theme_string(theme, "protagonist_arc");
+    let themes = json_theme_string_vec(theme, "themes");
+    let forbidden_moves = json_theme_string_vec(theme, "forbidden_moves");
+
+    let mut core_characteristics = vec![
+        "优先保持本书已有章节形成的表达习惯，不生硬模仿外部作品。".into(),
+        "正文风格必须服务当前章节契约、人物状态和长篇连续性。".into(),
+    ];
+    if !genre.is_empty() {
+        push_unique_summary_line(&mut core_characteristics, format!("题材基调：{}。", genre));
+    }
+    if !core_conflict.is_empty() {
+        push_unique_summary_line(
+            &mut core_characteristics,
+            format!(
+                "核心冲突必须长期贯穿：{}。",
+                compact_text_sample(&core_conflict, 140)
+            ),
+        );
+    }
+    if !themes.is_empty() {
+        push_unique_summary_line(
+            &mut core_characteristics,
+            format!("主题表达要稳定围绕：{}。", themes.join("、")),
+        );
+    }
+    if !protagonist_arc.is_empty() {
+        push_unique_summary_line(
+            &mut core_characteristics,
+            format!(
+                "主角弧线不得漂移：{}。",
+                compact_text_sample(&protagonist_arc, 140)
+            ),
+        );
+    }
+
+    let mut style_portrait = vec![
+        "沿用本书已确认章节的句长、镜头密度、对白节奏和叙事颗粒度。".into(),
+        "优先复现本书核心人物的口吻差异和情绪表达方式。".into(),
+    ];
+    if !plot_outline.is_empty() {
+        push_unique_summary_line(
+            &mut style_portrait,
+            format!(
+                "所有局部场景都要贴合全书走向：{}。",
+                compact_text_sample(&plot_outline, 180)
+            ),
+        );
+    }
+
+    let mut ending_hook_model = vec!["章尾用新信息、新风险或关系变化收束，避免机械悬念。".into()];
+    if !ending_direction.is_empty() {
+        push_unique_summary_line(
+            &mut ending_hook_model,
+            format!(
+                "中后期推进要服务结局方向：{}。",
+                compact_text_sample(&ending_direction, 140)
+            ),
+        );
+    }
+
+    let mut banned_writing_patterns = vec![
+        "不要用提纲式句子代替正文场景。".into(),
+        "不要输出作者说明、分析报告或写作计划。".into(),
+    ];
+    for item in forbidden_moves {
+        push_unique_summary_line(
+            &mut banned_writing_patterns,
+            format!("不得违背初始化禁写方向：{}。", item),
+        );
+    }
+
+    let mut suitable_genres = vec!["当前项目".into()];
+    if !genre.is_empty() {
+        push_unique_summary_line(&mut suitable_genres, genre.clone());
+    }
+
     SkillSummary {
         schema_version: 2,
-        overall_style: format!(
-            "《{}》项目内生风格 skill：以本书已确认章节为准，统一叙事视角、节奏、对白习惯、情绪推进和章尾收束。",
-            project_title
-        ),
-        core_characteristics: vec![
-            "优先保持本书已有章节形成的表达习惯，不生硬模仿外部作品。".into(),
-            "正文风格必须服务当前章节契约、人物状态和长篇连续性。".into(),
-        ],
+        overall_style: if !core_conflict.is_empty() || !genre.is_empty() {
+            let genre_label = if genre.is_empty() {
+                String::new()
+            } else {
+                format!("「{}」", genre)
+            };
+            format!(
+                "《{}》项目内生风格 skill：以初始化确认的{}全书方向与本书已确认章节为准，统一叙事视角、节奏、对白习惯、情绪推进和章尾收束；核心冲突、主题、主角弧线与结局方向不得漂移。",
+                project_title, genre_label
+            )
+        } else {
+            format!(
+                "《{}》项目内生风格 skill：以本书已确认章节为准，统一叙事视角、节奏、对白习惯、情绪推进和章尾收束。",
+                project_title
+            )
+        },
+        core_characteristics,
         strengths: vec!["可随章节保存不断沉淀本书自己的风格约束。".into()],
-        suitable_genres: vec!["当前项目".into()],
-        style_portrait: vec![
-            "沿用本书已确认章节的句长、镜头密度、对白节奏和叙事颗粒度。".into(),
-            "优先复现本书核心人物的口吻差异和情绪表达方式。".into(),
-        ],
+        suitable_genres,
+        style_portrait,
         pacing_model: vec![
             "开篇承接上一章有效动作或情绪余波，中段推进本章必写点，结尾留下自然变化或钩子。".into(),
         ],
@@ -1074,12 +1204,38 @@ fn default_project_style_summary(project_title: &str) -> SkillSummary {
             source_chapters: Vec::new(),
         }],
         dialogue_methods: Vec::new(),
-        ending_hook_model: vec!["章尾用新信息、新风险或关系变化收束，避免机械悬念。".into()],
-        banned_writing_patterns: vec![
-            "不要用提纲式句子代替正文场景。".into(),
-            "不要输出作者说明、分析报告或写作计划。".into(),
-        ],
+        ending_hook_model,
+        banned_writing_patterns,
     }
+}
+
+fn is_generic_project_style_summary(summary: &SkillSummary, project_title: &str) -> bool {
+    summary.overall_style.trim().is_empty()
+        || (summary
+            .overall_style
+            .contains(&format!("《{}》项目内生风格 skill", project_title))
+            && !summary.overall_style.contains("初始化确认")
+            && summary
+                .core_characteristics
+                .iter()
+                .all(|item| !item.contains("核心冲突") && !item.contains("题材基调")))
+}
+
+fn enrich_project_style_summary_from_theme(
+    skill_dir: &Path,
+    project_title: &str,
+    theme: Option<&serde_json::Value>,
+) -> Result<bool, String> {
+    if theme.is_none() {
+        return Ok(false);
+    }
+    let existing = read_skill_summary(skill_dir);
+    if !is_generic_project_style_summary(&existing, project_title) {
+        return Ok(false);
+    }
+    let enriched = default_project_style_summary(project_title, theme);
+    write_skill_summary(skill_dir, &enriched)?;
+    Ok(true)
 }
 
 fn make_chapter_id(index: usize, title: &str, content: &str) -> String {
@@ -2700,11 +2856,21 @@ pub async fn ensure_project_style_skill(
         .map(str::trim)
         .filter(|item| !item.is_empty())
         .unwrap_or("当前小说");
+    let project_theme = read_project_theme(&project_path);
 
     if skill_dir.exists() {
         let mut meta = read_skill_meta(&skill_dir)?;
+        let mut changed = false;
         if meta.status != "ready" {
             meta.status = "ready".into();
+            changed = true;
+        }
+        if enrich_project_style_summary_from_theme(&skill_dir, title, project_theme.as_ref())? {
+            meta.capability_scores
+                .insert("project_bible_alignment".into(), 0.86);
+            changed = true;
+        }
+        if changed {
             meta.updated_at = now;
             write_skill_meta(&skill_dir, &meta)?;
         }
@@ -2723,6 +2889,9 @@ pub async fn ensure_project_style_skill(
 
     let mut capability_scores = HashMap::new();
     capability_scores.insert("project_style_consistency".into(), 0.85);
+    if project_theme.is_some() {
+        capability_scores.insert("project_bible_alignment".into(), 0.86);
+    }
     let meta = SkillMeta {
         id,
         name: format!("《{}》本书风格", title),
@@ -2737,7 +2906,10 @@ pub async fn ensure_project_style_skill(
         capability_scores,
     };
     write_skill_meta(&skill_dir, &meta)?;
-    write_skill_summary(&skill_dir, &default_project_style_summary(title))?;
+    write_skill_summary(
+        &skill_dir,
+        &default_project_style_summary(title, project_theme.as_ref()),
+    )?;
     Ok(ProjectStyleSkillResult {
         skill: meta,
         created: true,
@@ -5378,12 +5550,61 @@ mod tests {
 
     #[test]
     fn default_project_style_summary_has_executable_rules() {
-        let summary = default_project_style_summary("测试书");
+        let summary = default_project_style_summary("测试书", None);
         assert_eq!(summary.schema_version, 2);
         assert!(!summary.style_portrait.is_empty());
         assert!(!summary.pacing_model.is_empty());
         assert!(!summary.banned_writing_patterns.is_empty());
         assert!(summary.overall_style.contains("测试书"));
+    }
+
+    #[test]
+    fn project_style_summary_uses_initial_theme_direction() {
+        let theme = serde_json::json!({
+            "genre": "穿越重生·古代权谋",
+            "core_conflict": "双女主在前世敌对和今世朝堂危机之间寻找新秩序。",
+            "plot_outline": "第一卷重生破局，第二卷夺回朝局主动权，最终重塑朝堂规则。",
+            "themes": ["信任重建", "权力代价"],
+            "ending_direction": "双姝共同临朝，以制度而非私怨收束终局。",
+            "protagonist_arc": "从互相猜忌到共同承担天下秩序。",
+            "forbidden_moves": ["不能让前世仇恨无代价消失"]
+        });
+
+        let summary = default_project_style_summary("双姝临朝", Some(&theme));
+
+        assert!(summary.overall_style.contains("初始化确认"));
+        assert!(summary
+            .suitable_genres
+            .contains(&"穿越重生·古代权谋".to_string()));
+        assert!(summary
+            .core_characteristics
+            .iter()
+            .any(|item| item.contains("核心冲突") && item.contains("前世敌对")));
+        assert!(summary
+            .core_characteristics
+            .iter()
+            .any(|item| item.contains("信任重建")));
+        assert!(summary
+            .ending_hook_model
+            .iter()
+            .any(|item| item.contains("结局方向") && item.contains("共同临朝")));
+        assert!(summary
+            .banned_writing_patterns
+            .iter()
+            .any(|item| item.contains("前世仇恨")));
+    }
+
+    #[test]
+    fn project_style_summary_migration_only_replaces_generic_default() {
+        let generic = default_project_style_summary("双姝临朝", None);
+        let mature = SkillSummary {
+            overall_style: "成熟的人工风格摘要，保留独特句法。".into(),
+            core_characteristics: vec!["人工确认的低饱和权谋语气。".into()],
+            ..SkillSummary::default()
+        };
+
+        assert!(is_generic_project_style_summary(&generic, "双姝临朝"));
+        assert!(!is_generic_project_style_summary(&mature, "双姝临朝"));
     }
 
     #[test]

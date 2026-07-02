@@ -29,6 +29,7 @@
 - P2 writing prompt contract is implemented: Write uses versioned prompt templates, final backend generation uses one hard-rule prompt for tool and non-tool models, and prompt contract string tests guard required constraints.
 - P0 ContextPackV2 relationship/style gaps are implemented: continuity facts include confirmed relationships, and context preview can inject skill-derived executable style directives with banned phrases, pacing, emotion methods, and source entries.
 - Writing skill injection is explicit and prioritized: the writing page can enable/disable skill use, select multiple skills, reorder P1/P2/P3 priority, and optionally maintain a project-specific evolving style skill from saved chapters.
+- Chapter writing now injects initialization-time whole-book direction as `project_bible` in ContextPackV2, shows it in the Write page context preview, and seeds/migrates the project style skill from `config/theme.yaml` so genre, core conflict, themes, protagonist arc, ending direction, and forbidden moves are concrete writing constraints.
 - P0 ContextPackV2 edge cases are implemented: chapter matching supports id/filename/index, volume title/folder matching is normalized, outline fallback returns nearby gap context, long-context previous chapters are ordered by foundation/checkpoint/recent relevance, and the writing UI shows char/token budget plus truncation risk.
 - P3 Quality Gate structural governance is implemented: local checks can flag character-state conflicts, resolved plot-thread regressions, timeline order anomalies, custom forbidden phrases, and user-configured warning/blocking severities.
 - P5 Stage 3 global skill synthesis is implemented: style summaries now carry v2 structured fields for style portrait, pacing, emotion, character, dialogue, ending hooks, and banned-writing patterns, and context preview consumes those fields as executable directives.
@@ -36,6 +37,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added initialization-direction injection for writing: ContextPackV2 now carries a compact `project_bible` from `config/theme.yaml`, final/tool/frontend writing prompts treat it as whole-book direction, Write shows an "全书方向 · 已注入" preview, and project style skill creation/migration seeds concrete direction from theme.yaml instead of a generic style summary.
 - Fixed combined quality-state handling after AI review: the Write page now merges local and AI review status, blocks long-term-memory extraction when AI review still warns, and passes the AI review report plus current draft into quality-repair prompts so issues like inconsistent character names can be repaired from the original text.
 - Refined self-evolving project style skill updates: saved chapters now produce a deterministic style fingerprint and only add a new project-style sample when the chapter meaningfully differs from existing samples; duplicate/similar saves are skipped, and skill `updated_at` is refreshed only when a real sample is added.
 - Fixed AI quality review synchronization for required beats: AI review now returns structured per-beat semantic coverage, normalizes model output defensively, downgrades impossible pass states, and the Write page syncs full AI-covered required beats back into the local quality summary instead of leaving stale `0/N missing` keyword false positives.
@@ -66,9 +68,14 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Smoke test quality repair after AI review in the release app: run AI review with a name-consistency warning, confirm the main quality card shows warning instead of green, click quality repair, and confirm the repair prompt includes the AI issue and current draft.
+- Smoke test writing generation in the release app: refresh context preview for an initialized project, confirm "全书方向 · 已注入" matches theme.yaml, generate/repair one chapter, and inspect debug logs to confirm `project_bible` plus selected skills enter the request.
 
 ## Verification Baseline
+- `cargo test --manifest-path src-tauri/Cargo.toml agent_context -- --nocapture` passed after project_bible injection: 10 tests.
+- `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed after theme-seeded project style summary: 17 tests.
+- `cargo test --manifest-path src-tauri/Cargo.toml agent::tests -- --nocapture` passed after final prompt project_bible rules: 4 tests.
+- `npm run build` passed for the Write page project_bible preview with the existing large Vite chunk warning.
+- `git diff --check -- src-tauri/src/commands/agent.rs src-tauri/src/commands/agent_context.rs src-tauri/src/commands/skill.rs src/lib/api.ts src/lib/writingPrompt.ts src/pages/Write.tsx` passed with only Windows LF-to-CRLF warnings.
 - `npm run build` passed for combined local/AI quality status and AI-review repair prompt injection with the existing large Vite chunk warning.
 - `git diff --check -- src/pages/Write.tsx src/lib/writingPrompt.ts` passed with only Windows LF-to-CRLF warnings.
 - `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for project-style drift/similarity gating: 15 tests.
