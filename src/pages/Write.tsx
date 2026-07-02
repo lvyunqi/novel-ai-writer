@@ -7,7 +7,7 @@ import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
 import { applyStateDelta, checkStateDeltaSync, checkWriteQuality, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, type ChapterContextPreview, type QualityContext, type QualityReport, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
-import { buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION } from '../lib/writingPrompt';
+import { buildQualityRevisionUserPrompt, buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION } from '../lib/writingPrompt';
 
 // 借用大纲页面的类型定义，也可将其抽取为公共类型
 interface OutlineNode {
@@ -114,6 +114,7 @@ export function Write() {
     const [isSidebarOpen, setIsSidebarOpen] = useState(true);     // 右侧边栏 AI
     const [isLeftSidebarOpen, setIsLeftSidebarOpen] = useState(true); // 左侧边栏 目录
     const [isGenerating, setIsGenerating] = useState(false);
+    const [generationMode, setGenerationMode] = useState<'write' | 'quality-repair'>('write');
     const [isSaving, setIsSaving] = useState(false);
     // Agent 模式：AI 通过工具自主查阅知识库/前文，不再预塞上下文
     const [agentActions, setAgentActions] = useState<string[]>([]);
@@ -917,20 +918,20 @@ export function Write() {
         }
     };
 
-    const handleGenerate = async () => {
+    const ensureGenerationContextReady = async () => {
         if (!selectedChapter || !projectPath) return;
 
         if (!contextPreview) {
             setRightPanelMode('review');
             await handlePreviewContext();
             showToast('已生成上下文预览，请确认本章契约后再开始生成', 'warning');
-            return;
+            return null;
         }
 
         if (!isContractConfirmed) {
             setRightPanelMode('review');
             showToast('请先确认本章契约，避免模型读取未确认的上下文', 'warning');
-            return;
+            return null;
         }
 
         const previewChapIndex = getSelectedVolumeChapterIndex();
@@ -948,7 +949,7 @@ export function Write() {
         );
         if (!freshPreview) {
             showToast('上下文过期检查失败，请重新刷新上下文预览', 'error');
-            return;
+            return null;
         }
         const currentHash = contextPreview.budget?.hash;
         const freshHash = freshPreview.budget?.hash;
@@ -958,11 +959,28 @@ export function Write() {
             setIsContractConfirmed(false);
             setRightPanelMode('review');
             showToast('项目内容已变化，上下文预览已过期，请复核契约后再生成', 'warning');
-            return;
+            return null;
         }
 
+        return true;
+    };
+
+    const runChapterAgentGeneration = async (options: {
+        prompt: string;
+        systemPrompt: string;
+        confirmedContextPack: ChapterContextPreview | null;
+        involvedChars: string[];
+        volumeChapIndex: number;
+        clearEditorBeforeStart: boolean;
+        mode: 'write' | 'quality-repair';
+    }) => {
+        if (!selectedChapter || !projectPath) return;
+
         setIsGenerating(true);
-        setContent(''); // 清空准备写入
+        setGenerationMode(options.mode);
+        if (options.clearEditorBeforeStart) {
+            setContent(''); // 普通生成会覆盖旧稿；质检修复保留旧稿直到新正文流入。
+        }
         setAgentActions([]); // 清空思考日志
         setQualityReport(null);
         setQualityError('');
@@ -972,39 +990,19 @@ export function Write() {
         // 更新大纲中章节状态为"进行中"
         await updateChapterStatus(selectedChapter.node, 'in_progress');
 
+        const unlisteners: Array<() => void> = [];
+        const cleanupListeners = () => {
+            while (unlisteners.length > 0) {
+                const unlisten = unlisteners.pop();
+                try {
+                    unlisten?.();
+                } catch (error) {
+                    console.warn('清理生成监听器失败', error);
+                }
+            }
+        };
+
         try {
-            // 展示给模型使用全书连续章号；后端上下文定位仍使用卷内章号。
-            const currentVol = outline.find(v => v.id === selectedChapter.volId);
-            const chaptersInVol = currentVol?.children?.filter(c => c.level === 2) || [];
-            const globalChapIndex = getSelectedChapterIndex() || 1;
-            const volumeChapIndex = getSelectedVolumeChapterIndex() || 1;
-            const totalChapsInVol = chaptersInVol.length;
-            const totalChapsInBook = getTotalChaptersInBook();
-
-            // 构建版本化 prompt：章节元信息在前端组装，事实契约由确认后的上下文包提供。
-            const involvedChars = selectedChapter.node.characters_involved || [];
-            const confirmedContextPack = buildConfirmedContextPack();
-            const promptContextPack = confirmedContextPack || contextPreview;
-            const prompt = buildWritingUserPrompt({
-                volumeTitle: selectedChapter.volTitle,
-                chapterTitle: selectedChapter.node.title,
-                chapterSummary: selectedChapter.node.summary,
-                volumeChapterIndex: volumeChapIndex,
-                chapterIndex: globalChapIndex,
-                totalChaptersInVolume: totalChapsInVol,
-                totalChaptersInBook: totalChapsInBook || undefined,
-                keyEventsText: localKeyEvents,
-                involvedCharacters: involvedChars,
-                customRequirements: localCustomReqs,
-                contextPack: promptContextPack,
-            });
-            const systemPrompt = buildWritingSystemPrompt({
-                contextPack: promptContextPack,
-                activeSkillIds,
-                availableSkills,
-            });
-
-            // 注册监听器
             // 注册监听器
             let isInStory = false;
             let fullText = ''; // 缓存完整原始文本用于解析标签
@@ -1042,10 +1040,12 @@ export function Write() {
                     }
                 }
             });
+            unlisteners.push(unlistenToken);
 
             const unlistenAction = await listen<string>('agent-action', (event) => {
                 setAgentActions(prev => [...prev, event.payload]);
             });
+            unlisteners.push(unlistenAction);
 
             // 思维链 token（reasoning_content）— 显示为"模型正在深度思考"
             let reasoningChunkCount = 0;
@@ -1060,14 +1060,13 @@ export function Write() {
                     });
                 }
             });
+            unlisteners.push(unlistenReasoning);
 
             const unlistenDone = await listen<string>('chat-done', () => {
                 setIsGenerating(false);
-                unlistenToken();
-                unlistenAction();
-                unlistenReasoning();
-                unlistenDone();
+                cleanupListeners();
             });
+            unlisteners.push(unlistenDone);
 
             // 触发 AI Agent 带有自主思考和查阅能力的流式生成
             const result = await invoke<any>('agent_write', {
@@ -1084,11 +1083,11 @@ export function Write() {
                 chapterTitle: selectedChapter.node.title,
                 chapterId: selectedChapter.chapId,
                 chapterFilename: chapterFilename(selectedChapter.node.title),
-                chapterIndex: volumeChapIndex,
-                involvedCharacters: involvedChars,
-                confirmedContextPack: confirmedContextPack ? JSON.stringify(confirmedContextPack) : null,
-                systemPrompt,
-                userPrompt: prompt,
+                chapterIndex: options.volumeChapIndex,
+                involvedCharacters: options.involvedChars,
+                confirmedContextPack: options.confirmedContextPack ? JSON.stringify(options.confirmedContextPack) : null,
+                systemPrompt: options.systemPrompt,
+                userPrompt: options.prompt,
                 temperature: 0.8,
                 maxTokens: normalizeMaxTokens(llmMaxTokens),
                 maxToolRounds: null,
@@ -1109,9 +1108,115 @@ export function Write() {
 
         } catch (err) {
             console.error('生成失败', err);
-            setIsGenerating(false);
             setContent(prev => prev + '\n\n[AI 生成发生错误: ' + err + ']');
+        } finally {
+            cleanupListeners();
+            setIsGenerating(false);
         }
+    };
+
+    const buildChapterPromptParts = () => {
+        if (!selectedChapter || !contextPreview) return null;
+        // 展示给模型使用全书连续章号；后端上下文定位仍使用卷内章号。
+        const currentVol = outline.find(v => v.id === selectedChapter.volId);
+        const chaptersInVol = currentVol?.children?.filter(c => c.level === 2) || [];
+        const globalChapIndex = getSelectedChapterIndex() || 1;
+        const volumeChapIndex = getSelectedVolumeChapterIndex() || 1;
+        const totalChapsInVol = chaptersInVol.length;
+        const totalChapsInBook = getTotalChaptersInBook();
+        const involvedChars = selectedChapter.node.characters_involved || [];
+        const confirmedContextPack = buildConfirmedContextPack();
+        const promptContextPack = confirmedContextPack || contextPreview;
+        const baseInput = {
+            volumeTitle: selectedChapter.volTitle,
+            chapterTitle: selectedChapter.node.title,
+            chapterSummary: selectedChapter.node.summary,
+            volumeChapterIndex: volumeChapIndex,
+            chapterIndex: globalChapIndex,
+            totalChaptersInVolume: totalChapsInVol,
+            totalChaptersInBook: totalChapsInBook || undefined,
+            keyEventsText: localKeyEvents,
+            involvedCharacters: involvedChars,
+            customRequirements: localCustomReqs,
+            contextPack: promptContextPack,
+        };
+        return {
+            baseInput,
+            confirmedContextPack,
+            promptContextPack,
+            involvedChars,
+            volumeChapIndex,
+        };
+    };
+
+    const handleGenerate = async () => {
+        if (!selectedChapter || !projectPath) return;
+        const ready = await ensureGenerationContextReady();
+        if (!ready) return;
+
+        const promptParts = buildChapterPromptParts();
+        if (!promptParts) return;
+
+        const prompt = buildWritingUserPrompt(promptParts.baseInput);
+        const systemPrompt = buildWritingSystemPrompt({
+            contextPack: promptParts.promptContextPack,
+            activeSkillIds,
+            availableSkills,
+        });
+
+        await runChapterAgentGeneration({
+            prompt,
+            systemPrompt,
+            confirmedContextPack: promptParts.confirmedContextPack,
+            involvedChars: promptParts.involvedChars,
+            volumeChapIndex: promptParts.volumeChapIndex,
+            clearEditorBeforeStart: true,
+            mode: 'write',
+        });
+    };
+
+    const handleRepairFromQuality = async () => {
+        if (!selectedChapter || !projectPath || !content.trim()) return;
+        const ready = await ensureGenerationContextReady();
+        if (!ready) return;
+
+        const latestQuality = (!qualityReport || isQualityStale)
+            ? await runQualityCheck({ content, expectStoryTags: false, notify: true })
+            : qualityReport;
+        if (!latestQuality) {
+            showToast('质检报告不可用，无法按质检修复', 'error');
+            return;
+        }
+        if (latestQuality.status === 'pass' && latestQuality.issues.length === 0) {
+            showToast('当前质检通过，无需按质检修复', 'success');
+            return;
+        }
+
+        const promptParts = buildChapterPromptParts();
+        if (!promptParts) return;
+
+        const prompt = buildQualityRevisionUserPrompt({
+            ...promptParts.baseInput,
+            currentDraft: content,
+            qualityStatus: latestQuality.status,
+            qualityIssues: latestQuality.issues,
+            qualityMetrics: latestQuality.metrics,
+        });
+        const systemPrompt = buildWritingSystemPrompt({
+            contextPack: promptParts.promptContextPack,
+            activeSkillIds,
+            availableSkills,
+        });
+
+        await runChapterAgentGeneration({
+            prompt,
+            systemPrompt,
+            confirmedContextPack: promptParts.confirmedContextPack,
+            involvedChars: promptParts.involvedChars,
+            volumeChapIndex: promptParts.volumeChapIndex,
+            clearEditorBeforeStart: false,
+            mode: 'quality-repair',
+        });
     };
 
     const qualityStatusText = qualityReport?.status === 'pass'
@@ -1278,7 +1383,9 @@ export function Write() {
                                 <div className="flex flex-col items-center max-w-md w-full px-6">
                                     <RefreshCw className="w-10 h-10 text-primary animate-spin mb-5" />
                                     <p className="text-primary font-bold text-lg tracking-widest animate-pulse mb-6">
-                                        {agentActions.length > 0 ? 'Agent 自主查阅中...' : 'AI 正在注入灵魂...'}
+                                        {generationMode === 'quality-repair'
+                                            ? 'AI 正在按质检修复...'
+                                            : agentActions.length > 0 ? 'Agent 自主查阅中...' : 'AI 正在注入灵魂...'}
                                     </p>
 
                                     {/* Agent 工具调用实时日志 */}
@@ -1310,7 +1417,9 @@ export function Write() {
                                     <p className="text-muted-foreground text-xs mt-4 opacity-60">
                                         {agentActions.length > 0
                                             ? `已完成 ${agentActions.length} 次自主查阅`
-                                            : '模型正在构思最佳剧情走向'
+                                            : generationMode === 'quality-repair'
+                                                ? '模型正在保留可用旧稿并补齐问题'
+                                                : '模型正在构思最佳剧情走向'
                                         }
                                     </p>
                                     <button
@@ -1603,6 +1712,15 @@ export function Write() {
                                                 title="加入设置页调试日志"
                                             >
                                                 <Bug className="w-3 h-3" />
+                                            </button>
+                                            <button
+                                                onClick={handleRepairFromQuality}
+                                                disabled={isGenerating || isCheckingQuality || !content.trim()}
+                                                className="flex items-center px-2 py-1 bg-amber-500/10 text-amber-600 dark:text-amber-400 rounded-md hover:bg-amber-500/20 transition-colors text-[11px] font-medium disabled:opacity-50"
+                                                title="携带当前正文、质检问题和确认上下文，让 AI 修复/补写本章"
+                                            >
+                                                <ShieldAlert className="w-3 h-3 mr-1" />
+                                                按质检修复
                                             </button>
                                             <button
                                                 onClick={() => runQualityCheck({ content, expectStoryTags: false, notify: true })}
@@ -1977,10 +2095,12 @@ export function Write() {
                                 <button
                                     className="w-full flex items-center justify-center py-3 bg-primary text-primary-foreground rounded-xl shadow-md shadow-primary/20 hover:bg-primary/90 transition-all font-bold text-sm disabled:opacity-50"
                                     onClick={handleGenerate}
-                                    disabled={isGenerating}
+                                    disabled={isGenerating || isCheckingQuality}
                                 >
                                     {isGenerating ? <RefreshCw className="w-4 h-4 mr-2 animate-spin" /> : <Sparkles className="w-4 h-4 mr-2" />}
-                                    {isGenerating ? 'AI 正在疯狂码字...' : 'AI 一键生成本章'}
+                                    {isGenerating
+                                        ? generationMode === 'quality-repair' ? 'AI 正在修复本章...' : 'AI 正在疯狂码字...'
+                                        : 'AI 一键生成本章'}
                                 </button>
                                 <p className="text-center text-[10px] text-muted-foreground mt-2 opacity-60">
                                     警告：生成将会覆盖当前编辑框内的文本

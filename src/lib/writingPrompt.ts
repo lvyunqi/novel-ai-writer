@@ -16,6 +16,19 @@ interface ChapterPromptInput {
     contextPack: ChapterContextPreview;
 }
 
+interface QualityRevisionPromptInput extends ChapterPromptInput {
+    currentDraft: string;
+    qualityStatus: string;
+    qualityIssues: Array<{
+        code: string;
+        severity: string;
+        message: string;
+        evidence?: string;
+        suggested_action?: string;
+    }>;
+    qualityMetrics: object;
+}
+
 interface SystemPromptInput {
     contextPack: ChapterContextPreview;
     activeSkillIds: string[];
@@ -33,6 +46,21 @@ const activatedSkillLines = (availableSkills: SkillMeta[], activeSkillIds: strin
         .filter(skill => activeSkillIds.includes(skill.id))
         .map(skill => `- **${skill.name}**(skill_id=${skill.id}): ${skill.description}`)
         .join('\n');
+
+const summarizeQualityIssues = (issues: QualityRevisionPromptInput['qualityIssues']) =>
+    issues.length > 0
+        ? issues.map((issue, index) => {
+            const parts = [
+                `${index + 1}. [${issue.severity}] ${issue.code}`,
+                `问题：${issue.message}`,
+            ];
+            if (issue.evidence) parts.push(`证据：${issue.evidence}`);
+            if (issue.suggested_action) parts.push(`建议：${issue.suggested_action}`);
+            return parts.join('\n   ');
+        }).join('\n')
+        : '无明确问题；若当前草稿已达标，只做轻微润色并保持事实连续。';
+
+const safeJsonBlock = (value: unknown) => JSON.stringify(value, null, 2);
 
 /**
  * 构建写作用户提示词，只放章节定位和最终交付要求，具体事实约束由上下文包契约承载。
@@ -80,6 +108,69 @@ ${customRequirements.trim() ? `## 本章特别要求（最高优先级，必须�
 1. 必须将小说正文内容用 <story> 和 </story> 标签包裹。
 2. <story> 标签内只能写小说正文，不得写报告、分析、提纲、读者说明或工具痕迹。
 3. 直接输出正文，无需输出章节号。保证这是全书第${chapterIndex}章、「${volumeTitle}」第${volumeChapterIndex}章应有的节奏。${volumeChapterIndex === 1 ? '注意本卷开篇氛围。' : ''}${volumeChapterIndex === totalChaptersInVolume ? '作为本卷末章，推向高潮并收束。' : ''}`;
+}
+
+/**
+ * 构建“按质检修复/补写”提示词。旧稿只作为待修订文本，事实仍以确认后的上下文包为准。
+ */
+export function buildQualityRevisionUserPrompt(input: QualityRevisionPromptInput) {
+    const {
+        volumeTitle,
+        chapterTitle,
+        chapterSummary,
+        volumeChapterIndex,
+        chapterIndex,
+        totalChaptersInVolume,
+        totalChaptersInBook,
+        keyEventsText,
+        involvedCharacters,
+        customRequirements,
+        contextPack,
+        currentDraft,
+        qualityStatus,
+        qualityIssues,
+        qualityMetrics,
+    } = input;
+
+    return `请根据质检报告修复并补写本章小说正文。
+
+## 当前章节定位
+你正在修订的是：**全书第${chapterIndex}章** / 「${volumeTitle}」第${volumeChapterIndex}章（本卷共${totalChaptersInVolume}章${totalChaptersInBook ? `，全书共${totalChaptersInBook}章` : ''}）
+章节标题：${chapterTitle}
+章节核心概要：${chapterSummary}
+关键事件：${keyEventsText.trim() ? keyEventsText.replace(/\n/g, '，') : '无特定限制'}
+涉及人物：${involvedCharacters.join('、') || '未指定'}
+写作提示词版本：${WRITING_PROMPT_VERSION}
+上下文包版本：${contextVersion(contextPack)}
+上下文包哈希：${contextHash(contextPack)}
+
+${customRequirements.trim() ? `## 本章特别要求（最高优先级，必须严格遵守）\n${customRequirements.trim()}\n` : ''}## 质检报告
+质检状态：${qualityStatus}
+质检指标：
+\`\`\`json
+${safeJsonBlock(qualityMetrics)}
+\`\`\`
+待修复问题：
+${summarizeQualityIssues(qualityIssues)}
+
+## 待修订草稿
+下面是当前编辑器里的旧稿。它不是事实源；它只是可保留、可改写、可补写的草稿。
+\`\`\`text
+${currentDraft.trim()}
+\`\`\`
+
+## 修复原则
+1. 最高事实源仍是用户确认后的上下文包，尤其是 'chapter_contract'、'opening_bridge'、'continuity_facts'、'context_gaps'。
+2. 优先修复质检问题：缺失必写点、开头承接不足、状态/伏笔/时间线冲突、禁写内容、截断、复读、工程提示泄漏。
+3. 保留旧稿中合格的场景、对白、情绪和节奏；不要为了修复而整章推翻，除非旧稿明显违背契约。
+4. 缺失的 required_beats 必须写成正文场景或有效对白，不能用总结式清单带过。
+5. 若旧稿与上下文包冲突，以上下文包为准改写；若上下文存在缺口，绕开缺口或保持模糊，不得自行补设定。
+6. 修复后正文应是完整连贯的一章，而不是补丁清单、审稿意见或改写说明。
+
+## 最终输出格式
+1. 只输出修复后的小说正文，并用 <story> 和 </story> 标签包裹。
+2. <story> 标签内只能写小说正文，不得写报告、分析、提纲、质检说明、Markdown 或工具痕迹。
+3. 标签外不得输出任何内容。`;
 }
 
 /**

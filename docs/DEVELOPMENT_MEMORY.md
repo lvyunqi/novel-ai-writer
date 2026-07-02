@@ -7,6 +7,7 @@
 - ContextPackV2 is implemented and exposed through `preview_chapter_context`; the writing page can preview chapter contract, previous-bridge, gaps, and token budget before generation.
 - Basic Quality Gate is implemented through `check_write_quality`; the writing page can show/copy/debug-log a report after generation/manual checks, run warning-level opening-bridge/required-beat checks from the context preview, and skip automatic knowledge extraction when blocked.
 - Quality Gate now treats only event-level required beats as coverage targets; chapter function, ending hook, continuity notes, initialization anchors, and forbidden moves are contract metadata rather than missing plot beats.
+- Writing page now separates normal generation from quality-driven repair: normal generation does not include the old draft, while “按质检修复” sends the current draft, quality issues, and confirmed context pack for targeted rewrite/backfill.
 - P4 state update modernization has a guarded candidate-delta loop: preview, deterministic/knowledge-aware validation, user selection, backend revalidation, confirmed write-in to knowledge entries, plot-thread history, main timeline events, character state snapshots, deterministic chapter status summaries, state-write error surfacing, chapter-level generation locks, and rollback/resync when chapter text diverges.
 - Project initialization wizard now prefers compact JSON-only generation and can recover a confirmation draft from Markdown prose when a model omits/truncates JSON.
 - Outline generation now uses a project-bible context pack across volume deepening, chapter outline batches, and chapter naming, with initialization metadata persisted into outline node constraints.
@@ -33,6 +34,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added a quality-driven repair flow for chapter writing: `buildQualityRevisionUserPrompt` marks the old text as a draft rather than fact source, the writing page reuses the existing `agent_write` tool/context/debug pipeline, and the quality panel has a “按质检修复” action that carries current text plus latest quality issues.
 - Fixed Quality Gate false positives and UI feedback: required-beat checks ignore contract metadata, context preview contracts no longer put metadata into `required_beats`, the writing page shows covered/total beats instead of missing/total, maps `not_expected` to a readable tag state, and manual recheck shows a completion timestamp/toast.
 - Added a multi-provider tool compatibility matrix: Qwen/Kimi use `tool_choice: auto` without forced named tools and preserve reasoning history when needed, MiniMax/generic compatible endpoints omit `tool_choice`, xAI/Grok keeps named tool choice, and OpenAI official remains strict/named-tool capable.
 - Fixed DeepSeek thinking-mode tool compatibility: DeepSeek/OpenAI-compatible tools no longer send unsupported `tool_choice`, OpenAI still keeps named tool choice, and DeepSeek tool-call history preserves `reasoning_content` for follow-up tool rounds.
@@ -57,9 +59,10 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Smoke test the writing page in the release app: refresh context preview, regenerate/recheck quality, and confirm required-beat coverage no longer counts metadata lines.
+- Smoke test “按质检修复” in the release app with a draft that is missing required beats, then confirm the repaired text is rechecked and preserves usable old prose.
 
 ## Verification Baseline
+- `npm run build` passed for the quality-driven repair flow with the existing large Vite chunk warning.
 - `cargo test --manifest-path src-tauri/Cargo.toml write_quality -- --nocapture` passed for Quality Gate metadata filtering: 14 tests.
 - `cargo test --manifest-path src-tauri/Cargo.toml agent_context -- --nocapture` passed for context contract metadata filtering: 9 tests.
 - `npm run build` passed for writing-page Quality Gate UI feedback with the existing large Vite chunk warning.
