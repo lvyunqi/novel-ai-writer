@@ -630,6 +630,7 @@ pub async fn agent_write(
         },
         include_summaries: true,
         long_context,
+        active_skill_ids: active_skill_ids.clone(),
     };
 
     let mut tools = build_standard_tools(
@@ -1123,6 +1124,7 @@ mod tests {
             include_summaries: true,
             long_context: false,
             involved_characters: Vec::new(),
+            active_skill_ids: Vec::new(),
         };
         let confirmed = serde_json::json!({
             "context_pack_version": 2,

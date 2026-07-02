@@ -8,6 +8,7 @@ use super::character_state::get_latest_character_state;
 use super::common::GenericResult;
 use super::knowledge::{read_all_knowledge_entries, KnowledgeEntryData};
 use super::outline::{OutlineData, OutlineNodeData};
+use super::skill::{get_writing_style_guide_internal, query_writing_skill_internal};
 use super::summaries::read_summary_store;
 
 /// 写作上下文包请求。字段来自前端章节定位，也可以由模型工具调用时显式传入。
@@ -20,6 +21,8 @@ pub struct ChapterContextRequest {
     pub max_previous_chapters: usize,
     pub include_summaries: bool,
     pub long_context: bool,
+    #[serde(default)]
+    pub active_skill_ids: Vec<String>,
 }
 
 impl ChapterContextRequest {
@@ -61,6 +64,7 @@ impl ChapterContextRequest {
                 .get("long_context")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+            active_skill_ids: Vec::new(),
         }
     }
 
@@ -88,6 +92,9 @@ impl ChapterContextRequest {
             self.max_previous_chapters = defaults.max_previous_chapters.max(1);
         }
         self.long_context = self.long_context || defaults.long_context;
+        if self.active_skill_ids.is_empty() {
+            self.active_skill_ids = defaults.active_skill_ids.clone();
+        }
         self
     }
 
@@ -101,6 +108,7 @@ impl ChapterContextRequest {
             "max_previous_chapters": self.max_previous_chapters.max(1),
             "include_summaries": self.include_summaries,
             "long_context": self.long_context,
+            "active_skill_ids": self.active_skill_ids,
         })
     }
 }
@@ -359,6 +367,7 @@ fn build_opening_bridge(previous: &[serde_json::Value]) -> serde_json::Value {
 
 fn build_continuity_facts(
     characters: &[serde_json::Value],
+    relationships: &[serde_json::Value],
     active_plot_threads: &[serde_json::Value],
     timelines: &[serde_json::Value],
 ) -> Vec<serde_json::Value> {
@@ -392,6 +401,18 @@ fn build_continuity_facts(
         }));
     }
 
+    for relationship in relationships {
+        facts.push(json!({
+            "kind": "relationship",
+            "name": relationship.get("name").and_then(|v| v.as_str()).unwrap_or("人物关系"),
+            "fact": relationship,
+            "source_ref": "knowledge/relationships.yaml",
+            "confidence": relationship.get("confidence").and_then(|v| v.as_f64()).unwrap_or(1.0),
+            "status": "confirmed",
+            "conflict": false,
+        }));
+    }
+
     for thread in active_plot_threads {
         facts.push(json!({
             "kind": "plot_thread",
@@ -417,6 +438,166 @@ fn build_continuity_facts(
     }
 
     facts
+}
+
+fn relationship_mentions_entry(
+    entry: &KnowledgeEntryData,
+    character_names: &HashSet<String>,
+) -> bool {
+    if character_names.is_empty() {
+        return true;
+    }
+    let haystack = format!(
+        "{} {} {} {} {}",
+        entry.name,
+        entry.description,
+        entry
+            .attributes
+            .get("source_character")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        entry
+            .attributes
+            .get("target_character")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        entry
+            .attributes
+            .get("participants")
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    );
+    character_names
+        .iter()
+        .any(|name| !name.is_empty() && haystack.contains(name))
+}
+
+fn build_relationship_context(
+    all_entries: &[KnowledgeEntryData],
+    character_names: &HashSet<String>,
+    limit: usize,
+) -> Vec<serde_json::Value> {
+    all_entries
+        .iter()
+        .filter(|entry| entry.category == "relationship")
+        .filter(|entry| entry.status == "confirmed")
+        .filter(|entry| relationship_mentions_entry(entry, character_names))
+        .take(limit)
+        .map(|entry| {
+            json!({
+                "name": entry.name,
+                "description": truncate_middle(&entry.description, 800),
+                "attributes": entry.attributes,
+                "source_refs": entry.source_refs,
+                "confidence": entry.confidence,
+                "status": entry.status,
+            })
+        })
+        .collect()
+}
+
+/// 从已激活 skill 中抽取本章可执行风格指令；失败时降级为项目内置风格建议。
+fn build_style_directives(
+    app: Option<&tauri::AppHandle>,
+    active_skill_ids: &[String],
+    chapter_contract: &serde_json::Value,
+) -> serde_json::Value {
+    let mut executable_rules = vec![
+        "句子、节奏和视角必须服务于本章契约。".to_string(),
+        "优先保持项目既有风格；缺少 skill 时不要模仿未知作者。".to_string(),
+        "正文中不得出现提纲、分析、工具调用记录或写作说明。".to_string(),
+    ];
+    let mut banned_phrases = vec![
+        "作为AI".to_string(),
+        "接下来我将".to_string(),
+        "本章主要讲述".to_string(),
+        "读者可以看到".to_string(),
+    ];
+    let mut pacing_suggestions = vec!["开头承接上一章动作和情绪，中段用动作/对话推进，结尾自然断章。".to_string()];
+    let mut emotion_progression_methods = vec!["情绪变化必须通过角色选择、对话停顿和行动后果体现，不用作者总结替代。".to_string()];
+    let mut source_skill_entries = Vec::new();
+
+    if let Some(app) = app {
+        for skill_id in active_skill_ids.iter().filter(|id| !id.trim().is_empty()) {
+            if let Ok(style_guide) = get_writing_style_guide_internal(app, skill_id) {
+                if !style_guide.trim().is_empty() {
+                    executable_rules.push(format!(
+                        "参考 skill={} 的整体风格基调：{}",
+                        skill_id,
+                        truncate_middle(&style_guide, 500)
+                    ));
+                    source_skill_entries.push(json!({
+                        "skill_id": skill_id,
+                        "source": "style_guide",
+                    }));
+                }
+            }
+        }
+
+        let scene_function = chapter_contract
+            .get("scene_function")
+            .and_then(|v| v.as_str())
+            .unwrap_or("本章剧情推进");
+        let emotional_target = chapter_contract
+            .get("emotional_target")
+            .and_then(|v| v.as_str())
+            .unwrap_or("自然情绪推进");
+        let query = format!("{}；{}；本章执行指令", scene_function, emotional_target);
+
+        if let Ok(entries) = query_writing_skill_internal(app, active_skill_ids, &query, None) {
+            for entry in entries.into_iter().take(5) {
+                let instruction = if entry.execution_instruction_template.trim().is_empty() {
+                    entry.description.clone()
+                } else {
+                    entry.execution_instruction_template.clone()
+                };
+                if !instruction.trim().is_empty() {
+                    executable_rules.push(format!(
+                        "skill 执行指令：{}",
+                        truncate_middle(&instruction, 300)
+                    ));
+                }
+                if !entry.applicable_scenes.is_empty() {
+                    pacing_suggestions.push(format!(
+                        "适用场景 {}：{}",
+                        entry.applicable_scenes.join("、"),
+                        entry.name
+                    ));
+                }
+                if entry.category.contains("emotion") || entry.dimension.contains("emotion") {
+                    emotion_progression_methods.push(truncate_middle(&instruction, 260));
+                }
+                if entry.category.contains("banned") || entry.name.contains("禁用") {
+                    banned_phrases.push(entry.name.clone());
+                }
+                source_skill_entries.push(json!({
+                    "skill_id": entry.source_novel_id,
+                    "entry_id": entry.id,
+                    "category": entry.category,
+                    "name": entry.name,
+                    "source_chapters": entry.source_chapters,
+                }));
+            }
+        }
+    }
+
+    executable_rules.sort();
+    executable_rules.dedup();
+    banned_phrases.sort();
+    banned_phrases.dedup();
+    pacing_suggestions.sort();
+    pacing_suggestions.dedup();
+    emotion_progression_methods.sort();
+    emotion_progression_methods.dedup();
+
+    json!({
+        "status": if active_skill_ids.is_empty() { "fallback_project_style" } else { "skill_integrated" },
+        "executable_rules": executable_rules,
+        "banned_phrases": banned_phrases,
+        "pacing_suggestions": pacing_suggestions,
+        "emotion_progression_methods": emotion_progression_methods,
+        "source_skill_entries": source_skill_entries,
+    })
 }
 
 fn is_conflicted_entry(entry: &KnowledgeEntryData) -> bool {
@@ -568,6 +749,7 @@ async fn build_legacy_chapter_context_pack(
     let plot_thread_chars = if request.long_context { 3000 } else { 1200 };
     let summary_limit = if request.long_context { 20 } else { 6 };
     let character_limit = if request.long_context { 30 } else { 12 };
+    let relationship_limit = if request.long_context { 30 } else { 10 };
     let plot_thread_limit = if request.long_context { 40 } else { 12 };
     let timeline_limit = if request.long_context { 10 } else { 3 };
 
@@ -716,6 +898,8 @@ async fn build_legacy_chapter_context_pack(
         }));
     }
 
+    let relationships = build_relationship_context(&all_entries, &character_names, relationship_limit);
+
     let active_plot_threads = all_entries
         .iter()
         .filter(|entry| entry.category == "plot_thread")
@@ -771,6 +955,7 @@ async fn build_legacy_chapter_context_pack(
         "previous_chapters": previous,
         "tiered_summaries": summaries,
         "characters": characters,
+        "relationships": relationships,
         "active_plot_threads": active_plot_threads,
         "timelines": timelines,
         "knowledge_conflicts": knowledge_conflicts,
@@ -807,6 +992,11 @@ pub async fn build_chapter_context_pack(
         .unwrap_or_default();
     let active_plot_threads = legacy
         .get("active_plot_threads")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let relationships = legacy
+        .get("relationships")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
@@ -873,7 +1063,8 @@ pub async fn build_chapter_context_pack(
     let chapter_contract =
         build_chapter_contract(outline_data.as_ref(), &request, &volume_folder, &mut gaps);
     let opening_bridge = build_opening_bridge(&previous);
-    let continuity_facts = build_continuity_facts(&characters, &active_plot_threads, &timelines);
+    let continuity_facts =
+        build_continuity_facts(&characters, &relationships, &active_plot_threads, &timelines);
     let source_refs = json!({
         "outline": if outline_data.is_some() { json!("outline.yaml") } else { serde_json::Value::Null },
         "previous_chapters": previous.iter().map(|item| {
@@ -883,7 +1074,7 @@ pub async fn build_chapter_context_pack(
                 "title": item.get("title"),
             })
         }).collect::<Vec<_>>(),
-        "knowledge_categories": ["character", "plot_thread", "timeline"],
+        "knowledge_categories": ["character", "relationship", "plot_thread", "timeline"],
         "summaries": summaries.iter().map(|item| {
             json!({
                 "id": item.get("id"),
@@ -893,15 +1084,7 @@ pub async fn build_chapter_context_pack(
             })
         }).collect::<Vec<_>>(),
     });
-    let style_directives = json!({
-        "status": "pending_skill_integration",
-        "rules": [
-            "句子、节奏和视角必须服务于本章契约。",
-            "优先保持项目既有风格；缺少 skill 时不要模仿未知作者。",
-            "正文中不得出现提纲、分析、工具调用记录或写作说明。"
-        ],
-        "source_skill_entries": [],
-    });
+    let style_directives = build_style_directives(None, &request.active_skill_ids, &chapter_contract);
     let estimated_chars = legacy_text.chars().count();
     let context_hash = stable_hash_hex(&legacy_text);
 
@@ -948,12 +1131,14 @@ pub async fn prepare_chapter_context(project_path: &str, request: ChapterContext
 /// 仅预览当前章节上下文，不调用模型。前端用它在生成前展示契约、缺口和预算。
 #[tauri::command]
 pub async fn preview_chapter_context(
+    app: tauri::AppHandle,
     project_path: String,
     volume_title: Option<String>,
     chapter_title: Option<String>,
     chapter_index: Option<usize>,
     involved_characters: Option<Vec<String>>,
     llm_long_context_enabled: Option<bool>,
+    active_skill_ids: Option<Vec<String>>,
 ) -> Result<GenericResult, String> {
     let long_context = llm_long_context_enabled.unwrap_or(false);
     let request = ChapterContextRequest {
@@ -974,9 +1159,18 @@ pub async fn preview_chapter_context(
         },
         include_summaries: true,
         long_context,
+        active_skill_ids: active_skill_ids.unwrap_or_default(),
     };
 
-    let context = build_chapter_context_pack(&project_path, request).await;
+    let mut context = build_chapter_context_pack(&project_path, request.clone()).await;
+    if let Some(object) = context.as_object_mut() {
+        if let Some(contract) = object.get("chapter_contract").cloned() {
+            object.insert(
+                "style_directives".to_string(),
+                build_style_directives(Some(&app), &request.active_skill_ids, &contract),
+            );
+        }
+    }
     Ok(GenericResult {
         success: true,
         data: Some(serde_json::to_string_pretty(&context).unwrap_or_else(|_| "{}".to_string())),

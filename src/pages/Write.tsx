@@ -720,7 +720,8 @@ export function Write() {
                 selectedChapter.node.title,
                 chapIndex,
                 selectedChapter.node.characters_involved || [],
-                llmLongContextEnabled
+                llmLongContextEnabled,
+                activeSkillIds
             );
             if (!preview) {
                 setContextPreview(null);
@@ -817,7 +818,8 @@ export function Write() {
             selectedChapter.node.title,
             previewChapIndex,
             selectedChapter.node.characters_involved || [],
-            llmLongContextEnabled
+            llmLongContextEnabled,
+            activeSkillIds
         );
         if (!freshPreview) {
             showToast('上下文过期检查失败，请重新刷新上下文预览', 'error');

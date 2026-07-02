@@ -87,6 +87,14 @@ export interface ChapterContextPreview {
     continuity_facts?: Array<Record<string, unknown>>;
     context_gaps?: Array<Record<string, unknown>>;
     knowledge_conflicts?: Array<Record<string, unknown>>;
+    style_directives?: {
+        status?: string;
+        executable_rules?: string[];
+        banned_phrases?: string[];
+        pacing_suggestions?: string[];
+        emotion_progression_methods?: string[];
+        source_skill_entries?: Array<Record<string, unknown>>;
+    };
     source_refs?: Record<string, unknown>;
     budget?: {
         estimated_chars?: number;
@@ -96,6 +104,7 @@ export interface ChapterContextPreview {
     };
     previous_chapters?: Array<Record<string, unknown>>;
     characters?: Array<Record<string, unknown>>;
+    relationships?: Array<Record<string, unknown>>;
     active_plot_threads?: Array<Record<string, unknown>>;
     timelines?: Array<Record<string, unknown>>;
 }
@@ -287,7 +296,8 @@ export async function previewChapterContext(
     chapterTitle?: string,
     chapterIndex?: number,
     involvedCharacters?: string[],
-    llmLongContextEnabled?: boolean
+    llmLongContextEnabled?: boolean,
+    activeSkillIds?: string[]
 ): Promise<ChapterContextPreview | null> {
     try {
         const result = await invoke<GenericResult>('preview_chapter_context', {
@@ -297,6 +307,7 @@ export async function previewChapterContext(
             chapterIndex,
             involvedCharacters,
             llmLongContextEnabled,
+            activeSkillIds,
         });
         if (!result.success || !result.data) return null;
         return JSON.parse(result.data) as ChapterContextPreview;

@@ -20,9 +20,11 @@
 - P7 writing-page observability is implemented: authors preview and confirm editable chapter contracts before generation, stale context hashes block generation until rechecked, and debug logs include prompt/context versions plus confirmed contract payloads.
 - P8 regression baseline is established with targeted Rust suites, frontend build, backend compile, offline manual smoke checklist, and no live model calls.
 - P2 writing prompt contract is implemented: Write uses versioned prompt templates, final backend generation uses one hard-rule prompt for tool and non-tool models, and prompt contract string tests guard required constraints.
+- P0 ContextPackV2 relationship/style gaps are implemented: continuity facts include confirmed relationships, and context preview can inject skill-derived executable style directives with banned phrases, pacing, emotion methods, and source entries.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added P0 relationship/style context: relationship facts now flow into legacy/v2 context packs and `continuity_facts`, while `preview_chapter_context` accepts active skill IDs and derives `StyleDirectives` from activated skill guides/search entries with safe fallback rules.
 - Added P2 prompt contract extraction: `src/lib/writingPrompt.ts` now owns the versioned writing system/user prompts, separates hard fact rules from style advice, turns skill usage into chapter execution instructions, and backend final generation reuses one contract prompt for both tool and non-tool model paths.
 - Added P8 regression coverage: context-pack v2, chapter positioning fallback, quality rules/story extraction/repetition, knowledge state machines, skill cache/artifact safeguards, provider capability handling, confirmed context-pack reuse, and an offline UI smoke checklist are now covered.
 - Added P7 writing contract confirmation: Write now requires a context preview before generation, lets authors edit/confirm the chapter goal, required beats, forbidden moves, ending hook, and emotional target, passes the confirmed context pack into `agent_write`, and blocks generation when the context hash changes.
@@ -36,7 +38,7 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Continue with P0 ContextPackV2 gaps, starting from relationship facts and replacing the placeholder `style_directives` with skill-derived executable directives.
+- Continue with remaining P0 edge cases around chapter/volume matching, nearby outline fallback, long-context ordering, and visible context budget.
 
 ## Verification Baseline
 - `cargo test --manifest-path src-tauri/Cargo.toml llm_shared::tests -- --nocapture` passed: 9 tests.
