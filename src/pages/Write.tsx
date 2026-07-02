@@ -5,7 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
-import { applyStateDelta, checkStateDeltaSync, checkWriteQuality, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, type ChapterContextPreview, type QualityContext, type QualityReport, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
+import { aiReviewWriteQuality, applyStateDelta, checkStateDeltaSync, checkWriteQuality, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, type AiQualityReviewReport, type ChapterContextPreview, type QualityContext, type QualityReport, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 import { buildQualityRevisionUserPrompt, buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION } from '../lib/writingPrompt';
 
@@ -149,6 +149,11 @@ export function Write() {
     const [qualityError, setQualityError] = useState('');
     const [isQualityStale, setIsQualityStale] = useState(false);
     const [qualityCheckedAt, setQualityCheckedAt] = useState('');
+    const [aiQualityReport, setAiQualityReport] = useState<AiQualityReviewReport | null>(null);
+    const [isAiReviewingQuality, setIsAiReviewingQuality] = useState(false);
+    const [aiQualityError, setAiQualityError] = useState('');
+    const [isAiQualityStale, setIsAiQualityStale] = useState(false);
+    const [aiQualityCheckedAt, setAiQualityCheckedAt] = useState('');
     const [stateDeltaReport, setStateDeltaReport] = useState<StateDeltaReport | null>(null);
     const [isPreviewingStateDelta, setIsPreviewingStateDelta] = useState(false);
     const [stateDeltaError, setStateDeltaError] = useState('');
@@ -280,6 +285,22 @@ export function Write() {
         report,
     }), [contextPreview, getSelectedChapterIndex, selectedChapter]);
 
+    const buildAiQualityDebugPayload = useCallback((report: AiQualityReviewReport) => ({
+        writing_prompt_version: WRITING_PROMPT_VERSION,
+        chapter: selectedChapter ? {
+            volume_title: selectedChapter.volTitle,
+            chapter_title: selectedChapter.node.title,
+            chapter_index: getSelectedChapterIndex(),
+        } : null,
+        context_pack: contextPreview ? {
+            version: contextPreview.context_pack_version,
+            hash: contextPreview.budget?.hash,
+            estimated_tokens: contextPreview.budget?.estimated_tokens,
+        } : null,
+        local_quality: qualityReport,
+        ai_review: report,
+    }), [contextPreview, getSelectedChapterIndex, qualityReport, selectedChapter]);
+
     const resetContractDraftFromPreview = useCallback((preview: ChapterContextPreview) => {
         const contract = preview.chapter_contract;
         setContractDraft({
@@ -382,6 +403,28 @@ export function Write() {
         showToast('质检报告已加入调试日志', 'success');
     }, [addLlmDebugLog, buildQualityDebugPayload, qualityReport]);
 
+    const handleCopyAiQualityReport = useCallback(async () => {
+        if (!aiQualityReport) return;
+        await navigator.clipboard.writeText(JSON.stringify(buildAiQualityDebugPayload(aiQualityReport), null, 2));
+        showToast('已复制 AI 复检报告', 'success');
+    }, [aiQualityReport, buildAiQualityDebugPayload]);
+
+    const handleAddAiQualityReportToDebug = useCallback(() => {
+        if (!aiQualityReport) return;
+        addLlmDebugLog({
+            id: `ai-quality-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+            timestamp: new Date().toISOString(),
+            label: 'ai_write_quality_review',
+            phase: 'quality_review_report',
+            method: 'POST',
+            url: 'ai_review_write_quality',
+            status: null,
+            duration_ms: null,
+            detail: buildAiQualityDebugPayload(aiQualityReport),
+        });
+        showToast('AI 复检报告已加入调试日志', 'success');
+    }, [addLlmDebugLog, aiQualityReport, buildAiQualityDebugPayload]);
+
     const handlePreviewStateDelta = useCallback(async () => {
         if (!projectPath || !selectedChapter || !content.trim()) return;
         setIsPreviewingStateDelta(true);
@@ -460,6 +503,9 @@ export function Write() {
             setQualityReport(report);
             setIsQualityStale(false);
             setQualityCheckedAt(new Date().toLocaleTimeString());
+            if (aiQualityReport) {
+                setIsAiQualityStale(true);
+            }
             setRightPanelMode('review');
 
             // 生成流没有捕获到 <story> 时，用后端兜底正文回填，避免编辑器空白。
@@ -484,7 +530,52 @@ export function Write() {
         } finally {
             setIsCheckingQuality(false);
         }
-    }, [content, getQualityContext, getQualityTargetWords, selectedChapter]);
+    }, [aiQualityReport, content, getQualityContext, getQualityTargetWords, selectedChapter]);
+
+    const handleAiQualityReview = useCallback(async () => {
+        if (!selectedChapter || !content.trim()) return;
+        if (!llmApiKey.trim()) {
+            showToast('请先在设置页填写 API Key，再进行 AI 复检', 'warning');
+            return;
+        }
+        const latestLocalReport = (!qualityReport || isQualityStale)
+            ? await runQualityCheck({ content, expectStoryTags: false, notify: true })
+            : qualityReport;
+        if (!latestLocalReport) {
+            showToast('本地质检报告不可用，无法进行 AI 复检', 'error');
+            return;
+        }
+
+        setIsAiReviewingQuality(true);
+        setAiQualityError('');
+        try {
+            const report = await aiReviewWriteQuality(
+                fallbackEndpoint,
+                llmApiKey || '',
+                llmModel || fallbackModel,
+                content,
+                latestLocalReport,
+                getQualityContext(),
+                llmProxyEnabled,
+                llmProxyUrl,
+                llmDebugEnabled,
+                Math.min(normalizeMaxTokens(llmMaxTokens), 8192)
+            );
+            if (!report) {
+                setAiQualityError('AI 复检失败，请查看模型调试日志或稍后重试');
+                return;
+            }
+            setAiQualityReport(report);
+            setIsAiQualityStale(false);
+            setAiQualityCheckedAt(new Date().toLocaleTimeString());
+            showToast(report.status === 'pass' ? 'AI 复检通过' : 'AI 复检发现可优化项', report.status === 'pass' ? 'success' : 'warning');
+        } catch (error) {
+            setAiQualityError(String(error));
+        } finally {
+            setIsAiReviewingQuality(false);
+            setRightPanelMode('review');
+        }
+    }, [content, fallbackEndpoint, fallbackModel, getQualityContext, isQualityStale, llmApiKey, llmDebugEnabled, llmMaxTokens, llmModel, llmProxyEnabled, llmProxyUrl, qualityReport, runQualityCheck, selectedChapter]);
 
     // 内容变更处理：标记 dirty + 重置自动保存计时器
     const handleContentChange = useCallback((newContent: string) => {
@@ -494,6 +585,9 @@ export function Write() {
         }
         if (qualityReport) {
             setIsQualityStale(true);
+        }
+        if (aiQualityReport) {
+            setIsAiQualityStale(true);
         }
         if (stateDeltaReport) {
             setStateDeltaReport(null);
@@ -511,13 +605,14 @@ export function Write() {
         }
         setStateDeltaError('');
         setQualityError('');
+        setAiQualityError('');
         // 重置自动保存计时器
         if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
         autoSaveTimerRef.current = setTimeout(() => {
             // 触发自动保存
             setAutoSaveStatus('saving');
         }, 30000); // 30秒无操作自动保存
-    }, [qualityReport, stateDeltaReport, stateDeltaSyncStatus]);
+    }, [aiQualityReport, qualityReport, stateDeltaReport, stateDeltaSyncStatus]);
 
     // 自动保存执行
     useEffect(() => {
@@ -608,6 +703,11 @@ export function Write() {
         setQualityError('');
         setIsQualityStale(false);
         setQualityCheckedAt('');
+        setAiQualityReport(null);
+        setAiQualityError('');
+        setIsAiQualityStale(false);
+        setAiQualityCheckedAt('');
+        setIsAiReviewingQuality(false);
         setStateDeltaReport(null);
         setStateDeltaError('');
         setStateDeltaApplyReport(null);
@@ -986,6 +1086,10 @@ export function Write() {
         setQualityError('');
         setIsQualityStale(false);
         setQualityCheckedAt('');
+        setAiQualityReport(null);
+        setAiQualityError('');
+        setIsAiQualityStale(false);
+        setAiQualityCheckedAt('');
 
         // 更新大纲中章节状态为"进行中"
         await updateChapterStatus(selectedChapter.node, 'in_progress');
@@ -1248,6 +1352,20 @@ export function Write() {
         : contextPreview?.opening_bridge?.available
             ? '未命中'
             : '无上章';
+    const aiQualityStatusText = aiQualityReport?.status === 'pass'
+        ? 'AI复检通过'
+        : aiQualityReport?.status === 'warning'
+            ? 'AI复检提醒'
+            : aiQualityReport?.status === 'blocked'
+                ? 'AI复检阻断'
+                : '未复检';
+    const aiQualityStatusClass = aiQualityReport?.status === 'pass'
+        ? 'text-green-500 bg-green-500/10 border-green-500/20'
+        : aiQualityReport?.status === 'warning'
+            ? 'text-amber-500 bg-amber-500/10 border-amber-500/20'
+            : aiQualityReport?.status === 'blocked'
+                ? 'text-red-500 bg-red-500/10 border-red-500/20'
+                : 'text-muted-foreground bg-muted/30 border-border/50';
 
     return (
         <div className="h-full flex overflow-hidden w-full relative">
@@ -1723,6 +1841,15 @@ export function Write() {
                                                 按质检修复
                                             </button>
                                             <button
+                                                onClick={handleAiQualityReview}
+                                                disabled={isGenerating || isCheckingQuality || isAiReviewingQuality || !content.trim()}
+                                                className="flex items-center px-2 py-1 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 rounded-md hover:bg-indigo-500/20 transition-colors text-[11px] font-medium disabled:opacity-50"
+                                                title="调用当前模型做语义、连贯性和文风复检"
+                                            >
+                                                <Brain className={`w-3 h-3 mr-1 ${isAiReviewingQuality ? 'animate-pulse' : ''}`} />
+                                                {isAiReviewingQuality ? '复检中' : 'AI复检'}
+                                            </button>
+                                            <button
                                                 onClick={() => runQualityCheck({ content, expectStoryTags: false, notify: true })}
                                                 disabled={isCheckingQuality || !content.trim()}
                                                 className="flex items-center px-2 py-1 bg-primary/10 text-primary rounded-md hover:bg-primary/20 transition-colors text-[11px] font-medium disabled:opacity-50"
@@ -1812,6 +1939,92 @@ export function Write() {
                                                 <p className="text-[11px] text-red-500 bg-red-500/10 border border-red-500/20 rounded-lg p-2">
                                                     阻断项不会阻止手动保存，但会阻止自动知识提取，避免污染长期记忆。
                                                 </p>
+                                            )}
+                                            {(aiQualityError || aiQualityReport || isAiReviewingQuality) && (
+                                                <div className="space-y-2 pt-2">
+                                                    <div className="flex items-center justify-between gap-2">
+                                                        <div className="text-xs font-semibold text-foreground flex items-center">
+                                                            <Brain className="w-3 h-3 mr-1 text-indigo-400" />
+                                                            AI 复检
+                                                        </div>
+                                                        <div className="flex items-center gap-1">
+                                                            <button
+                                                                onClick={handleCopyAiQualityReport}
+                                                                disabled={!aiQualityReport}
+                                                                className="p-1.5 bg-muted/40 text-muted-foreground rounded-md hover:text-foreground hover:bg-muted transition-colors disabled:opacity-40"
+                                                                title="复制 AI 复检报告 JSON"
+                                                            >
+                                                                <Copy className="w-3 h-3" />
+                                                            </button>
+                                                            <button
+                                                                onClick={handleAddAiQualityReportToDebug}
+                                                                disabled={!aiQualityReport}
+                                                                className="p-1.5 bg-muted/40 text-muted-foreground rounded-md hover:text-foreground hover:bg-muted transition-colors disabled:opacity-40"
+                                                                title="加入设置页调试日志"
+                                                            >
+                                                                <Bug className="w-3 h-3" />
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                    {isAiReviewingQuality && (
+                                                        <div className="text-xs text-indigo-500 bg-indigo-500/10 border border-indigo-500/20 rounded-lg p-2 flex items-center">
+                                                            <RefreshCw className="w-3 h-3 mr-1 animate-spin" />
+                                                            正在调用当前模型复检语义、连贯性和文风...
+                                                        </div>
+                                                    )}
+                                                    {aiQualityError && (
+                                                        <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg p-2">
+                                                            {aiQualityError}
+                                                        </div>
+                                                    )}
+                                                    {aiQualityReport && (
+                                                        <div className={`rounded-lg border p-3 space-y-2 ${aiQualityStatusClass}`}>
+                                                            <div className="flex items-center justify-between gap-2">
+                                                                <div className="text-xs font-semibold">
+                                                                    {aiQualityStatusText}
+                                                                    {aiQualityCheckedAt && <span className="ml-2 opacity-70">更新 {aiQualityCheckedAt}</span>}
+                                                                    {isAiQualityStale && <span className="ml-2 opacity-80">内容已修改</span>}
+                                                                </div>
+                                                                <div className="text-xs font-bold">{aiQualityReport.score}/100</div>
+                                                            </div>
+                                                            <p className="text-xs leading-relaxed text-foreground/80">{aiQualityReport.summary}</p>
+                                                            {aiQualityReport.strengths.length > 0 && (
+                                                                <div className="space-y-1">
+                                                                    <div className="text-[11px] font-semibold opacity-80">优点</div>
+                                                                    {aiQualityReport.strengths.slice(0, 3).map((item, idx) => (
+                                                                        <p key={idx} className="text-[11px] leading-relaxed opacity-80">{item}</p>
+                                                                    ))}
+                                                                </div>
+                                                            )}
+                                                            {aiQualityReport.issues.length > 0 && (
+                                                                <div className="space-y-2">
+                                                                    {aiQualityReport.issues.slice(0, 5).map((issue, idx) => (
+                                                                        <div
+                                                                            key={`${issue.code}-${idx}`}
+                                                                            className={`rounded-md border p-2 ${issue.severity === 'blocked' ? 'border-red-500/20 bg-red-500/10' : 'border-amber-500/20 bg-amber-500/10'}`}
+                                                                        >
+                                                                            <div className={`text-[11px] font-semibold ${issue.severity === 'blocked' ? 'text-red-500' : 'text-amber-500'}`}>
+                                                                                {issue.severity === 'blocked' ? '阻断' : '提醒'} · {issue.code}
+                                                                            </div>
+                                                                            <p className="text-[11px] leading-relaxed text-foreground/80 mt-1">{issue.message}</p>
+                                                                            {issue.evidence && (
+                                                                                <p className="text-[10px] leading-relaxed text-muted-foreground mt-1 break-words">{issue.evidence}</p>
+                                                                            )}
+                                                                        </div>
+                                                                    ))}
+                                                                </div>
+                                                            )}
+                                                            {aiQualityReport.suggested_actions.length > 0 && (
+                                                                <div className="space-y-1">
+                                                                    <div className="text-[11px] font-semibold opacity-80">建议</div>
+                                                                    {aiQualityReport.suggested_actions.slice(0, 4).map((item, idx) => (
+                                                                        <p key={idx} className="text-[11px] leading-relaxed opacity-80">{item}</p>
+                                                                    ))}
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    )}
+                                                </div>
                                             )}
                                         </div>
                                     ) : (

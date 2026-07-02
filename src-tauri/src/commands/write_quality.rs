@@ -1,7 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use tauri::Emitter;
 
 use super::common::GenericResult;
+use super::llm_shared::{
+    build_chat_completion_body_with_capabilities, build_http_client, emit_llm_debug_log,
+    emit_llm_error, normalize_chat_url, LlmDebugConfig, LlmProviderCapabilities, LlmProxyConfig,
+    DEFAULT_LLM_MAX_TOKENS,
+};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -66,6 +72,26 @@ pub struct QualityReport {
     pub metrics: QualityMetrics,
     pub suggested_actions: Vec<String>,
     pub story_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiReviewIssue {
+    pub code: String,
+    pub severity: QualitySeverity,
+    pub message: String,
+    pub evidence: Option<String>,
+    pub suggested_action: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiReviewReport {
+    pub version: u32,
+    pub status: QualityStatus,
+    pub score: u8,
+    pub summary: String,
+    pub issues: Vec<AiReviewIssue>,
+    pub strengths: Vec<String>,
+    pub suggested_actions: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1147,6 +1173,394 @@ pub async fn check_write_quality(
     })
 }
 
+fn trim_for_ai_review(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_string();
+    }
+    let head_limit = max_chars / 2;
+    let tail_limit = max_chars.saturating_sub(head_limit);
+    let head: String = input.chars().take(head_limit).collect();
+    let tail_vec: Vec<char> = input.chars().rev().take(tail_limit).collect();
+    let tail: String = tail_vec.into_iter().rev().collect();
+    format!(
+        "{}\n\n[中间内容因 AI 复检预算被截断，保留首尾用于判断开篇承接和结尾钩子]\n\n{}",
+        head, tail
+    )
+}
+
+fn ai_review_json_schema_hint() -> &'static str {
+    r#"{
+  "status": "pass|warning|blocked",
+  "score": 0-100,
+  "summary": "一句话总评",
+  "issues": [
+    {
+      "code": "coherence|character_motivation|style_drift|pacing|required_beat_shallow|logic_gap|emotion_flat|continuity_risk|other",
+      "severity": "warning|blocked",
+      "message": "问题描述",
+      "evidence": "引用或概述正文中的短证据",
+      "suggested_action": "可执行修改建议"
+    }
+  ],
+  "strengths": ["本章已经做得好的点"],
+  "suggested_actions": ["按优先级排列的修订动作"]
+}"#
+}
+
+fn compact_quality_context(context: Option<&QualityContext>) -> serde_json::Value {
+    let Some(context) = context else {
+        return serde_json::Value::Null;
+    };
+    serde_json::json!({
+        "opening_bridge_excerpt": context.opening_bridge_excerpt,
+        "required_beats": context.required_beats,
+        "character_states": context.character_states.iter().take(12).collect::<Vec<_>>(),
+        "plot_threads": context.plot_threads.iter().take(12).collect::<Vec<_>>(),
+        "timelines": context.timelines.iter().take(20).collect::<Vec<_>>(),
+    })
+}
+
+fn build_ai_review_prompt(
+    content: &str,
+    local_report: &QualityReport,
+    context: Option<&QualityContext>,
+) -> String {
+    format!(
+        r#"请作为长篇小说写作质检编辑，对本章做 AI 复检。
+
+你不是续写模型，不要改写正文，不要输出正文。你只输出 JSON。
+
+复检重点：
+1. 剧情连贯性：是否承接前文、是否跳场、是否自相矛盾。
+2. 人物动机：角色选择是否符合已知状态和关系。
+3. 必写点质量：不是只检查关键词，而是判断 required_beats 是否被写成有效场景。
+4. 文风与节奏：是否像长篇连续章节，是否有明显 AI 味、总结腔、列表腔、情绪空泛。
+5. 爽点/冲突/章尾：本章是否有推进、张力和自然收束。
+6. 长篇安全：发现疑似幻觉、忘记上下文、设定硬改、状态倒退时标为 warning；如果会污染长期记忆或导致后续剧情崩坏，标为 blocked。
+
+评分规则：
+- 90-100：可直接进入保存和状态提取。
+- 75-89：基本可用，有少量可优化点。
+- 60-74：需要修订，建议按质检修复。
+- 0-59：不建议保存，应重写或大修。
+
+只允许输出如下 JSON 对象，不要 Markdown，不要代码围栏：
+{schema}
+
+本地规则质检报告：
+```json
+{local_report}
+```
+
+确认上下文摘要：
+```json
+{context_json}
+```
+
+待复检正文：
+```text
+{content}
+```"#,
+        schema = ai_review_json_schema_hint(),
+        local_report = serde_json::to_string_pretty(local_report).unwrap_or_else(|_| "{}".into()),
+        context_json = serde_json::to_string_pretty(&compact_quality_context(context))
+            .unwrap_or_else(|_| "null".into()),
+        content = trim_for_ai_review(content, 60000),
+    )
+}
+
+fn strip_code_fence(input: &str) -> &str {
+    let trimmed = input.trim();
+    if !trimmed.starts_with("```") {
+        return trimmed;
+    }
+    let without_open = trimmed
+        .trim_start_matches("```json")
+        .trim_start_matches("```JSON")
+        .trim_start_matches("```")
+        .trim();
+    without_open.trim_end_matches("```").trim()
+}
+
+fn extract_json_object(input: &str) -> Option<&str> {
+    let stripped = strip_code_fence(input);
+    if stripped.starts_with('{') && stripped.ends_with('}') {
+        return Some(stripped);
+    }
+    let start = stripped.find('{')?;
+    let end = stripped.rfind('}')?;
+    if end > start {
+        Some(&stripped[start..=end])
+    } else {
+        None
+    }
+}
+
+fn parse_ai_review_report(raw: &str) -> Result<AiReviewReport, String> {
+    let json_text = extract_json_object(raw).ok_or_else(|| "AI 复检输出中没有 JSON 对象".to_string())?;
+    let mut value: serde_json::Value =
+        serde_json::from_str(json_text).map_err(|e| format!("AI 复检 JSON 解析失败: {}", e))?;
+    if value.get("version").is_none() {
+        value["version"] = serde_json::json!(1);
+    }
+    if value.get("status").is_none() {
+        value["status"] = serde_json::json!("warning");
+    }
+    if value.get("score").is_none() {
+        value["score"] = serde_json::json!(70);
+    }
+    if value.get("summary").is_none() {
+        value["summary"] = serde_json::json!("AI 复检未返回摘要。");
+    }
+    if value.get("issues").is_none() {
+        value["issues"] = serde_json::json!([]);
+    }
+    if value.get("strengths").is_none() {
+        value["strengths"] = serde_json::json!([]);
+    }
+    if value.get("suggested_actions").is_none() {
+        value["suggested_actions"] = serde_json::json!([]);
+    }
+    let status = value
+        .get("status")
+        .and_then(|item| item.as_str())
+        .map(|item| item.trim().to_ascii_lowercase())
+        .filter(|item| matches!(item.as_str(), "pass" | "warning" | "blocked"))
+        .unwrap_or_else(|| "warning".to_string());
+    value["status"] = serde_json::json!(status);
+
+    let score = value
+        .get("score")
+        .and_then(|item| {
+            item.as_u64()
+                .or_else(|| item.as_f64().map(|num| num.round().max(0.0) as u64))
+                .or_else(|| item.as_str().and_then(|text| text.trim().parse::<u64>().ok()))
+        })
+        .unwrap_or(70)
+        .min(100);
+    value["score"] = serde_json::json!(score);
+
+    if let Some(issues) = value.get_mut("issues").and_then(|item| item.as_array_mut()) {
+        for issue in issues {
+            if issue.get("code").is_none() {
+                issue["code"] = serde_json::json!("other");
+            }
+            if issue.get("message").is_none() {
+                issue["message"] = serde_json::json!("AI 复检发现未分类问题。");
+            }
+            let severity = issue
+                .get("severity")
+                .and_then(|item| item.as_str())
+                .map(|item| item.trim().to_ascii_lowercase())
+                .filter(|item| matches!(item.as_str(), "warning" | "blocked"))
+                .unwrap_or_else(|| "warning".to_string());
+            issue["severity"] = serde_json::json!(severity);
+        }
+    }
+
+    let mut report: AiReviewReport =
+        serde_json::from_value(value).map_err(|e| format!("AI 复检报告结构无效: {}", e))?;
+    report.version = 1;
+    report.score = report.score.min(100);
+    if report.score < 60 && report.status == QualityStatus::Pass {
+        report.status = QualityStatus::Warning;
+    }
+    if report.issues.iter().any(|issue| issue.severity == QualitySeverity::Blocked) {
+        report.status = QualityStatus::Blocked;
+    } else if !report.issues.is_empty() && report.status == QualityStatus::Pass {
+        report.status = QualityStatus::Warning;
+    }
+    Ok(report)
+}
+
+/// Tauri 命令：调用当前 OpenAI-compatible 模型对本章做语义/文学层面的 AI 复检。
+#[tauri::command]
+pub async fn ai_review_write_quality(
+    app: tauri::AppHandle,
+    endpoint: String,
+    api_key: String,
+    model: String,
+    content: String,
+    local_report: QualityReport,
+    quality_context: Option<QualityContext>,
+    proxy_enabled: Option<bool>,
+    proxy_url: Option<String>,
+    llm_debug_enabled: Option<bool>,
+    max_tokens: Option<u32>,
+) -> Result<GenericResult, String> {
+    if content.trim().is_empty() {
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some("正文为空，无法进行 AI 复检".to_string()),
+        });
+    }
+    if api_key.trim().is_empty() {
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some("API Key 为空，无法进行 AI 复检".to_string()),
+        });
+    }
+
+    let api_url = normalize_chat_url(&endpoint);
+    let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
+    let debug = LlmDebugConfig::new(llm_debug_enabled, "ai_write_quality_review");
+    let capabilities = LlmProviderCapabilities::detect(&endpoint, &model);
+    let prompt = build_ai_review_prompt(&content, &local_report, quality_context.as_ref());
+    let body = build_chat_completion_body_with_capabilities(
+        model,
+        serde_json::json!([
+            {
+                "role": "system",
+                "content": "你是严谨的长篇小说质检编辑。你只输出合法 JSON 对象，不输出 Markdown、代码围栏、解释或正文。"
+            },
+            { "role": "user", "content": prompt }
+        ]),
+        0.2,
+        max_tokens.unwrap_or(DEFAULT_LLM_MAX_TOKENS).clamp(1024, DEFAULT_LLM_MAX_TOKENS),
+        false,
+        None,
+        capabilities,
+    );
+    let client = match build_http_client(Some(std::time::Duration::from_secs(180)), &proxy_config) {
+        Ok(client) => client,
+        Err(e) => {
+            emit_llm_error(&app, &e);
+            return Ok(GenericResult {
+                success: false,
+                data: None,
+                error: Some(e),
+            });
+        }
+    };
+
+    let started_at = std::time::Instant::now();
+    emit_llm_debug_log(
+        &app,
+        &debug,
+        "request",
+        "POST",
+        &api_url,
+        Some(&body),
+        None,
+        None,
+        None,
+    );
+
+    let response = match client
+        .post(&api_url)
+        .header("Authorization", format!("Bearer {}", api_key))
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(e) => {
+            let msg = format!("AI 复检请求失败: {}", e);
+            emit_llm_error(&app, &msg);
+            emit_llm_debug_log(
+                &app,
+                &debug,
+                "error",
+                "POST",
+                &api_url,
+                Some(&body),
+                None,
+                Some(started_at.elapsed().as_millis()),
+                Some(serde_json::json!({ "error": msg })),
+            );
+            return Ok(GenericResult {
+                success: false,
+                data: None,
+                error: Some(msg),
+            });
+        }
+    };
+
+    let status = response.status();
+    emit_llm_debug_log(
+        &app,
+        &debug,
+        "response",
+        "POST",
+        &api_url,
+        Some(&body),
+        Some(status.as_u16()),
+        Some(started_at.elapsed().as_millis()),
+        None,
+    );
+    if !status.is_success() {
+        let body_text = response.text().await.unwrap_or_default();
+        emit_llm_error(&app, &body_text);
+        emit_llm_debug_log(
+            &app,
+            &debug,
+            "error",
+            "POST",
+            &api_url,
+            Some(&body),
+            Some(status.as_u16()),
+            Some(started_at.elapsed().as_millis()),
+            Some(serde_json::json!({ "error": body_text })),
+        );
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some(format!("AI 复检 API 错误 {}: {}", status, body_text)),
+        });
+    }
+
+    let response_json = response
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|e| format!("AI 复检响应 JSON 解析失败: {}", e))?;
+    let content_str = response_json
+        .get("choices")
+        .and_then(|choices| choices.get(0))
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("content"))
+        .and_then(|content| content.as_str())
+        .unwrap_or("{}");
+    let report = match parse_ai_review_report(content_str) {
+        Ok(report) => report,
+        Err(e) => {
+            let detail = serde_json::json!({
+                "error": e,
+                "raw_content": truncate_chars(content_str, 4000),
+            });
+            emit_llm_debug_log(
+                &app,
+                &debug,
+                "error",
+                "POST",
+                &api_url,
+                Some(&body),
+                Some(status.as_u16()),
+                Some(started_at.elapsed().as_millis()),
+                Some(detail),
+            );
+            return Ok(GenericResult {
+                success: false,
+                data: None,
+                error: Some(e),
+            });
+        }
+    };
+
+    let _ = app.emit("ai-quality-review-complete", serde_json::json!({
+        "status": report.status,
+        "score": report.score,
+    }));
+
+    Ok(GenericResult {
+        success: true,
+        data: Some(serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())),
+        error: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1527,5 +1941,61 @@ mod tests {
             .issues
             .iter()
             .any(|issue| issue.code == "timeline_order_anomaly"));
+    }
+
+    #[test]
+    fn parses_ai_review_report_from_json_fence() {
+        let raw = r#"```json
+{
+  "status": "pass",
+  "score": 92,
+  "summary": "整体连贯。",
+  "issues": [],
+  "strengths": ["开篇承接自然"],
+  "suggested_actions": ["保留现有节奏"]
+}
+```"#;
+        let report = parse_ai_review_report(raw).expect("AI review JSON should parse");
+        assert_eq!(report.status, QualityStatus::Pass);
+        assert_eq!(report.score, 92);
+        assert_eq!(report.strengths.len(), 1);
+    }
+
+    #[test]
+    fn ai_review_issue_escalates_status() {
+        let raw = r#"{
+  "status": "pass",
+  "score": 88,
+  "summary": "局部风险。",
+  "issues": [
+    {
+      "code": "continuity_risk",
+      "severity": "blocked",
+      "message": "角色状态与前文冲突。",
+      "evidence": "上一章已离开此地，本章仍在此地。",
+      "suggested_action": "修正场景位置。"
+    }
+  ],
+  "strengths": [],
+  "suggested_actions": []
+}"#;
+        let report = parse_ai_review_report(raw).expect("AI review JSON should parse");
+        assert_eq!(report.status, QualityStatus::Blocked);
+        assert_eq!(report.issues.len(), 1);
+    }
+
+    #[test]
+    fn ai_review_low_score_cannot_pass() {
+        let raw = r#"{
+  "status": "pass",
+  "score": 55,
+  "summary": "明显需要重修。",
+  "issues": [],
+  "strengths": [],
+  "suggested_actions": []
+}"#;
+        let report = parse_ai_review_report(raw).expect("AI review JSON should parse");
+        assert_eq!(report.status, QualityStatus::Warning);
+        assert_eq!(report.score, 55);
     }
 }

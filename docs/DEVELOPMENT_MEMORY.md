@@ -8,6 +8,7 @@
 - Basic Quality Gate is implemented through `check_write_quality`; the writing page can show/copy/debug-log a report after generation/manual checks, run warning-level opening-bridge/required-beat checks from the context preview, and skip automatic knowledge extraction when blocked.
 - Quality Gate now treats only event-level required beats as coverage targets; chapter function, ending hook, continuity notes, initialization anchors, and forbidden moves are contract metadata rather than missing plot beats.
 - Writing page now separates normal generation from quality-driven repair: normal generation does not include the old draft, while “按质检修复” sends the current draft, quality issues, and confirmed context pack for targeted rewrite/backfill.
+- Writing Quality Gate now has optional AI review: local deterministic checks remain the save/memory guard, while “AI复检” calls the configured model for semantic coherence, character motivation, style, pacing, and long-form continuity review.
 - P4 state update modernization has a guarded candidate-delta loop: preview, deterministic/knowledge-aware validation, user selection, backend revalidation, confirmed write-in to knowledge entries, plot-thread history, main timeline events, character state snapshots, deterministic chapter status summaries, state-write error surfacing, chapter-level generation locks, and rollback/resync when chapter text diverges.
 - Project initialization wizard now prefers compact JSON-only generation and can recover a confirmation draft from Markdown prose when a model omits/truncates JSON.
 - Outline generation now uses a project-bible context pack across volume deepening, chapter outline batches, and chapter naming, with initialization metadata persisted into outline node constraints.
@@ -34,6 +35,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added optional AI quality review for chapter writing: backend `ai_review_write_quality` calls the configured OpenAI-compatible model with proxy/debug support and structured JSON output, while Write shows AI score, strengths, issues, suggestions, stale state, copy, and debug-log actions beside the local Quality Gate.
 - Added a quality-driven repair flow for chapter writing: `buildQualityRevisionUserPrompt` marks the old text as a draft rather than fact source, the writing page reuses the existing `agent_write` tool/context/debug pipeline, and the quality panel has a “按质检修复” action that carries current text plus latest quality issues.
 - Fixed Quality Gate false positives and UI feedback: required-beat checks ignore contract metadata, context preview contracts no longer put metadata into `required_beats`, the writing page shows covered/total beats instead of missing/total, maps `not_expected` to a readable tag state, and manual recheck shows a completion timestamp/toast.
 - Added a multi-provider tool compatibility matrix: Qwen/Kimi use `tool_choice: auto` without forced named tools and preserve reasoning history when needed, MiniMax/generic compatible endpoints omit `tool_choice`, xAI/Grok keeps named tool choice, and OpenAI official remains strict/named-tool capable.
@@ -59,9 +61,12 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Smoke test “按质检修复” in the release app with a draft that is missing required beats, then confirm the repaired text is rechecked and preserves usable old prose.
+- Smoke test “AI复检” in the release app with debug mode enabled, confirm request logs are visible and the AI report meaningfully distinguishes semantic issues from local deterministic warnings.
 
 ## Verification Baseline
+- `cargo test --manifest-path src-tauri/Cargo.toml write_quality -- --nocapture` passed for AI review parsing and local Quality Gate: 17 tests.
+- `npm run build` passed for the AI review UI with the existing large Vite chunk warning.
+- `git diff --check -- src-tauri/src/commands/write_quality.rs src-tauri/src/lib.rs src/lib/api.ts src/pages/Write.tsx` passed for AI review with only Windows LF-to-CRLF warnings.
 - `npm run build` passed for the quality-driven repair flow with the existing large Vite chunk warning.
 - `cargo test --manifest-path src-tauri/Cargo.toml write_quality -- --nocapture` passed for Quality Gate metadata filtering: 14 tests.
 - `cargo test --manifest-path src-tauri/Cargo.toml agent_context -- --nocapture` passed for context contract metadata filtering: 9 tests.

@@ -153,6 +153,24 @@ export interface QualityReport {
     story_text?: string;
 }
 
+export interface AiQualityReviewIssue {
+    code: string;
+    severity: QualitySeverity;
+    message: string;
+    evidence?: string;
+    suggested_action?: string;
+}
+
+export interface AiQualityReviewReport {
+    version: number;
+    status: QualityStatus;
+    score: number;
+    summary: string;
+    issues: AiQualityReviewIssue[];
+    strengths: string[];
+    suggested_actions: string[];
+}
+
 export interface QualityContext {
     opening_bridge_excerpt?: string;
     required_beats?: string[];
@@ -360,6 +378,43 @@ export async function checkWriteQuality(
         return JSON.parse(result.data) as QualityReport;
     } catch (error) {
         console.error('Check write quality error:', error);
+        return null;
+    }
+}
+
+/** 调用当前模型对章节做语义/文学层面的 AI 复检 */
+export async function aiReviewWriteQuality(
+    endpoint: string,
+    apiKey: string,
+    model: string,
+    content: string,
+    localReport: QualityReport,
+    qualityContext?: QualityContext,
+    proxyEnabled?: boolean,
+    proxyUrl?: string,
+    llmDebugEnabled?: boolean,
+    maxTokens?: number
+): Promise<AiQualityReviewReport | null> {
+    try {
+        const result = await invoke<GenericResult>('ai_review_write_quality', {
+            endpoint,
+            apiKey,
+            model,
+            content,
+            localReport,
+            qualityContext,
+            proxyEnabled,
+            proxyUrl,
+            llmDebugEnabled,
+            maxTokens,
+        });
+        if (!result.success || !result.data) {
+            console.error('AI quality review error:', result.error);
+            return null;
+        }
+        return JSON.parse(result.data) as AiQualityReviewReport;
+    } catch (error) {
+        console.error('AI quality review error:', error);
         return null;
     }
 }
