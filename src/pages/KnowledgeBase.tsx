@@ -633,7 +633,7 @@ export function KnowledgeBase() {
             return `${a.source_character || '?'} ↔ ${a.target_character || '?'} · ${typeMap[a.relationship_type] || a.relationship_type || ''}`;
         }
         if (item.category === 'plot_thread') {
-            const statusMap: Record<string, string> = { planted: '已埋设', active: '进行中', partially_resolved: '部分揭示', resolved: '已回收', abandoned: '已废弃' };
+            const statusMap: Record<string, string> = { planted: '已埋设', hinted: '已暗示', active: '进行中', partially_resolved: '部分揭示', resolved: '已回收', abandoned: '已废弃' };
             const priMap: Record<string, string> = { main: '主线', secondary: '支线', minor: '细线' };
             const clues = a.clues || [];
             const clueInfo = clues.length > 0 ? ` · ${clues.length}条线索` : '';
@@ -791,7 +791,7 @@ export function KnowledgeBase() {
                 </FormField>
                 <FormField label="状态">
                     <FormSelect value={plotForm.status} onChange={v => setPlotForm(f => ({ ...f, status: v }))} options={[
-                        { value: 'planted', label: '已埋设' }, { value: 'active', label: '进行中' },
+                        { value: 'planted', label: '已埋设' }, { value: 'hinted', label: '已暗示' }, { value: 'active', label: '进行中' },
                         { value: 'partially_resolved', label: '部分揭示' }, { value: 'resolved', label: '已回收' },
                         { value: 'abandoned', label: '已废弃' },
                     ]} />
@@ -850,10 +850,10 @@ export function KnowledgeBase() {
                         {((editingEntry.attributes as any).events || []).map((evt: any, idx: number) => (
                             <div key={idx} className="p-2 bg-muted/30 rounded-lg text-xs border border-border/30">
                                 <div className="flex justify-between items-start">
-                                    <span className="font-medium text-teal-400">{evt.time || '未知时间'}</span>
-                                    <span className="text-muted-foreground text-[10px]">{evt.chapter_ref}</span>
+                                    <span className="font-medium text-teal-400">#{evt.event_order || idx + 1} · {evt.story_time || evt.time || '未标注'}</span>
+                                    <span className="text-muted-foreground text-[10px]">{evt.chapter_ref}{evt.chapter_order ? ` · 第${evt.chapter_order}章` : ''}</span>
                                 </div>
-                                <p className="mt-1 text-foreground/80">{evt.event}</p>
+                                <p className="mt-1 text-foreground/80">{evt.event || evt.summary || evt.name}</p>
                                 {evt.characters && evt.characters.length > 0 && (
                                     <div className="flex gap-1 mt-1 flex-wrap">
                                         {evt.characters.map((c: string, i: number) => (

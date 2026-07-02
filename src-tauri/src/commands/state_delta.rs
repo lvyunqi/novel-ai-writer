@@ -11,8 +11,8 @@ use super::character_state::{
 };
 use super::common::GenericResult;
 use super::knowledge::{
-    apply_confirmed_governance, find_entry_by_name_category, read_all_knowledge_entries,
-    write_knowledge_entries, KnowledgeEntryData,
+    apply_confirmed_governance, find_entry_by_name_category, normalize_knowledge_attributes,
+    read_all_knowledge_entries, write_knowledge_entries, KnowledgeEntryData,
 };
 use super::llm_shared::{
     build_chat_completion_body, build_http_client, emit_llm_debug_log, emit_llm_error,
@@ -624,9 +624,12 @@ fn allowed_change_types() -> &'static [&'static str] {
         "updated",
         "moved",
         "revealed",
+        "hinted",
         "planted",
         "advanced",
+        "partially_resolved",
         "resolved",
+        "abandoned",
         "regressed",
     ]
 }
@@ -893,13 +896,19 @@ fn plot_thread_transition_allowed(previous: &str, change_type: &str) -> bool {
     let previous = previous.trim().to_lowercase();
     match previous.as_str() {
         "resolved" => matches!(change_type, "updated"),
-        "partially_resolved" => matches!(change_type, "advanced" | "resolved" | "updated"),
-        "active" => matches!(change_type, "advanced" | "resolved" | "updated"),
+        "partially_resolved" => matches!(
+            change_type,
+            "advanced" | "partially_resolved" | "resolved" | "updated"
+        ),
+        "active" => matches!(
+            change_type,
+            "hinted" | "advanced" | "revealed" | "partially_resolved" | "resolved" | "updated"
+        ),
         "hinted" | "planted" => matches!(
             change_type,
-            "advanced" | "revealed" | "resolved" | "updated"
+            "hinted" | "advanced" | "revealed" | "partially_resolved" | "resolved" | "updated"
         ),
-        "abandoned" => matches!(change_type, "updated"),
+        "abandoned" => matches!(change_type, "updated" | "abandoned"),
         _ => true,
     }
 }
@@ -1155,9 +1164,11 @@ fn merge_delta_description(entry: &mut KnowledgeEntryData, candidate: &StateDelt
 fn status_from_plot_thread_change(candidate: &StateDeltaCandidate) -> Option<&'static str> {
     match candidate.change_type.as_str() {
         "created" | "planted" => Some("planted"),
-        "revealed" | "advanced" | "updated" => Some("active"),
+        "hinted" => Some("hinted"),
+        "advanced" | "updated" | "regressed" => Some("active"),
+        "revealed" | "partially_resolved" => Some("partially_resolved"),
         "resolved" => Some("resolved"),
-        "regressed" => Some("active"),
+        "abandoned" => Some("abandoned"),
         _ => None,
     }
 }
@@ -1385,6 +1396,9 @@ fn apply_candidate_to_entries(
 
         merge_delta_description(&mut entries[idx], candidate);
         entries[idx].last_updated = now.to_string();
+        let category = entries[idx].category.clone();
+        let name = entries[idx].name.clone();
+        normalize_knowledge_attributes(&category, &name, &mut entries[idx].attributes);
         return StateDeltaApplyItem {
             candidate_index: 0,
             category: candidate.category.clone(),
@@ -1436,6 +1450,11 @@ fn apply_candidate_to_entries(
         &candidate.evidence,
         candidate.confidence,
         now,
+    );
+    normalize_knowledge_attributes(
+        &new_entry.category,
+        &new_entry.name,
+        &mut new_entry.attributes,
     );
     let entry_id = new_entry.id.clone();
     entries.push(new_entry);
@@ -1851,7 +1870,7 @@ pub async fn preview_state_delta(
     {{
       "category": "character|relationship|location|item|plot_thread|timeline|faction",
       "name": "实体或事件名",
-      "change_type": "created|updated|moved|revealed|planted|advanced|resolved|regressed",
+      "change_type": "created|updated|moved|revealed|hinted|planted|advanced|partially_resolved|resolved|abandoned|regressed",
       "summary": "候选变化摘要",
       "before": "如正文或已有状态能证明，填写变化前状态；否则省略",
       "after": "如正文能证明，填写变化后状态；否则省略",

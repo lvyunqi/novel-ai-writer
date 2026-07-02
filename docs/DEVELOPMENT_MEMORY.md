@@ -12,22 +12,25 @@
 - Model max output tokens are configurable in Settings, defaulting to 32000, and are shared by chat, initialization, writing, summaries, knowledge extraction, and skill analysis calls.
 - Model debug mode is implemented for common LLM request paths, with in-memory frontend logs and backend request/response/error/stream-complete events that omit API keys and include stream finish reasons.
 - P6 knowledge identity normalization is implemented: character entries persist `aliases`/`canonical_key`, upserts can merge by unique alias, relationship entries persist `relationship_key` by participant pair/direction, and knowledge-base cards show aliases.
+- P6 plot/timeline governance is implemented: plot threads normalize to a six-state state machine with clue/status history, and timeline events carry `event_order`, `story_time`, `chapter_order`, and stable sort keys.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added P6 plot-thread state machine and timeline ordering: knowledge read/write normalization migrates old entries, chapter extraction records status history and sorted timeline events, StateDelta accepts the expanded status changes, tools/schema/UI expose the new statuses and event order fields.
 - Added P6 character alias and relationship identity normalization: manual CRUD, outline refinement, project initialization, chapter extraction, read/write sync, and dedup paths now normalize identity fields; relationships no longer use current relationship type as entity identity.
 - Added P6 knowledge conflict reporting: conflicted knowledge entries now surface as `knowledge_conflicts`, create blocking `context_gaps`, and display in the writing page context preview.
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 - Added P5 Stage 5 skill KB indexes: generated indexes now group entries by scene, emotion target, narrative function, and character relationship; retrieval scores execution instructions and index hits; the Skills page can filter KB entries by generated execution indexes.
-- Added P5 Stage 4 execution-oriented Skill KB entries: generated/manual entries now carry applicable scenes and `execution_instruction_template`, source chapters are preserved, example passages are capped, search/list APIs return the instruction, and the Skills page shows it on expanded entries.
-- Added P5 coherent reading stages: Stage 1 thin-read cache, Stage 2 rolling memory cache, coherent prompts that carry rolling context, Stage 3 style-summary source built from thin read + rolling memory + per-dimension KB samples instead of the old first-50 KB truncation, and frontend staged progress display.
-- Added P5 Stage 0 chapter boundary tables: import/preview now produce filename/index/title/char-count/offset/confidence/hash records, confirmed imports cache `chapter_boundaries.yaml`, skill analysis reads boundary metadata into prompts, and the skill import UI previews/acknowledges boundaries.
-- Added P5 skill analysis mode plumbing: skill meta now records schema version and `analysis_mode`, default analysis is coherent serial with one chapter/worker, fast parallel remains an advanced frontend option, progress reports the active mode, and cancellation explains cached resume behavior.
 
 ## Next Step
-- Continue P6 by adding plot-thread state-machine normalization and timeline ordering/story-time fields.
+- Continue P6 by making same-name character dedup/upsert conflict-aware instead of blindly merging by normalized name.
 
 ## Verification Baseline
+- `cargo test knowledge::tests` passed for P6 plot/timeline governance and identity normalization: 6 tests.
+- `cargo test state_delta` passed after expanded plot-thread change types and normalization: 14 tests.
+- `cargo check` passed for P6 plot/timeline governance with only the existing `UnifiedBatchResult` dead_code warning.
+- `npm run build` passed for P6 plot/timeline UI with the existing large Vite chunk warning.
+- `git diff --check` passed for P6 plot/timeline governance with only Windows LF-to-CRLF warnings.
 - `cargo test knowledge::tests` passed for P6 identity normalization: 4 tests.
 - `cargo check` passed for P6 identity normalization with only the existing `UnifiedBatchResult` dead_code warning.
 - `npm run build` passed for P6 knowledge identity UI with the existing large Vite chunk warning.

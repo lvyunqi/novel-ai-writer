@@ -500,6 +500,368 @@ fn relationship_key_from_attrs(
     relationship_key_from_parts(&source, &target, &rel_type, attrs)
 }
 
+fn normalize_plot_thread_status(raw: &str) -> Option<&'static str> {
+    match normalize_entity_key(raw).as_str() {
+        "created" | "create" | "plant" | "planted" | "已埋设" | "埋设" | "新伏笔" => {
+            Some("planted")
+        }
+        "hint" | "hinted" | "暗示" | "提示" | "线索" => Some("hinted"),
+        "active" | "advanced" | "advance" | "updated" | "推进" | "进行中" | "活跃" => {
+            Some("active")
+        }
+        "partiallyresolved" | "partial" | "revealed" | "reveal" | "twist" | "部分揭示"
+        | "部分解决" | "部分回收" | "揭示" | "揭露" => Some("partially_resolved"),
+        "resolved" | "resolve" | "回收" | "已回收" | "解决" | "已解决" => {
+            Some("resolved")
+        }
+        "abandoned" | "abandon" | "废弃" | "已废弃" | "搁置" => Some("abandoned"),
+        _ => None,
+    }
+}
+
+fn plot_thread_status_stage(status: &str) -> i64 {
+    match status {
+        "planted" => 0,
+        "hinted" => 1,
+        "active" => 2,
+        "partially_resolved" => 3,
+        "resolved" => 4,
+        "abandoned" => 5,
+        _ => 2,
+    }
+}
+
+fn status_from_clue_type(raw: &str) -> Option<&'static str> {
+    match normalize_entity_key(raw).as_str() {
+        "plant" | "planted" | "created" => Some("planted"),
+        "hint" | "hinted" => Some("hinted"),
+        "advance" | "advanced" | "updated" => Some("active"),
+        "reveal" | "revealed" | "twist" => Some("partially_resolved"),
+        "resolve" | "resolved" => Some("resolved"),
+        "abandon" | "abandoned" => Some("abandoned"),
+        _ => None,
+    }
+}
+
+fn normalize_plot_clues(attrs: &mut HashMap<String, serde_json::Value>, fallback_status: &str) {
+    let Some(clues) = attrs
+        .get("clues")
+        .and_then(|value| value.as_array())
+        .cloned()
+    else {
+        return;
+    };
+
+    let normalized = clues
+        .into_iter()
+        .enumerate()
+        .map(|(idx, clue)| {
+            let mut obj = clue.as_object().cloned().unwrap_or_default();
+            let clue_type = obj
+                .get("type")
+                .and_then(|value| value.as_str())
+                .or_else(|| obj.get("clue_type").and_then(|value| value.as_str()))
+                .unwrap_or("hint")
+                .to_string();
+            let status_after = obj
+                .get("status_after")
+                .and_then(|value| value.as_str())
+                .and_then(normalize_plot_thread_status)
+                .or_else(|| status_from_clue_type(&clue_type))
+                .unwrap_or(fallback_status);
+            obj.entry("type".to_string())
+                .or_insert_with(|| serde_json::json!(clue_type));
+            obj.insert("clue_order".to_string(), serde_json::json!(idx + 1));
+            obj.insert("status_after".to_string(), serde_json::json!(status_after));
+            obj.insert(
+                "status_stage_after".to_string(),
+                serde_json::json!(plot_thread_status_stage(status_after)),
+            );
+            serde_json::Value::Object(obj)
+        })
+        .collect::<Vec<_>>();
+
+    attrs.insert("clues".to_string(), serde_json::json!(normalized));
+}
+
+fn normalize_status_history(attrs: &mut HashMap<String, serde_json::Value>, current_status: &str) {
+    let history = attrs
+        .get("status_history")
+        .and_then(|value| value.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    if history.is_empty() {
+        let chapter = read_attr_string(attrs, &["planted_at", "last_delta_chapter"])
+            .unwrap_or_else(|| "未标注来源".to_string());
+        attrs.insert(
+            "status_history".to_string(),
+            serde_json::json!([{
+                "transition_order": 1,
+                "chapter": chapter,
+                "status": current_status,
+                "status_stage": plot_thread_status_stage(current_status),
+                "reason": "normalized_current_status",
+            }]),
+        );
+        return;
+    }
+
+    let normalized = history
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let mut obj = item.as_object().cloned().unwrap_or_default();
+            let status = obj
+                .get("status")
+                .and_then(|value| value.as_str())
+                .and_then(normalize_plot_thread_status)
+                .unwrap_or(current_status);
+            obj.insert("status".to_string(), serde_json::json!(status));
+            obj.insert(
+                "status_stage".to_string(),
+                serde_json::json!(plot_thread_status_stage(status)),
+            );
+            obj.entry("transition_order".to_string())
+                .or_insert_with(|| serde_json::json!(idx + 1));
+            serde_json::Value::Object(obj)
+        })
+        .collect::<Vec<_>>();
+    attrs.insert("status_history".to_string(), serde_json::json!(normalized));
+}
+
+fn normalize_plot_thread_attributes(name: &str, attrs: &mut HashMap<String, serde_json::Value>) {
+    let status_from_attr = attrs
+        .get("status")
+        .and_then(|value| value.as_str())
+        .and_then(normalize_plot_thread_status);
+    let status_from_clues = attrs
+        .get("clues")
+        .and_then(|value| value.as_array())
+        .and_then(|items| items.last())
+        .and_then(|last| {
+            last.get("status_after")
+                .and_then(|value| value.as_str())
+                .and_then(normalize_plot_thread_status)
+                .or_else(|| {
+                    last.get("type")
+                        .and_then(|value| value.as_str())
+                        .and_then(status_from_clue_type)
+                })
+        });
+    let status = status_from_attr.or(status_from_clues).unwrap_or("planted");
+
+    attrs.insert("status".to_string(), serde_json::json!(status));
+    attrs.insert(
+        "status_stage".to_string(),
+        serde_json::json!(plot_thread_status_stage(status)),
+    );
+    attrs.insert("status_machine_version".to_string(), serde_json::json!(1));
+    attrs.insert(
+        "is_open".to_string(),
+        serde_json::json!(!matches!(status, "resolved" | "abandoned")),
+    );
+    attrs.insert(
+        "thread_key".to_string(),
+        serde_json::json!(normalize_entity_key(name)),
+    );
+
+    normalize_plot_clues(attrs, status);
+    normalize_status_history(attrs, status);
+}
+
+fn read_i64_field(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<i64> {
+    keys.iter().find_map(|key| {
+        obj.get(*key).and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_u64().map(|n| n as i64))
+                .or_else(|| {
+                    value
+                        .as_str()
+                        .and_then(|text| text.trim().parse::<i64>().ok())
+                })
+        })
+    })
+}
+
+fn read_string_field(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> String {
+    keys.iter()
+        .find_map(|key| obj.get(*key).and_then(|value| value.as_str()))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_default()
+}
+
+fn chinese_digit_value(ch: char) -> Option<i64> {
+    match ch {
+        '零' | '〇' => Some(0),
+        '一' => Some(1),
+        '二' | '两' => Some(2),
+        '三' => Some(3),
+        '四' => Some(4),
+        '五' => Some(5),
+        '六' => Some(6),
+        '七' => Some(7),
+        '八' => Some(8),
+        '九' => Some(9),
+        _ => None,
+    }
+}
+
+fn parse_chinese_number(text: &str) -> Option<i64> {
+    let mut total = 0;
+    let mut current = 0;
+    let mut found = false;
+
+    for ch in text.chars() {
+        if let Some(value) = chinese_digit_value(ch) {
+            current = value;
+            found = true;
+            continue;
+        }
+        let unit = match ch {
+            '十' => 10,
+            '百' => 100,
+            '千' => 1000,
+            _ => continue,
+        };
+        found = true;
+        total += if current == 0 { 1 } else { current } * unit;
+        current = 0;
+    }
+
+    if found {
+        Some(total + current)
+    } else {
+        None
+    }
+}
+
+fn chapter_order_from_ref(text: &str) -> Option<i64> {
+    if let Some(chapter_end) = text.rfind('章') {
+        let before_chapter = &text[..chapter_end];
+        if let Some(chapter_start) = before_chapter.rfind('第') {
+            let chapter_part = &before_chapter[chapter_start + '第'.len_utf8()..];
+            if let Ok(number) = chapter_part.trim().parse::<i64>() {
+                return Some(number);
+            }
+            if let Some(number) = parse_chinese_number(chapter_part) {
+                return Some(number);
+            }
+        }
+    }
+
+    let mut digit_runs = Vec::new();
+    let mut digits = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            digit_runs.push(digits.clone());
+            digits.clear();
+        }
+    }
+    if !digits.is_empty() {
+        digit_runs.push(digits);
+    }
+    if let Some(digits) = digit_runs.last() {
+        return digits.parse::<i64>().ok();
+    }
+
+    parse_chinese_number(text)
+}
+
+fn normalize_timeline_events(attrs: &mut HashMap<String, serde_json::Value>) {
+    let Some(events) = attrs
+        .get("events")
+        .and_then(|value| value.as_array())
+        .cloned()
+    else {
+        return;
+    };
+
+    let mut normalized = events
+        .into_iter()
+        .enumerate()
+        .map(|(idx, event)| {
+            let mut obj = event.as_object().cloned().unwrap_or_else(|| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("event".to_string(), event);
+                obj
+            });
+            let event_order = read_i64_field(&obj, &["event_order", "order", "sequence"])
+                .unwrap_or((idx + 1) as i64);
+            let chapter_ref =
+                read_string_field(&obj, &["chapter_ref", "chapter", "source_chapter"]);
+            let chapter_order = read_i64_field(&obj, &["chapter_order"])
+                .or_else(|| chapter_order_from_ref(&chapter_ref));
+            let story_time = read_string_field(&obj, &["story_time", "time", "story_date"]);
+            let normalized_story_time = if story_time.is_empty() {
+                "未标注".to_string()
+            } else {
+                story_time
+            };
+            let event_text = read_string_field(&obj, &["event", "summary", "name"]);
+
+            obj.insert("event_order".to_string(), serde_json::json!(event_order));
+            obj.insert(
+                "story_time".to_string(),
+                serde_json::json!(normalized_story_time),
+            );
+            if !chapter_ref.is_empty() {
+                obj.insert(
+                    "chapter_ref".to_string(),
+                    serde_json::json!(chapter_ref.clone()),
+                );
+            }
+            if let Some(chapter_order) = chapter_order {
+                obj.insert(
+                    "chapter_order".to_string(),
+                    serde_json::json!(chapter_order),
+                );
+            }
+            if !event_text.is_empty() {
+                obj.entry("event".to_string())
+                    .or_insert_with(|| serde_json::json!(event_text));
+            }
+            obj.insert(
+                "timeline_sort_key".to_string(),
+                serde_json::json!(format!(
+                    "{:08}:{:08}:{:08}",
+                    event_order,
+                    chapter_order.unwrap_or(i64::MAX),
+                    idx
+                )),
+            );
+            (
+                event_order,
+                chapter_order.unwrap_or(i64::MAX),
+                idx,
+                serde_json::Value::Object(obj),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    normalized
+        .sort_by_key(|(event_order, chapter_order, idx, _)| (*event_order, *chapter_order, *idx));
+    let values = normalized
+        .into_iter()
+        .map(|(_, _, _, value)| value)
+        .collect::<Vec<_>>();
+    attrs.insert("events".to_string(), serde_json::json!(values));
+    attrs.insert("timeline_schema_version".to_string(), serde_json::json!(1));
+    attrs.insert(
+        "events_total".to_string(),
+        serde_json::json!(attrs
+            .get("events")
+            .and_then(|v| v.as_array())
+            .map(|v| v.len())
+            .unwrap_or(0)),
+    );
+}
+
 pub fn normalize_knowledge_attributes(
     category: &str,
     name: &str,
@@ -564,6 +926,17 @@ pub fn normalize_knowledge_attributes(
         if let Some(key) = relationship_key_from_attrs(name, attrs) {
             attrs.insert("relationship_key".to_string(), serde_json::json!(key));
         }
+    }
+
+    if category == "plot_thread" {
+        normalize_plot_thread_attributes(name, attrs);
+    }
+
+    if category == "timeline" {
+        attrs
+            .entry("timeline_type".to_string())
+            .or_insert_with(|| serde_json::json!("main"));
+        normalize_timeline_events(attrs);
     }
 }
 
@@ -663,6 +1036,20 @@ pub fn merge_attributes(
             existing.insert(k.clone(), v.clone());
         }
     }
+}
+
+fn append_attribute_array(
+    attributes: &mut HashMap<String, serde_json::Value>,
+    key: &str,
+    value: serde_json::Value,
+) {
+    if let Some(existing) = attributes.get_mut(key) {
+        if let Some(items) = existing.as_array_mut() {
+            items.push(value);
+            return;
+        }
+    }
+    attributes.insert(key.to_string(), serde_json::json!([value]));
 }
 
 pub fn apply_confirmed_governance(
@@ -919,7 +1306,7 @@ pub async fn refine_knowledge_from_outline(
                 r#""item_type": "类型", "rarity": "稀有度", "abilities": "能力", "owner": "当前持有者", "origin": "来历", "limitations": "限制""#
             }
             "plot_thread" => {
-                r#""thread_type": "mystery/romance/power/revenge/prophecy/secret", "priority": "main/secondary/minor", "status": "planted/active/partially_resolved/resolved", "planted_at": "埋设位置", "connected_characters": ["相关角色"]"#
+                r#""thread_type": "mystery/romance/power/revenge/prophecy/secret", "priority": "main/secondary/minor", "status": "planted/hinted/active/partially_resolved/resolved/abandoned", "planted_at": "埋设位置", "connected_characters": ["相关角色"]"#
             }
             "timeline" => r#""timeline_type": "main/subplot""#,
             _ => r#""#,
@@ -1366,7 +1753,7 @@ pub async fn extract_knowledge_from_chapter(
       "attributes": {{
         "thread_type": "mystery/romance/power/revenge/prophecy/secret",
         "priority": "main/secondary/minor",
-        "status": "planted/active/partially_resolved/resolved",
+        "status": "planted/hinted/active/partially_resolved/resolved/abandoned",
         "clue_type": "plant/hint/reveal/twist/resolve",
         "clue_content": "本章中的线索内容",
         "visibility": "explicit/subtle/hidden"
@@ -1687,6 +2074,7 @@ pub async fn extract_knowledge_from_chapter(
                         "visibility": visibility
                     }]),
                 );
+                normalize_knowledge_attributes("plot_thread", &name, &mut attrs);
 
                 all_entries.push(new_candidate_knowledge_entry(
                     "plot_thread",
@@ -1741,12 +2129,27 @@ pub async fn extract_knowledge_from_chapter(
                     // 更新状态
                     if let Some(attr_obj) = thread.get("attributes") {
                         if let Some(status) = attr_obj.get("status").and_then(|s| s.as_str()) {
+                            let normalized_status =
+                                normalize_plot_thread_status(status).unwrap_or("active");
                             existing
                                 .attributes
-                                .insert("status".to_string(), serde_json::json!(status));
+                                .insert("status".to_string(), serde_json::json!(normalized_status));
+                            append_attribute_array(
+                                &mut existing.attributes,
+                                "status_history",
+                                serde_json::json!({
+                                    "chapter": chapter_ref,
+                                    "status": normalized_status,
+                                    "status_stage": plot_thread_status_stage(normalized_status),
+                                    "change_type": clue_type,
+                                    "evidence": clue_content,
+                                    "recorded_at": now,
+                                }),
+                            );
                         }
                     }
                     existing.last_updated = now.clone();
+                    sync_governance_from_attributes(existing);
                     let _ = app.emit("kb-extract-progress", format!("🔍 更新伏笔进度: {}", name));
                 }
             }
@@ -1764,21 +2167,29 @@ pub async fn extract_knowledge_from_chapter(
 
             if let Some(existing) = timeline_entry {
                 // 追加事件到已有时间轴
+                let mut new_events = Vec::new();
+                for evt in events {
+                    let mut event_obj = evt.clone();
+                    if let Some(obj) = event_obj.as_object_mut() {
+                        obj.insert("chapter_ref".to_string(), serde_json::json!(chapter_ref));
+                    }
+                    new_events.push(event_obj);
+                }
                 if let Some(existing_events) = existing.attributes.get_mut("events") {
                     if let Some(arr) = existing_events.as_array_mut() {
-                        for evt in events {
-                            let mut event_obj = evt.clone();
-                            if let Some(obj) = event_obj.as_object_mut() {
-                                obj.insert(
-                                    "chapter_ref".to_string(),
-                                    serde_json::json!(chapter_ref),
-                                );
-                            }
-                            arr.push(event_obj);
-                        }
+                        arr.extend(new_events);
+                    } else {
+                        existing
+                            .attributes
+                            .insert("events".to_string(), serde_json::json!(new_events));
                     }
+                } else {
+                    existing
+                        .attributes
+                        .insert("events".to_string(), serde_json::json!(new_events));
                 }
                 existing.last_updated = now.clone();
+                sync_governance_from_attributes(existing);
             } else {
                 // 创建新时间轴
                 let mut timeline_events = Vec::new();
@@ -1793,6 +2204,7 @@ pub async fn extract_knowledge_from_chapter(
                 let mut attrs = HashMap::new();
                 attrs.insert("timeline_type".to_string(), serde_json::json!("main"));
                 attrs.insert("events".to_string(), serde_json::json!(timeline_events));
+                normalize_knowledge_attributes("timeline", &timeline_name, &mut attrs);
 
                 all_entries.push(new_candidate_knowledge_entry(
                     "timeline",
@@ -2329,6 +2741,65 @@ mod tests {
         assert_eq!(
             find_entry_for_upsert(&entries, "林照与白霜", "relationship", &incoming_attrs),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn plot_thread_clues_drive_status_machine_fields() {
+        let mut attrs = HashMap::new();
+        attrs.insert(
+            "clues".to_string(),
+            serde_json::json!([{ "type": "hint", "content": "水闸符纹再次发亮", "chapter": "第一卷 - 第二章" }]),
+        );
+
+        normalize_knowledge_attributes("plot_thread", "水闸疑云", &mut attrs);
+
+        assert_eq!(
+            attrs.get("status").and_then(|value| value.as_str()),
+            Some("hinted")
+        );
+        assert_eq!(attrs.get("status_stage"), Some(&serde_json::json!(1)));
+        assert_eq!(attrs.get("is_open"), Some(&serde_json::json!(true)));
+        let clues = attrs
+            .get("clues")
+            .and_then(|value| value.as_array())
+            .expect("clues should stay as an array");
+        assert_eq!(clues[0]["clue_order"], serde_json::json!(1));
+        assert_eq!(clues[0]["status_after"], serde_json::json!("hinted"));
+        let history = attrs
+            .get("status_history")
+            .and_then(|value| value.as_array())
+            .expect("status history should be written");
+        assert_eq!(history[0]["status"], serde_json::json!("hinted"));
+    }
+
+    #[test]
+    fn timeline_events_gain_order_fields_and_sort_by_chapter_when_needed() {
+        let mut attrs = HashMap::new();
+        attrs.insert(
+            "events".to_string(),
+            serde_json::json!([
+                { "event": "第二章事件", "chapter_ref": "第一卷 - 第二章", "time": "第二日" },
+                { "event": "第一章事件", "chapter_ref": "第一卷 - 第一章", "event_order": 1 },
+                { "event": "第十二章事件", "chapter_ref": "第一卷 - 第十二章", "event_order": 12 }
+            ]),
+        );
+
+        normalize_knowledge_attributes("timeline", "主线时间轴", &mut attrs);
+
+        let events = attrs
+            .get("events")
+            .and_then(|value| value.as_array())
+            .expect("events should be normalized");
+        assert_eq!(events[0]["event"], serde_json::json!("第一章事件"));
+        assert_eq!(events[0]["story_time"], serde_json::json!("未标注"));
+        assert_eq!(events[0]["chapter_order"], serde_json::json!(1));
+        assert_eq!(events[1]["event"], serde_json::json!("第二章事件"));
+        assert_eq!(events[1]["story_time"], serde_json::json!("第二日"));
+        assert_eq!(events[2]["chapter_order"], serde_json::json!(12));
+        assert_eq!(
+            attrs.get("timeline_schema_version"),
+            Some(&serde_json::json!(1))
         );
     }
 }

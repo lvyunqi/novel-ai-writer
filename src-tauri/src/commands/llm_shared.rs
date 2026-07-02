@@ -81,8 +81,7 @@ impl LlmProviderCapabilities {
             || model_lower.starts_with("o3")
             || model_lower.starts_with("o4")
             || model_lower.starts_with("gpt-5");
-        let is_openai_family_model =
-            model_lower.starts_with("gpt-") || is_openai_reasoning_model;
+        let is_openai_family_model = model_lower.starts_with("gpt-") || is_openai_reasoning_model;
         let is_openai = is_openai_endpoint || (endpoint_lower.is_empty() && is_openai_family_model);
         let is_deepseek_reasoner = model_lower.contains("deepseek-reasoner")
             || model_lower.contains("deepseek-r1")
@@ -910,7 +909,7 @@ pub fn build_standard_tools(
             "获取当前所有活跃伏笔/剧情线，帮助写作时推进或呼应已有伏笔。",
             object_schema(
                 serde_json::json!({
-                    "status_filter": optional_string("可选状态过滤：planted/active/partially_resolved/resolved；不限定时传空字符串"),
+                    "status_filter": optional_string("可选状态过滤：planted/hinted/active/partially_resolved/resolved/abandoned；不限定时传空字符串"),
                 }),
                 required_fields(strict, vec![], vec!["status_filter"]),
                 strict,
