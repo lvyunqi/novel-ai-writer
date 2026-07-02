@@ -564,7 +564,10 @@ pub async fn agent_write(
     _max_tool_rounds: Option<u32>,
     skill_ids: Option<Vec<String>>,
     volume_title: Option<String>,
+    volume_folder: Option<String>,
     chapter_title: Option<String>,
+    chapter_id: Option<String>,
+    chapter_filename: Option<String>,
     chapter_index: Option<usize>,
     involved_characters: Option<Vec<String>>,
     confirmed_context_pack: Option<String>,
@@ -614,7 +617,10 @@ pub async fn agent_write(
     let has_skills = !active_skill_ids.is_empty();
     let context_defaults = ChapterContextRequest {
         volume_title,
+        volume_folder,
         chapter_title,
+        chapter_id,
+        chapter_filename,
         chapter_index,
         involved_characters: involved_characters.unwrap_or_default(),
         max_previous_chapters: if long_context {
@@ -1119,6 +1125,9 @@ mod tests {
         let defaults = ChapterContextRequest {
             volume_title: Some("第一卷".to_string()),
             chapter_title: Some("第一章".to_string()),
+            volume_folder: None,
+            chapter_id: None,
+            chapter_filename: None,
             chapter_index: Some(1),
             max_previous_chapters: 1,
             include_summaries: true,

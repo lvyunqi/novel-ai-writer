@@ -15,7 +15,13 @@ use super::summaries::read_summary_store;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChapterContextRequest {
     pub volume_title: Option<String>,
+    #[serde(default)]
+    pub volume_folder: Option<String>,
     pub chapter_title: Option<String>,
+    #[serde(default)]
+    pub chapter_id: Option<String>,
+    #[serde(default)]
+    pub chapter_filename: Option<String>,
     pub chapter_index: Option<usize>,
     pub involved_characters: Vec<String>,
     pub max_previous_chapters: usize,
@@ -43,7 +49,10 @@ impl ChapterContextRequest {
 
         Self {
             volume_title: read_optional_string(args, "volume_title"),
+            volume_folder: read_optional_string(args, "volume_folder"),
             chapter_title: read_optional_string(args, "chapter_title"),
+            chapter_id: read_optional_string(args, "chapter_id"),
+            chapter_filename: read_optional_string(args, "chapter_filename"),
             chapter_index: args
                 .get("chapter_index")
                 .and_then(|v| v.as_u64())
@@ -73,6 +82,9 @@ impl ChapterContextRequest {
         if self.volume_title.as_deref().unwrap_or("").trim().is_empty() {
             self.volume_title = defaults.volume_title.clone();
         }
+        if self.volume_folder.as_deref().unwrap_or("").trim().is_empty() {
+            self.volume_folder = defaults.volume_folder.clone();
+        }
         if self
             .chapter_title
             .as_deref()
@@ -81,6 +93,18 @@ impl ChapterContextRequest {
             .is_empty()
         {
             self.chapter_title = defaults.chapter_title.clone();
+        }
+        if self.chapter_id.as_deref().unwrap_or("").trim().is_empty() {
+            self.chapter_id = defaults.chapter_id.clone();
+        }
+        if self
+            .chapter_filename
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+        {
+            self.chapter_filename = defaults.chapter_filename.clone();
         }
         if self.chapter_index.is_none() {
             self.chapter_index = defaults.chapter_index;
@@ -102,7 +126,10 @@ impl ChapterContextRequest {
     pub fn to_tool_args(&self) -> serde_json::Value {
         json!({
             "volume_title": self.volume_title.clone().unwrap_or_default(),
+            "volume_folder": self.volume_folder.clone().unwrap_or_default(),
             "chapter_title": self.chapter_title.clone().unwrap_or_default(),
+            "chapter_id": self.chapter_id.clone().unwrap_or_default(),
+            "chapter_filename": self.chapter_filename.clone().unwrap_or_default(),
             "chapter_index": self.chapter_index.unwrap_or(0),
             "involved_characters": self.involved_characters,
             "max_previous_chapters": self.max_previous_chapters.max(1),
@@ -203,24 +230,76 @@ fn stable_hash_hex(input: &str) -> String {
     format!("{:016x}", hash)
 }
 
+fn normalize_match_text(value: &str) -> String {
+    sanitize_fs_name(value)
+        .trim_end_matches(".md")
+        .trim()
+        .to_lowercase()
+}
+
+fn volume_label_matches(volume_title: &str, volume_folder: &str, candidate: &str) -> bool {
+    let candidate = candidate.trim();
+    if candidate.is_empty() {
+        return false;
+    }
+    let volume_title = volume_title.trim();
+    let volume_folder = volume_folder.trim();
+    let normalized_candidate = normalize_match_text(candidate);
+    let normalized_title = normalize_match_text(volume_title);
+    let normalized_folder = normalize_match_text(volume_folder);
+
+    candidate == volume_title
+        || candidate == volume_folder
+        || normalized_candidate == normalized_title
+        || normalized_candidate == normalized_folder
+        || (!volume_title.is_empty()
+            && (candidate.contains(volume_title) || volume_title.contains(candidate)))
+        || (!volume_folder.is_empty()
+            && (candidate.contains(volume_folder) || volume_folder.contains(candidate)))
+}
+
 fn find_volume<'a>(
     outline: &'a OutlineData,
     volume_title: &str,
     volume_folder: &str,
 ) -> Option<&'a OutlineNodeData> {
-    outline.volumes.iter().find(|volume| {
-        volume.title == volume_title
-            || sanitize_fs_name(&volume.title) == volume_folder
-            || (!volume_title.is_empty()
-                && (volume.title.contains(volume_title) || volume_title.contains(&volume.title)))
-    })
+    outline
+        .volumes
+        .iter()
+        .find(|volume| volume_label_matches(volume_title, volume_folder, &volume.title))
 }
 
 fn find_outline_chapter<'a>(
     volume: &'a OutlineNodeData,
     chapter_title: &str,
+    chapter_id: Option<&str>,
+    chapter_filename: Option<&str>,
     chapter_index: Option<usize>,
-) -> Option<(usize, &'a OutlineNodeData)> {
+) -> Option<(usize, &'a OutlineNodeData, &'static str)> {
+    if let Some(id) = chapter_id.map(str::trim).filter(|id| !id.is_empty()) {
+        if let Some((idx, chapter)) = volume
+            .children
+            .iter()
+            .enumerate()
+            .find(|(_, chapter)| chapter.id == id)
+        {
+            return Some((idx, chapter, "chapter_id"));
+        }
+    }
+
+    if let Some(filename) = chapter_filename
+        .map(normalize_match_text)
+        .filter(|filename| !filename.is_empty())
+    {
+        if let Some((idx, chapter)) = volume.children.iter().enumerate().find(|(_, chapter)| {
+            normalize_match_text(&format!("{}.md", chapter.title)) == filename
+                || normalize_match_text(&chapter.title) == filename
+                || normalize_match_text(&chapter.id) == filename
+        }) {
+            return Some((idx, chapter, "filename"));
+        }
+    }
+
     volume
         .children
         .iter()
@@ -231,10 +310,11 @@ fn find_outline_chapter<'a>(
                     && (chapter.title.contains(chapter_title)
                         || chapter_title.contains(&chapter.title)))
         })
+        .map(|(idx, chapter)| (idx, chapter, "title"))
         .or_else(|| {
             chapter_index
                 .and_then(|idx| idx.checked_sub(1))
-                .and_then(|idx| volume.children.get(idx).map(|chapter| (idx, chapter)))
+                .and_then(|idx| volume.children.get(idx).map(|chapter| (idx, chapter, "index")))
         })
 }
 
@@ -254,8 +334,13 @@ fn build_chapter_contract(
 
     if let Some(outline) = outline {
         if let Some(volume) = find_volume(outline, volume_title, volume_folder) {
-            if let Some((idx, chapter)) =
-                find_outline_chapter(volume, chapter_title, request.chapter_index)
+            if let Some((idx, chapter, match_method)) = find_outline_chapter(
+                volume,
+                chapter_title,
+                request.chapter_id.as_deref(),
+                request.chapter_filename.as_deref(),
+                request.chapter_index,
+            )
             {
                 scene_function = if chapter.summary.trim().is_empty() {
                     format!("承接《{}》并推进本章剧情", volume.title)
@@ -278,6 +363,8 @@ fn build_chapter_contract(
                     "matched": true,
                     "volume_title": volume.title,
                     "chapter_title": chapter.title,
+                    "chapter_id": chapter.id,
+                    "match_method": match_method,
                     "chapter_position": idx + 1,
                     "total_chapters_in_volume": volume.children.len(),
                     "status": chapter.status,
@@ -294,6 +381,7 @@ fn build_chapter_contract(
                     "matched": false,
                     "volume_title": volume.title,
                     "reason": "chapter_not_found",
+                    "nearby_chapters": nearby_outline_chapters(volume, request.chapter_index, 2),
                 });
             }
         } else {
@@ -340,6 +428,39 @@ fn build_chapter_contract(
         "ending_hook": ending_hook,
         "outline_status": outline_status,
     })
+}
+
+fn nearby_outline_chapters(
+    volume: &OutlineNodeData,
+    chapter_index: Option<usize>,
+    radius: usize,
+) -> Vec<serde_json::Value> {
+    if volume.children.is_empty() {
+        return Vec::new();
+    }
+    let center = chapter_index
+        .and_then(|idx| idx.checked_sub(1))
+        .filter(|idx| *idx < volume.children.len())
+        .unwrap_or(0);
+    let start = center.saturating_sub(radius);
+    let end = (center + radius + 1).min(volume.children.len());
+    volume.children[start..end]
+        .iter()
+        .enumerate()
+        .map(|(offset, chapter)| {
+            let idx = start + offset;
+            json!({
+                "chapter_id": chapter.id,
+                "chapter_index": idx + 1,
+                "title": chapter.title,
+                "summary": chapter.summary,
+                "status": chapter.status,
+                "key_events": chapter.key_events,
+                "characters_involved": chapter.characters_involved,
+                "is_requested_index": chapter_index == Some(idx + 1),
+            })
+        })
+        .collect()
 }
 
 fn build_opening_bridge(previous: &[serde_json::Value]) -> serde_json::Value {
@@ -646,24 +767,25 @@ fn build_knowledge_conflict_reports(
 fn compact_outline_focus(
     outline: &OutlineData,
     volume_title: Option<&str>,
+    volume_folder: Option<&str>,
     chapter_title: Option<&str>,
+    chapter_id: Option<&str>,
+    chapter_filename: Option<&str>,
+    chapter_index: Option<usize>,
 ) -> serde_json::Value {
-    let matched_volume = volume_title.and_then(|title| {
-        outline.volumes.iter().find(|volume| {
-            volume.title == title
-                || sanitize_fs_name(&volume.title) == title
-                || title.contains(&volume.title)
-                || volume.title.contains(title)
-        })
-    });
+    let title = volume_title.unwrap_or("");
+    let folder = volume_folder.unwrap_or("");
+    let matched_volume = find_volume(outline, title, folder);
 
     if let Some(volume) = matched_volume {
-        let current_idx = chapter_title.and_then(|title| {
-            volume
-                .children
-                .iter()
-                .position(|chapter| chapter.title == title || title.contains(&chapter.title))
-        });
+        let matched_chapter = find_outline_chapter(
+            volume,
+            chapter_title.unwrap_or(""),
+            chapter_id,
+            chapter_filename,
+            chapter_index,
+        );
+        let current_idx = matched_chapter.map(|(idx, _, _)| idx);
         let nearby = current_idx
             .map(|idx| {
                 let start = idx.saturating_sub(2);
@@ -671,34 +793,27 @@ fn compact_outline_focus(
                 volume.children[start..end]
                     .iter()
                     .map(|chapter| {
+                        let chapter_position = start
+                            + volume.children[start..end]
+                                .iter()
+                                .position(|item| item.id == chapter.id)
+                                .unwrap_or(0)
+                            + 1;
                         json!({
+                            "chapter_id": chapter.id,
+                            "chapter_index": chapter_position,
                             "title": chapter.title,
                             "summary": chapter.summary,
                             "status": chapter.status,
                             "key_events": chapter.key_events,
                             "characters_involved": chapter.characters_involved,
-                            "is_current": chapter_title
-                                .map(|title| chapter.title == title)
-                                .unwrap_or(false),
+                            "is_current": current_idx == Some(chapter_position - 1),
                         })
                     })
                     .collect::<Vec<_>>()
             })
             .unwrap_or_else(|| {
-                volume
-                    .children
-                    .iter()
-                    .take(8)
-                    .map(|chapter| {
-                        json!({
-                            "title": chapter.title,
-                            "summary": chapter.summary,
-                            "status": chapter.status,
-                            "key_events": chapter.key_events,
-                            "characters_involved": chapter.characters_involved,
-                        })
-                    })
-                    .collect::<Vec<_>>()
+                nearby_outline_chapters(volume, chapter_index, 3)
             });
 
         json!({
@@ -709,6 +824,12 @@ fn compact_outline_focus(
                 "key_events": volume.key_events,
             },
             "nearby_chapters": nearby,
+            "selection": {
+                "matched": matched_chapter.is_some(),
+                "match_method": matched_chapter.map(|(_, _, method)| method),
+                "gap": if matched_chapter.is_none() { json!("大纲未精确定位当前章节，已提供邻近章节片段供保守参考。") } else { serde_json::Value::Null },
+                "must_not_invent": matched_chapter.is_none(),
+            },
         })
     } else {
         json!({
@@ -730,13 +851,55 @@ fn compact_outline_focus(
     }
 }
 
+fn select_previous_chapters(
+    total: usize,
+    current_pos: usize,
+    max_previous: usize,
+    long_context: bool,
+) -> Vec<(usize, &'static str)> {
+    if total == 0 || current_pos == 0 {
+        return Vec::new();
+    }
+    let capped_current = current_pos.min(total);
+    let mut selected: Vec<(usize, &'static str)> = Vec::new();
+
+    if !long_context {
+        let start = capped_current.saturating_sub(max_previous);
+        return (start..capped_current).map(|idx| (idx, "recent")).collect();
+    }
+
+    selected.push((0, "foundation"));
+    let recent_count = max_previous.min(6);
+    let recent_start = capped_current.saturating_sub(recent_count);
+    let checkpoint_budget = max_previous.saturating_sub(recent_count + 1);
+    if checkpoint_budget > 0 && recent_start > 1 {
+        for step in 1..=checkpoint_budget {
+            let idx = (recent_start * step) / (checkpoint_budget + 1);
+            if idx > 0 && idx < recent_start {
+                selected.push((idx, "checkpoint"));
+            }
+        }
+    }
+    for idx in recent_start..capped_current {
+        selected.push((idx, "recent"));
+    }
+    selected.sort_by_key(|(idx, _)| *idx);
+    selected.dedup_by_key(|(idx, _)| *idx);
+    selected
+}
+
 /// 构建旧版上下文包，供 v2 包装层复用并保持旧字段兼容。
 async fn build_legacy_chapter_context_pack(
     project_path: &str,
     request: ChapterContextRequest,
 ) -> String {
     let volume_title = request.volume_title.as_deref().unwrap_or("");
-    let volume_folder = sanitize_fs_name(volume_title);
+    let volume_folder = request
+        .volume_folder
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| sanitize_fs_name(volume_title));
     let chapter_title = request.chapter_title.as_deref().unwrap_or("");
     let max_previous = if request.long_context {
         request.max_previous_chapters.clamp(1, 20)
@@ -758,7 +921,11 @@ async fn build_legacy_chapter_context_pack(
             compact_outline_focus(
                 &outline,
                 request.volume_title.as_deref(),
+                Some(&volume_folder),
                 request.chapter_title.as_deref(),
+                request.chapter_id.as_deref(),
+                request.chapter_filename.as_deref(),
+                request.chapter_index,
             )
         })
         .unwrap_or_else(|| json!({"warning": "未找到或无法解析 outline.yaml"}));
@@ -769,29 +936,32 @@ async fn build_legacy_chapter_context_pack(
     let same_volume: Vec<_> = chapters
         .into_iter()
         .filter(|chapter| {
-            chapter.volume == volume_folder
-                || chapter.volume == volume_title
-                || chapter.volume.contains(volume_title)
-                || volume_title.contains(&chapter.volume)
+            volume_label_matches(volume_title, &volume_folder, &chapter.volume)
         })
         .collect();
 
     let current_pos = same_volume
         .iter()
         .position(|chapter| {
-            chapter.title == chapter_title
+            let requested_filename = request.chapter_filename.as_deref().unwrap_or("");
+            let requested_id = request.chapter_id.as_deref().unwrap_or("");
+            (!requested_id.is_empty()
+                && (chapter.filename.trim_end_matches(".md") == requested_id
+                    || normalize_match_text(&chapter.title) == normalize_match_text(requested_id)))
+                || (!requested_filename.is_empty()
+                    && normalize_match_text(&chapter.filename) == normalize_match_text(requested_filename))
+                || chapter.title == chapter_title
                 || chapter.filename.trim_end_matches(".md") == chapter_title
-                || chapter_title.contains(&chapter.title)
+                || (!chapter_title.is_empty() && chapter_title.contains(&chapter.title))
         })
         .or_else(|| request.chapter_index.and_then(|idx| idx.checked_sub(1)))
         .unwrap_or(same_volume.len());
 
-    let start = current_pos.saturating_sub(max_previous);
-    let previous_chapters = same_volume
-        .iter()
-        .skip(start)
-        .take(current_pos.saturating_sub(start))
-        .map(|chapter| async {
+    let previous_selection =
+        select_previous_chapters(same_volume.len(), current_pos, max_previous, request.long_context);
+    let previous_chapters = previous_selection.iter().filter_map(|(idx, reason)| {
+        same_volume.get(*idx).map(|chapter| (idx, reason, chapter))
+    }).map(|(idx, reason, chapter)| async move {
             let content = read_chapter(
                 project_path.to_string(),
                 chapter.volume.clone(),
@@ -803,6 +973,8 @@ async fn build_legacy_chapter_context_pack(
             .unwrap_or_default();
 
             json!({
+                "chapter_index": idx + 1,
+                "selection_reason": reason,
                 "volume": chapter.volume,
                 "filename": chapter.filename,
                 "title": chapter.title,
@@ -949,6 +1121,8 @@ async fn build_legacy_chapter_context_pack(
             "volume_title": request.volume_title,
             "volume_folder": volume_folder,
             "chapter_title": request.chapter_title,
+            "chapter_id": request.chapter_id,
+            "chapter_filename": request.chapter_filename,
             "chapter_index": request.chapter_index,
         },
         "outline_focus": outline_focus,
@@ -974,7 +1148,12 @@ pub async fn build_chapter_context_pack(
     let legacy: serde_json::Value =
         serde_json::from_str(&legacy_text).unwrap_or_else(|_| json!({}));
     let volume_title = request.volume_title.as_deref().unwrap_or("");
-    let volume_folder = sanitize_fs_name(volume_title);
+    let volume_folder = request
+        .volume_folder
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| sanitize_fs_name(volume_title));
     let previous = legacy
         .get("previous_chapters")
         .and_then(|v| v.as_array())
@@ -1109,6 +1288,9 @@ pub async fn build_chapter_context_pack(
         json!({
             "estimated_chars": estimated_chars,
             "estimated_tokens": estimate_tokens_from_chars(estimated_chars),
+            "context_window_hint_tokens": if request.long_context { 1_000_000 } else { 128_000 },
+            "usage_ratio": (estimate_tokens_from_chars(estimated_chars) as f64) / (if request.long_context { 1_000_000.0 } else { 128_000.0 }),
+            "truncation_risk": estimate_tokens_from_chars(estimated_chars) > if request.long_context { 850_000 } else { 108_800 },
             "long_context": request.long_context,
             "hash": context_hash,
         }),
@@ -1134,7 +1316,10 @@ pub async fn preview_chapter_context(
     app: tauri::AppHandle,
     project_path: String,
     volume_title: Option<String>,
+    volume_folder: Option<String>,
     chapter_title: Option<String>,
+    chapter_id: Option<String>,
+    chapter_filename: Option<String>,
     chapter_index: Option<usize>,
     involved_characters: Option<Vec<String>>,
     llm_long_context_enabled: Option<bool>,
@@ -1143,7 +1328,10 @@ pub async fn preview_chapter_context(
     let long_context = llm_long_context_enabled.unwrap_or(false);
     let request = ChapterContextRequest {
         volume_title,
+        volume_folder,
         chapter_title,
+        chapter_id,
+        chapter_filename,
         chapter_index,
         involved_characters: involved_characters.unwrap_or_default(),
         max_previous_chapters: if long_context {

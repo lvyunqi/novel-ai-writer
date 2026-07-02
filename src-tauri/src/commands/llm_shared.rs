@@ -940,7 +940,10 @@ pub fn build_standard_tools(
                 object_schema(
                     serde_json::json!({
                         "volume_title": optional_string("当前卷标题；未知时传空字符串，后端会使用当前章节默认值"),
+                        "volume_folder": optional_string("当前卷目录名；未知时传空字符串，后端会自动匹配"),
                         "chapter_title": optional_string("当前章节标题；未知时传空字符串，后端会使用当前章节默认值"),
+                        "chapter_id": optional_string("当前章节在大纲中的 ID；未知时传空字符串"),
+                        "chapter_filename": optional_string("当前章节文件名；未知时传空字符串"),
                         "chapter_index": optional_integer("当前章节在卷内的序号；未知时传 0"),
                         "involved_characters": {
                             "type": "array",
@@ -954,7 +957,10 @@ pub fn build_standard_tools(
                     if strict {
                         vec![
                             "volume_title",
+                            "volume_folder",
                             "chapter_title",
+                            "chapter_id",
+                            "chapter_filename",
                             "chapter_index",
                             "involved_characters",
                             "max_previous_chapters",

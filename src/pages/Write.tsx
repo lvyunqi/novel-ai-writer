@@ -34,6 +34,8 @@ const splitDraftLines = (text: string) => text
     .map(item => item.trim())
     .filter(Boolean);
 
+const chapterFilename = (title: string) => `${title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
+
 export function Write() {
     const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, qualityRuleConfig, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds, addLlmDebugLog } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
@@ -717,7 +719,10 @@ export function Write() {
             const preview = await previewChapterContext(
                 projectPath,
                 selectedChapter.volTitle,
+                selectedChapter.volTitle.replace(/[\\/:*?"<>|]/g, '_'),
                 selectedChapter.node.title,
+                selectedChapter.chapId,
+                chapterFilename(selectedChapter.node.title),
                 chapIndex,
                 selectedChapter.node.characters_involved || [],
                 llmLongContextEnabled,
@@ -815,7 +820,10 @@ export function Write() {
         const freshPreview = await previewChapterContext(
             projectPath,
             selectedChapter.volTitle,
+            selectedChapter.volTitle.replace(/[\\/:*?"<>|]/g, '_'),
             selectedChapter.node.title,
+            selectedChapter.chapId,
+            chapterFilename(selectedChapter.node.title),
             previewChapIndex,
             selectedChapter.node.characters_involved || [],
             llmLongContextEnabled,
@@ -949,7 +957,10 @@ export function Write() {
                 llmDebugEnabled,
                 llmLongContextEnabled,
                 volumeTitle: selectedChapter.volTitle,
+                volumeFolder: selectedChapter.volTitle.replace(/[\\/:*?"<>|]/g, '_'),
                 chapterTitle: selectedChapter.node.title,
+                chapterId: selectedChapter.chapId,
+                chapterFilename: chapterFilename(selectedChapter.node.title),
                 chapterIndex: chapIndex,
                 involvedCharacters: involvedChars,
                 confirmedContextPack: confirmedContextPack ? JSON.stringify(confirmedContextPack) : null,
@@ -1290,7 +1301,11 @@ export function Write() {
                                             )}
                                             <div className={`rounded-lg border p-3 space-y-3 ${isContractConfirmed ? 'border-green-500/25 bg-green-500/10' : 'border-border/50 bg-muted/25'}`}>
                                                 <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                                                    <span>v{contextPreview.context_pack_version} · {WRITING_PROMPT_VERSION} · {contextPreview.budget?.estimated_tokens || 0} tokens</span>
+                                                    <span>
+                                                        v{contextPreview.context_pack_version} · {WRITING_PROMPT_VERSION} · {contextPreview.budget?.estimated_tokens || 0} tokens / {contextPreview.budget?.estimated_chars || 0} chars
+                                                        {contextPreview.budget?.context_window_hint_tokens ? ` · ${(Number(contextPreview.budget.usage_ratio || 0) * 100).toFixed(1)}% of ${contextPreview.budget.context_window_hint_tokens.toLocaleString()}` : ''}
+                                                        {contextPreview.budget?.truncation_risk ? ' · 截断风险' : ''}
+                                                    </span>
                                                     <span className="font-mono">{contextPreview.budget?.hash?.slice(0, 8)}</span>
                                                 </div>
                                                 <div className="flex items-center justify-between">

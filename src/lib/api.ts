@@ -68,6 +68,8 @@ export interface ChapterContextPreview {
     chapter_contract?: {
         volume_title?: string;
         chapter_title?: string;
+        chapter_id?: string;
+        chapter_filename?: string;
         chapter_index?: number;
         target_words?: number;
         scene_function?: string;
@@ -99,6 +101,9 @@ export interface ChapterContextPreview {
     budget?: {
         estimated_chars?: number;
         estimated_tokens?: number;
+        context_window_hint_tokens?: number;
+        usage_ratio?: number;
+        truncation_risk?: boolean;
         long_context?: boolean;
         hash?: string;
     };
@@ -293,7 +298,10 @@ export async function saveChapter(projectPath: string, volume: string, filename:
 export async function previewChapterContext(
     projectPath: string,
     volumeTitle?: string,
+    volumeFolder?: string,
     chapterTitle?: string,
+    chapterId?: string,
+    chapterFilename?: string,
     chapterIndex?: number,
     involvedCharacters?: string[],
     llmLongContextEnabled?: boolean,
@@ -303,7 +311,10 @@ export async function previewChapterContext(
         const result = await invoke<GenericResult>('preview_chapter_context', {
             projectPath,
             volumeTitle,
+            volumeFolder,
             chapterTitle,
+            chapterId,
+            chapterFilename,
             chapterIndex,
             involvedCharacters,
             llmLongContextEnabled,
