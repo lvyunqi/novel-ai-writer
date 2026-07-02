@@ -28,6 +28,13 @@ interface OutlineData {
     volumes: OutlineNode[];
 }
 
+const WRITING_PROMPT_VERSION = 'novel_ai_writer.write.v2';
+
+const splitDraftLines = (text: string) => text
+    .split(/\r?\n/)
+    .map(item => item.trim())
+    .filter(Boolean);
+
 export function Write() {
     const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, qualityRuleConfig, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds, addLlmDebugLog } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
@@ -59,6 +66,16 @@ export function Write() {
     const [contextPreview, setContextPreview] = useState<ChapterContextPreview | null>(null);
     const [isLoadingContextPreview, setIsLoadingContextPreview] = useState(false);
     const [contextPreviewError, setContextPreviewError] = useState('');
+    const [contextPreviewStale, setContextPreviewStale] = useState(false);
+    const [contractDraft, setContractDraft] = useState({
+        targetWords: '',
+        sceneFunction: '',
+        emotionalTarget: '',
+        requiredBeats: '',
+        forbiddenMoves: '',
+        endingHook: '',
+    });
+    const [isContractConfirmed, setIsContractConfirmed] = useState(false);
     const [qualityReport, setQualityReport] = useState<QualityReport | null>(null);
     const [isCheckingQuality, setIsCheckingQuality] = useState(false);
     const [qualityError, setQualityError] = useState('');
@@ -108,9 +125,12 @@ export function Write() {
     }, [outline, selectedChapter]);
 
     const getQualityTargetWords = useCallback(() => {
-        const target = contextPreview?.chapter_contract?.target_words;
+        const draftTarget = Number(contractDraft.targetWords);
+        const target = Number.isFinite(draftTarget) && draftTarget > 0
+            ? draftTarget
+            : contextPreview?.chapter_contract?.target_words;
         return typeof target === 'number' && Number.isFinite(target) && target > 0 ? target : undefined;
-    }, [contextPreview]);
+    }, [contextPreview, contractDraft.targetWords]);
 
     const getQualityContext = useCallback((): QualityContext | undefined => {
         const aiFlavorTerms = qualityRuleConfig.aiFlavorTerms
@@ -120,7 +140,8 @@ export function Write() {
         const bridge = contextPreview?.opening_bridge?.available
             ? contextPreview.opening_bridge.previous_tail_excerpt
             : undefined;
-        const beats = (contextPreview?.chapter_contract?.required_beats || [])
+        const draftBeats = splitDraftLines(contractDraft.requiredBeats);
+        const beats = (draftBeats.length > 0 ? draftBeats : (contextPreview?.chapter_contract?.required_beats || []))
             .map(beat => String(beat).trim())
             .filter(Boolean);
         return {
@@ -134,9 +155,10 @@ export function Write() {
                 short_output_warn_chars: qualityRuleConfig.shortOutputWarnChars,
             },
         };
-    }, [contextPreview, qualityRuleConfig]);
+    }, [contextPreview, contractDraft.requiredBeats, qualityRuleConfig]);
 
     const buildQualityDebugPayload = useCallback((report: QualityReport) => ({
+        writing_prompt_version: WRITING_PROMPT_VERSION,
         chapter: selectedChapter ? {
             volume_title: selectedChapter.volTitle,
             chapter_title: selectedChapter.node.title,
@@ -149,6 +171,56 @@ export function Write() {
         } : null,
         report,
     }), [contextPreview, getSelectedChapterIndex, selectedChapter]);
+
+    const resetContractDraftFromPreview = useCallback((preview: ChapterContextPreview) => {
+        const contract = preview.chapter_contract;
+        setContractDraft({
+            targetWords: contract?.target_words ? String(contract.target_words) : '',
+            sceneFunction: contract?.scene_function || '',
+            emotionalTarget: contract?.emotional_target || '',
+            requiredBeats: (contract?.required_beats || []).join('\n'),
+            forbiddenMoves: (contract?.forbidden_moves || []).join('\n'),
+            endingHook: contract?.ending_hook || '',
+        });
+        setIsContractConfirmed(false);
+        setContextPreviewStale(false);
+    }, []);
+
+    const updateContractDraft = useCallback((patch: Partial<typeof contractDraft>) => {
+        setContractDraft(prev => ({ ...prev, ...patch }));
+        setIsContractConfirmed(false);
+    }, []);
+
+    const buildConfirmedContextPack = useCallback((): ChapterContextPreview | null => {
+        if (!contextPreview) return null;
+        const targetWords = Number(contractDraft.targetWords);
+        return {
+            ...contextPreview,
+            chapter_contract: {
+                ...(contextPreview.chapter_contract || {}),
+                target_words: Number.isFinite(targetWords) && targetWords > 0
+                    ? targetWords
+                    : contextPreview.chapter_contract?.target_words,
+                scene_function: contractDraft.sceneFunction.trim(),
+                emotional_target: contractDraft.emotionalTarget.trim(),
+                required_beats: splitDraftLines(contractDraft.requiredBeats),
+                forbidden_moves: splitDraftLines(contractDraft.forbiddenMoves),
+                ending_hook: contractDraft.endingHook.trim(),
+            },
+            source_refs: {
+                ...(contextPreview.source_refs || {}),
+                writing_prompt_version: WRITING_PROMPT_VERSION,
+                contract_confirmed_at: new Date().toISOString(),
+            },
+        };
+    }, [contextPreview, contractDraft]);
+
+    const handleCopyContextPreview = useCallback(async () => {
+        const pack = buildConfirmedContextPack();
+        if (!pack) return;
+        await navigator.clipboard.writeText(JSON.stringify(pack, null, 2));
+        showToast('已复制确认后的上下文包 JSON', 'success');
+    }, [buildConfirmedContextPack]);
 
     const checkStateDeltaSyncForChapter = useCallback(async (
         volumeTitle: string,
@@ -407,6 +479,16 @@ export function Write() {
         setLocalCustomReqs(chap.custom_requirements || '');
         setContextPreview(null);
         setContextPreviewError('');
+        setContextPreviewStale(false);
+        setIsContractConfirmed(false);
+        setContractDraft({
+            targetWords: '',
+            sceneFunction: '',
+            emotionalTarget: '',
+            requiredBeats: '',
+            forbiddenMoves: '',
+            endingHook: '',
+        });
         setQualityReport(null);
         setQualityError('');
         setIsQualityStale(false);
@@ -647,13 +729,14 @@ export function Write() {
                 return;
             }
             setContextPreview(preview);
+            resetContractDraftFromPreview(preview);
         } catch (error) {
             setContextPreview(null);
             setContextPreviewError(String(error));
         } finally {
             setIsLoadingContextPreview(false);
         }
-    }, [projectPath, selectedChapter, getSelectedChapterIndex, llmLongContextEnabled]);
+    }, [projectPath, selectedChapter, getSelectedChapterIndex, llmLongContextEnabled, resetContractDraftFromPreview]);
 
     const handleGenerateArcSummary = async () => {
         if (!selectedChapter || !projectPath) return;
@@ -716,6 +799,41 @@ export function Write() {
 
     const handleGenerate = async () => {
         if (!selectedChapter || !projectPath) return;
+
+        if (!contextPreview) {
+            await handlePreviewContext();
+            showToast('已生成上下文预览，请确认本章契约后再开始生成', 'warning');
+            return;
+        }
+
+        if (!isContractConfirmed) {
+            showToast('请先确认本章契约，避免模型读取未确认的上下文', 'warning');
+            return;
+        }
+
+        const previewChapIndex = getSelectedChapterIndex();
+        const freshPreview = await previewChapterContext(
+            projectPath,
+            selectedChapter.volTitle,
+            selectedChapter.node.title,
+            previewChapIndex,
+            selectedChapter.node.characters_involved || [],
+            llmLongContextEnabled
+        );
+        if (!freshPreview) {
+            showToast('上下文过期检查失败，请重新刷新上下文预览', 'error');
+            return;
+        }
+        const currentHash = contextPreview.budget?.hash;
+        const freshHash = freshPreview.budget?.hash;
+        if (currentHash && freshHash && currentHash !== freshHash) {
+            setContextPreview(freshPreview);
+            setContextPreviewStale(true);
+            setIsContractConfirmed(false);
+            showToast('项目内容已变化，上下文预览已过期，请复核契约后再生成', 'warning');
+            return;
+        }
+
         setIsGenerating(true);
         setContent(''); // 清空准备写入
         setAgentActions([]); // 清空思考日志
@@ -735,6 +853,7 @@ export function Write() {
 
             // 构建 prompt — 只提供章节元信息，让 Agent 自主通过工具获取角色/伏笔/前文等详情
             const involvedChars = selectedChapter.node.characters_involved || [];
+            const confirmedContextPack = buildConfirmedContextPack();
 
             const prompt = `请撰写本章小说正文。
 
@@ -744,6 +863,9 @@ export function Write() {
 章节核心概要：${selectedChapter.node.summary}
 关键事件：${localKeyEvents.trim() ? localKeyEvents.replace(/\n/g, '，') : '无特定限制'}
 涉及人物：${involvedChars.join('、') || '未指定'}
+写作提示词版本：${WRITING_PROMPT_VERSION}
+上下文包版本：v${confirmedContextPack?.context_pack_version || contextPreview.context_pack_version}
+上下文包哈希：${confirmedContextPack?.budget?.hash || contextPreview.budget?.hash || 'unknown'}
 
 ${localCustomReqs.trim() ? `## ⚠️ 本章特别要求（最高优先级，必须严格遵守）\n${localCustomReqs.trim()}\n` : ''}## 写作前准备（必须执行，不可省略任何步骤）
 你**必须**在动笔前通过工具全面查阅资料，**禁止凭空编写**。请严格按以下流程操作：
@@ -845,7 +967,13 @@ ${localCustomReqs.trim() ? `## ⚠️ 本章特别要求（最高优先级，必
                 chapterTitle: selectedChapter.node.title,
                 chapterIndex: chapIndex,
                 involvedCharacters: involvedChars,
+                confirmedContextPack: confirmedContextPack ? JSON.stringify(confirmedContextPack) : null,
                 systemPrompt: `你是一个顶级网文作家 AI Agent，你拥有以下工具帮助你进行写作：
+
+【版本信息】
+writing_prompt_version=${WRITING_PROMPT_VERSION}
+context_pack_version=v${confirmedContextPack?.context_pack_version || contextPreview.context_pack_version}
+context_pack_hash=${confirmedContextPack?.budget?.hash || contextPreview.budget?.hash || 'unknown'}
 
 【可用工具】
 • think_out_loud — 在执行任何其他操作前，必须先使用此工具进行自我推演和制定查阅计划。
@@ -1188,14 +1316,24 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                 <div className="space-y-2 pt-4 border-t border-border/50">
                                     <div className="flex items-center justify-between gap-2">
                                         <h4 className="font-bold text-foreground text-xs">上下文预览</h4>
-                                        <button
-                                            onClick={handlePreviewContext}
-                                            disabled={isLoadingContextPreview}
-                                            className="flex items-center px-2 py-1 bg-primary/10 text-primary rounded-md hover:bg-primary/20 transition-colors text-[11px] font-medium disabled:opacity-50"
-                                        >
-                                            <RefreshCw className={`w-3 h-3 mr-1 ${isLoadingContextPreview ? 'animate-spin' : ''}`} />
-                                            刷新
-                                        </button>
+                                        <div className="flex items-center gap-1">
+                                            <button
+                                                onClick={handleCopyContextPreview}
+                                                disabled={!contextPreview}
+                                                className="p-1.5 bg-muted/40 text-muted-foreground rounded-md hover:text-foreground hover:bg-muted transition-colors disabled:opacity-40"
+                                                title="复制确认后的上下文包 JSON"
+                                            >
+                                                <Copy className="w-3 h-3" />
+                                            </button>
+                                            <button
+                                                onClick={handlePreviewContext}
+                                                disabled={isLoadingContextPreview}
+                                                className="flex items-center px-2 py-1 bg-primary/10 text-primary rounded-md hover:bg-primary/20 transition-colors text-[11px] font-medium disabled:opacity-50"
+                                            >
+                                                <RefreshCw className={`w-3 h-3 mr-1 ${isLoadingContextPreview ? 'animate-spin' : ''}`} />
+                                                刷新
+                                            </button>
+                                        </div>
                                     </div>
                                     {contextPreviewError && (
                                         <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg p-2">
@@ -1204,26 +1342,91 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                     )}
                                     {contextPreview ? (
                                         <div className="space-y-2">
-                                            <div className="rounded-lg border border-border/50 bg-muted/25 p-3 space-y-2">
+                                            {contextPreviewStale && (
+                                                <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 p-2 text-xs text-amber-600 dark:text-amber-300">
+                                                    项目文件已变化，请复核并重新确认契约后再生成。
+                                                </div>
+                                            )}
+                                            <div className={`rounded-lg border p-3 space-y-3 ${isContractConfirmed ? 'border-green-500/25 bg-green-500/10' : 'border-border/50 bg-muted/25'}`}>
                                                 <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                                                    <span>v{contextPreview.context_pack_version} · {contextPreview.budget?.estimated_tokens || 0} tokens</span>
+                                                    <span>v{contextPreview.context_pack_version} · {WRITING_PROMPT_VERSION} · {contextPreview.budget?.estimated_tokens || 0} tokens</span>
                                                     <span className="font-mono">{contextPreview.budget?.hash?.slice(0, 8)}</span>
                                                 </div>
-                                                <div>
-                                                    <div className="text-xs font-semibold text-foreground mb-1">本章契约</div>
-                                                    <p className="text-xs text-muted-foreground leading-relaxed line-clamp-3">
-                                                        {contextPreview.chapter_contract?.scene_function || '暂无契约'}
-                                                    </p>
+                                                <div className="flex items-center justify-between">
+                                                    <div className="text-xs font-semibold text-foreground">本章契约</div>
+                                                    <span className={`text-[10px] ${isContractConfirmed ? 'text-green-500' : 'text-amber-500'}`}>
+                                                        {isContractConfirmed ? '已确认' : '待确认'}
+                                                    </span>
                                                 </div>
-                                                {(contextPreview.chapter_contract?.required_beats || []).length > 0 && (
-                                                    <div className="space-y-1">
-                                                        {(contextPreview.chapter_contract?.required_beats || []).slice(0, 3).map((beat, idx) => (
-                                                            <div key={idx} className="text-[11px] text-foreground/80 bg-background/40 rounded px-2 py-1 line-clamp-2">
-                                                                {beat}
-                                                            </div>
-                                                        ))}
-                                                    </div>
-                                                )}
+                                                <div className="grid grid-cols-[4.5rem_1fr] gap-2 items-center">
+                                                    <label className="text-[11px] text-muted-foreground">目标字数</label>
+                                                    <input
+                                                        value={contractDraft.targetWords}
+                                                        onChange={e => updateContractDraft({ targetWords: e.target.value })}
+                                                        className="bg-background/40 border border-border/40 rounded px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-primary/50"
+                                                        placeholder="如 3000"
+                                                    />
+                                                </div>
+                                                <div>
+                                                    <label className="text-[11px] text-muted-foreground">本章目标</label>
+                                                    <textarea
+                                                        value={contractDraft.sceneFunction}
+                                                        onChange={e => updateContractDraft({ sceneFunction: e.target.value })}
+                                                        className="mt-1 w-full bg-background/40 border border-border/40 rounded px-2 py-1 text-xs leading-relaxed resize-none focus:outline-none focus:ring-1 focus:ring-primary/50"
+                                                        rows={3}
+                                                        placeholder="本章要完成的叙事功能"
+                                                    />
+                                                </div>
+                                                <div>
+                                                    <label className="text-[11px] text-muted-foreground">必须事件（每行一条）</label>
+                                                    <textarea
+                                                        value={contractDraft.requiredBeats}
+                                                        onChange={e => updateContractDraft({ requiredBeats: e.target.value })}
+                                                        className="mt-1 w-full bg-background/40 border border-border/40 rounded px-2 py-1 text-xs leading-relaxed resize-none focus:outline-none focus:ring-1 focus:ring-primary/50"
+                                                        rows={3}
+                                                        placeholder="模型必须兑现的剧情点"
+                                                    />
+                                                </div>
+                                                <div>
+                                                    <label className="text-[11px] text-muted-foreground">禁止事项（每行一条）</label>
+                                                    <textarea
+                                                        value={contractDraft.forbiddenMoves}
+                                                        onChange={e => updateContractDraft({ forbiddenMoves: e.target.value })}
+                                                        className="mt-1 w-full bg-background/40 border border-border/40 rounded px-2 py-1 text-xs leading-relaxed resize-none focus:outline-none focus:ring-1 focus:ring-primary/50"
+                                                        rows={2}
+                                                        placeholder="不得补设定、不得跳场等"
+                                                    />
+                                                </div>
+                                                <div>
+                                                    <label className="text-[11px] text-muted-foreground">章尾钩子</label>
+                                                    <textarea
+                                                        value={contractDraft.endingHook}
+                                                        onChange={e => updateContractDraft({ endingHook: e.target.value })}
+                                                        className="mt-1 w-full bg-background/40 border border-border/40 rounded px-2 py-1 text-xs leading-relaxed resize-none focus:outline-none focus:ring-1 focus:ring-primary/50"
+                                                        rows={2}
+                                                        placeholder="可留空，由剧情自然收束"
+                                                    />
+                                                </div>
+                                                <div>
+                                                    <label className="text-[11px] text-muted-foreground">情绪推进</label>
+                                                    <input
+                                                        value={contractDraft.emotionalTarget}
+                                                        onChange={e => updateContractDraft({ emotionalTarget: e.target.value })}
+                                                        className="mt-1 w-full bg-background/40 border border-border/40 rounded px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-primary/50"
+                                                        placeholder="如 压抑转爆发"
+                                                    />
+                                                </div>
+                                                <button
+                                                    onClick={() => {
+                                                        setIsContractConfirmed(true);
+                                                        setContextPreviewStale(false);
+                                                        showToast('本章契约已确认，生成时将作为最高上下文写入请求', 'success');
+                                                    }}
+                                                    className="w-full flex items-center justify-center px-3 py-1.5 bg-primary/10 text-primary rounded-md hover:bg-primary/20 transition-colors text-[11px] font-medium"
+                                                >
+                                                    <Check className="w-3 h-3 mr-1" />
+                                                    确认契约
+                                                </button>
                                             </div>
                                             <div className="rounded-lg border border-border/50 bg-muted/20 p-3">
                                                 <div className="text-xs font-semibold text-foreground mb-1">前文承接</div>
@@ -1238,6 +1441,9 @@ ${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前�
                                                     <div className="text-xs font-semibold text-amber-500">缺口提示</div>
                                                     {(contextPreview.context_gaps || []).slice(0, 4).map((gap, idx) => (
                                                         <div key={idx} className="text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                                                            <span className="font-semibold">
+                                                                {gap.blocking || gap.must_not_invent || gap.severity === 'blocked' ? '阻塞' : '提醒'}：
+                                                            </span>
                                                             {String(gap.message || gap.kind || '未知缺口')}
                                                         </div>
                                                     ))}

@@ -513,6 +513,19 @@ fn forced_tool_hint(tool_name: &str, defaults: &ChapterContextRequest) -> String
     }
 }
 
+/// 获取最终写作上下文包。前端确认过的上下文包优先，确保用户编辑后的章节契约不会被后端重新覆盖。
+async fn prepare_effective_context_pack(
+    project_path: &str,
+    defaults: &ChapterContextRequest,
+    confirmed_context_pack: Option<&String>,
+) -> String {
+    if let Some(pack) = confirmed_context_pack {
+        pack.clone()
+    } else {
+        prepare_chapter_context(project_path, defaults.clone()).await
+    }
+}
+
 /// AI 写作 Agent — 支持工具调用的流式写作
 #[tauri::command]
 pub async fn agent_write(
@@ -531,6 +544,7 @@ pub async fn agent_write(
     chapter_title: Option<String>,
     chapter_index: Option<usize>,
     involved_characters: Option<Vec<String>>,
+    confirmed_context_pack: Option<String>,
     proxy_enabled: Option<bool>,
     proxy_url: Option<String>,
     llm_debug_enabled: Option<bool>,
@@ -555,6 +569,19 @@ pub async fn agent_write(
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     let debug = LlmDebugConfig::new(llm_debug_enabled, "agent_write");
     let long_context = llm_long_context_enabled.unwrap_or(false);
+    let confirmed_context_pack = match confirmed_context_pack {
+        Some(raw) if !raw.trim().is_empty() => {
+            if let Err(e) = serde_json::from_str::<serde_json::Value>(&raw) {
+                return Ok(GenericResult {
+                    success: false,
+                    data: None,
+                    error: Some(format!("确认上下文包 JSON 无效: {}", e)),
+                });
+            }
+            Some(raw)
+        }
+        _ => None,
+    };
     let capabilities = LlmProviderCapabilities::detect(&endpoint, &model);
     let mut messages = vec![
         serde_json::json!({"role": "system", "content": system_prompt}),
@@ -606,7 +633,12 @@ pub async fn agent_write(
             "agent-action",
             "ℹ️ 当前模型不支持工具调用，已切换为后端上下文包模式。".to_string(),
         );
-        let context_pack = prepare_chapter_context(&project_path, context_defaults.clone()).await;
+        let context_pack = prepare_effective_context_pack(
+            &project_path,
+            &context_defaults,
+            confirmed_context_pack.as_ref(),
+        )
+        .await;
         messages.push(serde_json::json!({
             "role": "user",
             "content": format!(
@@ -749,8 +781,12 @@ pub async fn agent_write(
                             last_err
                         ),
                     );
-                    let context_pack =
-                        prepare_chapter_context(&project_path, context_defaults.clone()).await;
+                    let context_pack = prepare_effective_context_pack(
+                        &project_path,
+                        &context_defaults,
+                        confirmed_context_pack.as_ref(),
+                    )
+                    .await;
                     messages.push(serde_json::json!({
                         "role": "user",
                         "content": format!(
@@ -898,6 +934,14 @@ pub async fn agent_write(
                             }
                         }
                     }
+                    "prepare_chapter_context" => {
+                        prepare_effective_context_pack(
+                            &project_path,
+                            &context_defaults,
+                            confirmed_context_pack.as_ref(),
+                        )
+                        .await
+                    }
                     _ => execute_tool(&t.name, &effective_args, &project_path).await,
                 };
 
@@ -911,8 +955,12 @@ pub async fn agent_write(
         }
 
         if !state.context_pack_ready {
-            let context_pack =
-                prepare_chapter_context(&project_path, context_defaults.clone()).await;
+            let context_pack = prepare_effective_context_pack(
+                &project_path,
+                &context_defaults,
+                confirmed_context_pack.as_ref(),
+            )
+            .await;
             messages.push(serde_json::json!({
                 "role": "user",
                 "content": format!("工具阶段没有成功生成上下文包，后端已补充确定性上下文包：\n\n```json\n{}\n```", context_pack),

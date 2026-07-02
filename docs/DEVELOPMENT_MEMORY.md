@@ -17,9 +17,11 @@
 - P6 volatile character-state isolation is implemented: current level, location, possessions, goals, and temporary state are stripped from static character profiles and retained only as non-authoritative `state_overlay` hints while `character_states` remains authoritative.
 - P7 settings-side quality/debug controls are implemented: configurable quality thresholds, AI-flavor phrase checks, context budget summary, and sensitive debug-log warning.
 - P7 skill analysis observability is implemented: stage artifacts can be previewed safely from the skill page, and cancelled/error analysis can be resumed with existing stage cache.
+- P7 writing-page observability is implemented: authors preview and confirm editable chapter contracts before generation, stale context hashes block generation until rechecked, and debug logs include prompt/context versions plus confirmed contract payloads.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added P7 writing contract confirmation: Write now requires a context preview before generation, lets authors edit/confirm the chapter goal, required beats, forbidden moves, ending hook, and emotional target, passes the confirmed context pack into `agent_write`, and blocks generation when the context hash changes.
 - Added P7 skill stage artifact preview and resume controls: backend validates artifact paths under the skill directory, returns truncated file previews or directory summaries, and the skill analysis dashboard shows author-readable summaries with raw data behind an advanced expander plus an explicit cached resume action.
 - Added P7 settings-side quality/debug controls: Settings now persists quality gate thresholds and AI-flavor phrase checks, Write passes those rules into `check_write_quality`, backend quality analysis honors the overrides, and debug logs show a sensitive-content warning beside clear/copy controls.
 - Added P6 volatile character-state isolation: knowledge normalization moves dynamic character fields out of static profiles, merges state hints into non-authoritative overlays, extraction/refinement prompts steer models toward `character_state_updates`, and Knowledge Base no longer edits/displays current level as profile metadata.
@@ -30,10 +32,14 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Audit the writing page P7 checklist and mark only the implemented observability items complete.
+- Continue P8 by adding/refreshing regression tests for context contracts, prompt versions, and writing quality baselines.
 
 ## Verification Baseline
-- `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for P7 skill artifact preview and resume controls: 9 tests.\n- `cargo check --manifest-path src-tauri/Cargo.toml` passed with only the existing `UnifiedBatchResult` dead_code warning.\n- `npm run build` passed with the existing large Vite chunk warning.\n- `git diff --check` passed with only Windows LF-to-CRLF warnings.
+- `npm run build` passed for P7 writing contract confirmation with the existing large Vite chunk warning.\n- `cargo check --manifest-path src-tauri/Cargo.toml` passed for P7 writing contract confirmation with only the existing `UnifiedBatchResult` dead_code warning.\n- `git diff --check` passed for P7 writing contract confirmation with only Windows LF-to-CRLF warnings.
+- `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for P7 skill artifact preview and resume controls: 9 tests.
+- `cargo check --manifest-path src-tauri/Cargo.toml` passed with only the existing `UnifiedBatchResult` dead_code warning.
+- `npm run build` passed with the existing large Vite chunk warning.
+- `git diff --check` passed with only Windows LF-to-CRLF warnings.
 - `cargo test knowledge::tests` passed for P6 conflict-aware character identity handling: 8 tests.
 - `cargo test state_delta` passed after routing StateDelta through safe knowledge upsert: 14 tests.
 - `cargo check` passed for P6 character identity conflicts with only the existing `UnifiedBatchResult` dead_code warning.
