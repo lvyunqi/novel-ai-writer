@@ -36,6 +36,65 @@ const splitDraftLines = (text: string) => text
     .map(item => item.trim())
     .filter(Boolean);
 
+const REQUIRED_BEAT_LABELS = [
+    '关键事件',
+    '必写点',
+    '必写剧情',
+    '剧情点',
+    'key_events',
+    'required_beats',
+    'required beats',
+];
+
+const CONTRACT_METADATA_LABELS = [
+    '初始化锚点',
+    '章节功能',
+    '场景功能',
+    '章尾钩子',
+    '结尾钩子',
+    '连续性说明',
+    '衔接说明',
+    '本章禁写',
+    '禁写事项',
+    '禁止事项',
+    '不能写',
+    '约束',
+    'scene_function',
+    'chapter_role',
+    'ending_hook',
+    'continuity_note',
+    'forbidden_moves',
+];
+
+const splitRequirementItems = (text: string) => text
+    .split(/[；;]/)
+    .map(item => item.trim())
+    .filter(Boolean);
+
+const splitLabeledLine = (line: string): [string, string] | null => {
+    const match = line.match(/^([^:：]{1,40})[:：](.+)$/);
+    if (!match) return null;
+    return [match[1].trim().toLowerCase(), match[2].trim()];
+};
+
+const splitRequiredBeatLines = (text: string) => {
+    const beats: string[] = [];
+    splitDraftLines(text).forEach(line => {
+        const labeled = splitLabeledLine(line);
+        if (labeled) {
+            const [label, value] = labeled;
+            if (REQUIRED_BEAT_LABELS.some(prefix => label.includes(prefix))) {
+                beats.push(...splitRequirementItems(value));
+            } else if (!CONTRACT_METADATA_LABELS.some(prefix => label.includes(prefix))) {
+                beats.push(line);
+            }
+        } else {
+            beats.push(...splitRequirementItems(line));
+        }
+    });
+    return beats.filter(Boolean);
+};
+
 const chapterFilename = (title: string) => `${title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
 
 const splitConfigLines = (text: string) => text
@@ -88,6 +147,7 @@ export function Write() {
     const [isCheckingQuality, setIsCheckingQuality] = useState(false);
     const [qualityError, setQualityError] = useState('');
     const [isQualityStale, setIsQualityStale] = useState(false);
+    const [qualityCheckedAt, setQualityCheckedAt] = useState('');
     const [stateDeltaReport, setStateDeltaReport] = useState<StateDeltaReport | null>(null);
     const [isPreviewingStateDelta, setIsPreviewingStateDelta] = useState(false);
     const [stateDeltaError, setStateDeltaError] = useState('');
@@ -181,7 +241,7 @@ export function Write() {
         const bridge = contextPreview?.opening_bridge?.available
             ? contextPreview.opening_bridge.previous_tail_excerpt
             : undefined;
-        const draftBeats = splitDraftLines(contractDraft.requiredBeats);
+        const draftBeats = splitRequiredBeatLines(contractDraft.requiredBeats);
         const beats = (draftBeats.length > 0 ? draftBeats : (contextPreview?.chapter_contract?.required_beats || []))
             .map(beat => String(beat).trim())
             .filter(Boolean);
@@ -225,7 +285,7 @@ export function Write() {
             targetWords: contract?.target_words ? String(contract.target_words) : '',
             sceneFunction: contract?.scene_function || '',
             emotionalTarget: contract?.emotional_target || '',
-            requiredBeats: (contract?.required_beats || []).join('\n'),
+            requiredBeats: splitRequiredBeatLines((contract?.required_beats || []).join('\n')).join('\n'),
             forbiddenMoves: (contract?.forbidden_moves || []).join('\n'),
             endingHook: contract?.ending_hook || '',
         });
@@ -250,7 +310,7 @@ export function Write() {
                     : contextPreview.chapter_contract?.target_words,
                 scene_function: contractDraft.sceneFunction.trim(),
                 emotional_target: contractDraft.emotionalTarget.trim(),
-                required_beats: splitDraftLines(contractDraft.requiredBeats),
+                required_beats: splitRequiredBeatLines(contractDraft.requiredBeats),
                 forbidden_moves: splitDraftLines(contractDraft.forbiddenMoves),
                 ending_hook: contractDraft.endingHook.trim(),
             },
@@ -378,6 +438,7 @@ export function Write() {
         expectStoryTags?: boolean;
         finishReason?: string;
         applyRecoveredStory?: boolean;
+        notify?: boolean;
     }) => {
         if (!selectedChapter) return null;
         setIsCheckingQuality(true);
@@ -397,6 +458,7 @@ export function Write() {
             }
             setQualityReport(report);
             setIsQualityStale(false);
+            setQualityCheckedAt(new Date().toLocaleTimeString());
             setRightPanelMode('review');
 
             // 生成流没有捕获到 <story> 时，用后端兜底正文回填，避免编辑器空白。
@@ -410,6 +472,9 @@ export function Write() {
 
             if (report.status === 'blocked') {
                 showToast('质检发现阻断项，本章不会自动写入长期记忆', 'warning');
+            }
+            if (report.status !== 'blocked' && options?.notify) {
+                showToast(report.status === 'pass' ? '质检完成：通过' : '质检完成：有提醒', report.status === 'pass' ? 'success' : 'warning');
             }
             return report;
         } catch (error) {
@@ -541,6 +606,7 @@ export function Write() {
         setQualityReport(null);
         setQualityError('');
         setIsQualityStale(false);
+        setQualityCheckedAt('');
         setStateDeltaReport(null);
         setStateDeltaError('');
         setStateDeltaApplyReport(null);
@@ -901,6 +967,7 @@ export function Write() {
         setQualityReport(null);
         setQualityError('');
         setIsQualityStale(false);
+        setQualityCheckedAt('');
 
         // 更新大纲中章节状态为"进行中"
         await updateChapterStatus(selectedChapter.node, 'in_progress');
@@ -1061,6 +1128,21 @@ export function Write() {
             : qualityReport?.status === 'blocked'
                 ? 'text-red-500 bg-red-500/10 border-red-500/20'
                 : 'text-muted-foreground bg-muted/30 border-border/50';
+    const qualityRequiredBeatsTotal = qualityReport?.metrics.required_beats_total || 0;
+    const qualityRequiredBeatsMissing = qualityReport?.metrics.required_beats_missing || 0;
+    const qualityRequiredBeatsCovered = Math.max(0, qualityRequiredBeatsTotal - qualityRequiredBeatsMissing);
+    const qualityStoryTagText = qualityReport?.metrics.story_tag_state === 'not_expected'
+        ? '正文模式'
+        : qualityReport?.metrics.story_tag_state === 'closed'
+            ? '已闭合'
+            : qualityReport?.metrics.story_tag_state === 'missing'
+                ? '缺标签'
+                : qualityReport?.metrics.story_tag_state || '-';
+    const qualityBridgeText = qualityReport?.metrics.opening_bridge_checked
+        ? '已查'
+        : contextPreview?.opening_bridge?.available
+            ? '未命中'
+            : '无上章';
 
     return (
         <div className="h-full flex overflow-hidden w-full relative">
@@ -1523,7 +1605,7 @@ export function Write() {
                                                 <Bug className="w-3 h-3" />
                                             </button>
                                             <button
-                                                onClick={() => runQualityCheck({ content, expectStoryTags: false })}
+                                                onClick={() => runQualityCheck({ content, expectStoryTags: false, notify: true })}
                                                 disabled={isCheckingQuality || !content.trim()}
                                                 className="flex items-center px-2 py-1 bg-primary/10 text-primary rounded-md hover:bg-primary/20 transition-colors text-[11px] font-medium disabled:opacity-50"
                                             >
@@ -1541,7 +1623,10 @@ export function Write() {
                                         <div className="space-y-2">
                                             <div className={`rounded-lg border p-3 space-y-2 ${qualityStatusClass}`}>
                                                 <div className="flex items-center justify-between">
-                                                    <div className="text-xs font-semibold">{qualityStatusText}</div>
+                                                    <div className="text-xs font-semibold">
+                                                        {qualityStatusText}
+                                                        {qualityCheckedAt && <span className="ml-2 opacity-70">更新 {qualityCheckedAt}</span>}
+                                                    </div>
                                                     {isQualityStale && (
                                                         <span className="text-[10px] opacity-80">内容已修改</span>
                                                     )}
@@ -1557,16 +1642,19 @@ export function Write() {
                                                     </div>
                                                     <div>
                                                         <div className="opacity-70">标签</div>
-                                                        <div className="font-semibold">{qualityReport.metrics.story_tag_state}</div>
+                                                        <div className="font-semibold">{qualityStoryTagText}</div>
                                                     </div>
                                                     <div>
                                                         <div className="opacity-70">承接</div>
-                                                        <div className="font-semibold">{qualityReport.metrics.opening_bridge_checked ? '已查' : '未查'}</div>
+                                                        <div className="font-semibold">{qualityBridgeText}</div>
                                                     </div>
                                                     <div>
                                                         <div className="opacity-70">必写点</div>
                                                         <div className="font-semibold">
-                                                            {qualityReport.metrics.required_beats_missing}/{qualityReport.metrics.required_beats_total}
+                                                            {qualityRequiredBeatsCovered}/{qualityRequiredBeatsTotal}
+                                                            {qualityRequiredBeatsMissing > 0 && (
+                                                                <span className="ml-1 text-amber-500">缺 {qualityRequiredBeatsMissing}</span>
+                                                            )}
                                                         </div>
                                                     </div>
                                                     <div>

@@ -537,6 +537,85 @@ fn beat_appears_in_text(beat: &str, normalized_text: &str) -> bool {
         .any(|chunk| normalized_text.contains(&chunk))
 }
 
+fn split_labeled_required_beat(line: &str) -> Option<(String, String)> {
+    let (label, value) = line.split_once('：').or_else(|| line.split_once(':'))?;
+    let label = label.trim().to_lowercase();
+    let value = value.trim().to_string();
+    if label.is_empty() || value.is_empty() {
+        return None;
+    }
+    Some((label, value))
+}
+
+fn split_required_beat_items(value: &str) -> Vec<String> {
+    value
+        .split(|c| matches!(c, '；' | ';'))
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn is_required_beat_label(label: &str) -> bool {
+    [
+        "关键事件",
+        "必写点",
+        "必写剧情",
+        "剧情点",
+        "key_events",
+        "required_beats",
+        "required beats",
+    ]
+    .iter()
+    .any(|prefix| label.contains(prefix))
+}
+
+fn is_required_beat_metadata_label(label: &str) -> bool {
+    [
+        "初始化锚点",
+        "章节功能",
+        "场景功能",
+        "章尾钩子",
+        "结尾钩子",
+        "连续性说明",
+        "衔接说明",
+        "本章禁写",
+        "禁写事项",
+        "禁止事项",
+        "不能写",
+        "约束",
+        "scene_function",
+        "chapter_role",
+        "ending_hook",
+        "continuity_note",
+        "forbidden_moves",
+    ]
+    .iter()
+    .any(|prefix| label.contains(prefix))
+}
+
+/// 质检只检查剧情事件级必写点；章节功能、钩子、禁写项属于契约元数据，不作为缺失事件判断。
+fn normalize_required_beats_for_quality(items: &[String]) -> Vec<String> {
+    let mut beats = Vec::new();
+    for item in items {
+        for line in item.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            if let Some((label, value)) = split_labeled_required_beat(line) {
+                if is_required_beat_label(&label) {
+                    beats.extend(split_required_beat_items(&value));
+                } else if !is_required_beat_metadata_label(&label) {
+                    beats.push(line.to_string());
+                }
+            } else {
+                beats.extend(split_required_beat_items(line));
+            }
+        }
+    }
+    beats
+        .into_iter()
+        .filter(|beat| !beat.trim().is_empty())
+        .collect()
+}
+
 fn detect_missing_required_beats(
     text: &str,
     context: Option<&QualityContext>,
@@ -553,6 +632,7 @@ fn detect_missing_required_beats(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let beats = normalize_required_beats_for_quality(&beats);
 
     if beats.is_empty() {
         return (0, 0);
@@ -1004,7 +1084,8 @@ pub fn analyze_write_quality(
     let character_state_conflicts =
         detect_character_state_conflicts(check_text, context, &mut issues);
     let plot_thread_regressions = detect_plot_thread_regressions(check_text, context, &mut issues);
-    let timeline_order_anomalies = detect_timeline_order_anomalies(check_text, context, &mut issues);
+    let timeline_order_anomalies =
+        detect_timeline_order_anomalies(check_text, context, &mut issues);
     apply_rule_severity_overrides(&mut issues, rules);
     let status = status_from_issues(&issues);
     let suggested_actions = dedupe_actions(&issues);
@@ -1278,6 +1359,44 @@ mod tests {
             .iter()
             .any(|issue| issue.code == "required_beats_missing"));
     }
+
+    #[test]
+    fn required_beat_quality_ignores_contract_metadata() {
+        let context = QualityContext {
+            opening_bridge_excerpt: None,
+            required_beats: Some(vec![
+                "初始化锚点：true".to_string(),
+                "章节功能：开篇确立关系".to_string(),
+                "关键事件：掌门设下禁制；二人被软禁密室".to_string(),
+                "章尾钩子：兽潮来袭".to_string(),
+                "本章禁写：不能提前和解".to_string(),
+            ]),
+            rule_config: None,
+            ..Default::default()
+        };
+        let story =
+            "<story>掌门设下禁制，密室四壁随即合拢。二人被软禁密室，只能暂时收起敌意。</story>";
+        let report = analyze_write_quality(
+            "",
+            Some(story),
+            Some(20),
+            true,
+            Some("stop"),
+            Some(&context),
+        );
+
+        assert_eq!(report.metrics.required_beats_total, 2);
+        assert_eq!(
+            report.metrics.required_beats_missing, 0,
+            "{:#?}",
+            report.issues
+        );
+        assert!(!report
+            .issues
+            .iter()
+            .any(|issue| issue.code == "required_beats_missing"));
+    }
+
     #[test]
     fn configurable_rules_can_block_custom_forbidden_terms() {
         let context = QualityContext {
@@ -1291,8 +1410,14 @@ mod tests {
             ..Default::default()
         };
         let story = "<story>林照推门入雨，旁白解释在这里不该出现。他很快收住心神，把铜符贴进袖口，沿着石阶去找沈砚留下的暗号。</story>";
-        let report =
-            analyze_write_quality("", Some(story), Some(20), true, Some("stop"), Some(&context));
+        let report = analyze_write_quality(
+            "",
+            Some(story),
+            Some(20),
+            true,
+            Some("stop"),
+            Some(&context),
+        );
 
         assert_eq!(report.metrics.custom_forbidden_hits, 1);
         assert_eq!(report.status, QualityStatus::Blocked);
@@ -1316,8 +1441,14 @@ mod tests {
             ..Default::default()
         };
         let story = "<story>林照并不在城北水闸，他却突然从南山旧道折返，像是完全忘了上一章已经抵达水闸前的事实。</story>";
-        let report =
-            analyze_write_quality("", Some(story), Some(20), true, Some("stop"), Some(&context));
+        let report = analyze_write_quality(
+            "",
+            Some(story),
+            Some(20),
+            true,
+            Some("stop"),
+            Some(&context),
+        );
 
         assert_eq!(report.metrics.character_state_conflicts, 1);
         assert!(report
@@ -1342,8 +1473,14 @@ mod tests {
             ..Default::default()
         };
         let story = "<story>铜符真相仍未解开，林照望着裂纹，只觉得这一切再次成谜，仿佛此前的证词都被雨水洗空。</story>";
-        let report =
-            analyze_write_quality("", Some(story), Some(20), true, Some("stop"), Some(&context));
+        let report = analyze_write_quality(
+            "",
+            Some(story),
+            Some(20),
+            true,
+            Some("stop"),
+            Some(&context),
+        );
 
         assert_eq!(report.metrics.plot_thread_regressions, 1);
         assert!(report
@@ -1374,9 +1511,16 @@ mod tests {
             }),
             ..Default::default()
         };
-        let story = "<story>水闸换防之后，沈砚才在城北水闸前点燃铜符，林照听见暗渠深处传来的钟声。</story>";
-        let report =
-            analyze_write_quality("", Some(story), Some(20), true, Some("stop"), Some(&context));
+        let story =
+            "<story>水闸换防之后，沈砚才在城北水闸前点燃铜符，林照听见暗渠深处传来的钟声。</story>";
+        let report = analyze_write_quality(
+            "",
+            Some(story),
+            Some(20),
+            true,
+            Some("stop"),
+            Some(&context),
+        );
 
         assert_eq!(report.metrics.timeline_order_anomalies, 1);
         assert!(report

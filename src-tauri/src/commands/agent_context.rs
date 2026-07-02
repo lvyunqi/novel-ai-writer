@@ -215,6 +215,83 @@ fn string_array_from_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
+fn split_labeled_line(line: &str) -> Option<(String, String)> {
+    let (label, value) = line.split_once('：').or_else(|| line.split_once(':'))?;
+    let label = label.trim().to_lowercase();
+    let value = value.trim().to_string();
+    if label.is_empty() || value.is_empty() {
+        return None;
+    }
+    Some((label, value))
+}
+
+fn split_requirement_items(value: &str) -> Vec<String> {
+    value
+        .split(|c| matches!(c, '；' | ';'))
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn is_required_beat_label(label: &str) -> bool {
+    [
+        "关键事件",
+        "必写点",
+        "必写剧情",
+        "剧情点",
+        "key_events",
+        "required_beats",
+        "required beats",
+    ]
+    .iter()
+    .any(|prefix| label.contains(prefix))
+}
+
+fn is_contract_metadata_label(label: &str) -> bool {
+    [
+        "初始化锚点",
+        "章节功能",
+        "场景功能",
+        "章尾钩子",
+        "结尾钩子",
+        "连续性说明",
+        "衔接说明",
+        "本章禁写",
+        "禁写事项",
+        "禁止事项",
+        "不能写",
+        "约束",
+        "scene_function",
+        "chapter_role",
+        "ending_hook",
+        "continuity_note",
+        "forbidden_moves",
+    ]
+    .iter()
+    .any(|prefix| label.contains(prefix))
+}
+
+/// 从大纲的附加要求中提取真正的剧情必写点，避免把章节功能/钩子/禁写等元数据误当剧情事件。
+fn extract_custom_required_beats(lines: &[String]) -> Vec<String> {
+    let mut beats = Vec::new();
+    for line in lines {
+        if let Some((label, value)) = split_labeled_line(line) {
+            if is_required_beat_label(&label) {
+                beats.extend(split_requirement_items(&value));
+            } else if !is_contract_metadata_label(&label) {
+                beats.push(line.trim().to_string());
+            }
+        } else {
+            beats.push(line.trim().to_string());
+        }
+    }
+    beats
+        .into_iter()
+        .filter(|beat| !beat.trim().is_empty())
+        .collect()
+}
+
 fn get_json_string(value: &serde_json::Value, key: &str) -> String {
     value
         .get(key)
@@ -363,7 +440,7 @@ fn build_chapter_contract(
                 }
                 let custom_lines = string_array_from_lines(&chapter.custom_requirements);
                 if !custom_lines.is_empty() {
-                    required_beats.extend(custom_lines.clone());
+                    required_beats.extend(extract_custom_required_beats(&custom_lines));
                     emotional_target = custom_lines.join("；");
                 }
                 if let Some(next) = volume.children.get(idx + 1) {
@@ -1661,7 +1738,10 @@ mod tests {
         assert!(emotion_methods
             .iter()
             .any(|rule| rule.contains("failed action")));
-        assert_eq!(banned_phrases, vec!["do not explain the technique in prose"]);
+        assert_eq!(
+            banned_phrases,
+            vec!["do not explain the technique in prose"]
+        );
         assert_eq!(sources[0]["source"], json!("style_guide_v2"));
     }
 
@@ -1726,6 +1806,21 @@ mod tests {
             .unwrap_or("")
             .contains("紧张"));
         assert!(gaps.is_empty());
+    }
+
+    #[test]
+    fn chapter_contract_excludes_metadata_from_required_beats() {
+        let lines = vec![
+            "初始化锚点：true".to_string(),
+            "章节功能：开篇确立关系".to_string(),
+            "关键事件：掌门设下禁制；二人被软禁密室".to_string(),
+            "章尾钩子：兽潮来袭".to_string(),
+            "本章禁写：不能提前和解".to_string(),
+        ];
+
+        let beats = extract_custom_required_beats(&lines);
+
+        assert_eq!(beats, vec!["掌门设下禁制", "二人被软禁密室"]);
     }
 
     #[tokio::test]
