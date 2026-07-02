@@ -139,6 +139,12 @@ interface AppState {
     llmDebugLogs: LlmDebugLog[]
     /** 写作质检规则配置 */
     qualityRuleConfig: QualityRuleConfig
+    /** 写作时是否启用 skill 注入 */
+    writingSkillInjectionEnabled: boolean
+    /** 是否自动为当前项目维护独立风格 skill */
+    projectStyleSkillEnabled: boolean
+    /** 保存章节后是否把正文沉淀为本项目风格样本 */
+    projectStyleSkillAutoUpdate: boolean
 
     /** 最近打开的项目路径列表 (最多5个) */
     recentProjects: string[]
@@ -169,6 +175,9 @@ interface AppState {
     addLlmDebugLog: (log: LlmDebugLog) => void
     clearLlmDebugLogs: () => void
     setQualityRuleConfig: (config: Partial<QualityRuleConfig>) => void
+    setWritingSkillInjectionEnabled: (enabled: boolean) => void
+    setProjectStyleSkillEnabled: (enabled: boolean) => void
+    setProjectStyleSkillAutoUpdate: (enabled: boolean) => void
     addRecentProject: (path: string) => void
     setActiveSkillIds: (ids: string[]) => void
 }
@@ -198,6 +207,9 @@ export const useAppStore = create<AppState>()(
             llmMaxTokens: DEFAULT_LLM_MAX_TOKENS,
             llmDebugLogs: [],
             qualityRuleConfig: DEFAULT_QUALITY_RULE_CONFIG,
+            writingSkillInjectionEnabled: true,
+            projectStyleSkillEnabled: false,
+            projectStyleSkillAutoUpdate: false,
 
             recentProjects: [],
             pendingChapterId: null,
@@ -230,6 +242,9 @@ export const useAppStore = create<AppState>()(
                     ...config,
                 }
             })),
+            setWritingSkillInjectionEnabled: (enabled) => set({ writingSkillInjectionEnabled: enabled }),
+            setProjectStyleSkillEnabled: (enabled) => set({ projectStyleSkillEnabled: enabled }),
+            setProjectStyleSkillAutoUpdate: (enabled) => set({ projectStyleSkillAutoUpdate: enabled }),
             setActiveSkillIds: (ids) => set({ activeSkillIds: ids }),
             addRecentProject: (path) => set((state) => {
                 const filtered = state.recentProjects.filter(p => p !== path)
@@ -258,6 +273,9 @@ export const useAppStore = create<AppState>()(
                     ...DEFAULT_QUALITY_RULE_CONFIG,
                     ...state.qualityRuleConfig,
                 },
+                writingSkillInjectionEnabled: state.writingSkillInjectionEnabled,
+                projectStyleSkillEnabled: state.projectStyleSkillEnabled,
+                projectStyleSkillAutoUpdate: state.projectStyleSkillAutoUpdate,
                 recentProjects: state.recentProjects,
                 activeSkillIds: state.activeSkillIds,
             }),

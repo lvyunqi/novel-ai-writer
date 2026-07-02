@@ -667,6 +667,11 @@ export interface SkillMeta {
     capability_scores: Record<string, number>;
 }
 
+export interface ProjectStyleSkillResult {
+    skill: SkillMeta;
+    created: boolean;
+}
+
 export interface ExemplaryPassage {
     text: string;
     chapter: number;
@@ -811,6 +816,38 @@ export async function updateSkill(skillId: string, name?: string, description?: 
         return await invoke<SkillMeta>('update_skill', { skillId, name, description, tags });
     } catch (error) {
         console.error('Update skill error:', error);
+        return null;
+    }
+}
+
+/** 确保当前项目存在独立风格 skill */
+export async function ensureProjectStyleSkill(projectPath: string, projectTitle?: string): Promise<ProjectStyleSkillResult | null> {
+    try {
+        return await invoke<ProjectStyleSkillResult>('ensure_project_style_skill', { projectPath, projectTitle });
+    } catch (error) {
+        console.error('Ensure project style skill error:', error);
+        return null;
+    }
+}
+
+/** 将已保存章节沉淀为本项目风格 skill 样本 */
+export async function appendProjectStyleSample(
+    projectPath: string,
+    projectTitle: string | undefined,
+    chapterTitle: string,
+    chapterIndex: number | undefined,
+    content: string
+): Promise<SkillKBEntry | null> {
+    try {
+        return await invoke<SkillKBEntry>('append_project_style_sample', {
+            projectPath,
+            projectTitle,
+            chapterTitle,
+            chapterIndex,
+            content,
+        });
+    } catch (error) {
+        console.error('Append project style sample error:', error);
         return null;
     }
 }

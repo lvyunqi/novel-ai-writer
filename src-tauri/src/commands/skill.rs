@@ -39,6 +39,12 @@ pub struct SkillMeta {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ProjectStyleSkillResult {
+    pub skill: SkillMeta,
+    pub created: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SourceNovel {
     pub id: String,
     pub title: String,
@@ -1019,6 +1025,51 @@ fn stable_content_hash(text: &str) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
+}
+
+fn project_style_skill_id(project_path: &str) -> String {
+    format!("project_style_{}", stable_content_hash(project_path))
+}
+
+fn default_project_style_summary(project_title: &str) -> SkillSummary {
+    SkillSummary {
+        schema_version: 2,
+        overall_style: format!(
+            "《{}》项目内生风格 skill：以本书已确认章节为准，统一叙事视角、节奏、对白习惯、情绪推进和章尾收束。",
+            project_title
+        ),
+        core_characteristics: vec![
+            "优先保持本书已有章节形成的表达习惯，不生硬模仿外部作品。".into(),
+            "正文风格必须服务当前章节契约、人物状态和长篇连续性。".into(),
+        ],
+        strengths: vec!["可随章节保存不断沉淀本书自己的风格约束。".into()],
+        suitable_genres: vec!["当前项目".into()],
+        style_portrait: vec![
+            "沿用本书已确认章节的句长、镜头密度、对白节奏和叙事颗粒度。".into(),
+            "优先复现本书核心人物的口吻差异和情绪表达方式。".into(),
+        ],
+        pacing_model: vec![
+            "开篇承接上一章有效动作或情绪余波，中段推进本章必写点，结尾留下自然变化或钩子。".into(),
+        ],
+        emotion_modules: vec![SkillSummaryModule {
+            title: "本书情绪连续性".into(),
+            principles: vec!["情绪变化来自事件、选择和关系变化，不用总结腔替代体验。".into()],
+            execution_rules: vec!["每章至少让一个角色的态度、判断或关系状态发生可感知变化。".into()],
+            source_chapters: Vec::new(),
+        }],
+        character_methods: vec![SkillSummaryModule {
+            title: "角色一致性".into(),
+            principles: vec!["角色行为必须继承知识库与上一章状态。".into()],
+            execution_rules: vec!["写动作和对白前先确认当前身份、目标、关系和场景位置。".into()],
+            source_chapters: Vec::new(),
+        }],
+        dialogue_methods: Vec::new(),
+        ending_hook_model: vec!["章尾用新信息、新风险或关系变化收束，避免机械悬念。".into()],
+        banned_writing_patterns: vec![
+            "不要用提纲式句子代替正文场景。".into(),
+            "不要输出作者说明、分析报告或写作计划。".into(),
+        ],
+    }
 }
 
 fn make_chapter_id(index: usize, title: &str, content: &str) -> String {
@@ -2496,6 +2547,138 @@ pub async fn update_skill(
     meta.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     write_skill_meta(&skill_dir, &meta)?;
     Ok(meta)
+}
+
+/// 确保当前小说项目拥有一个可持续沉淀的独立风格 skill。
+#[tauri::command]
+pub async fn ensure_project_style_skill(
+    app: tauri::AppHandle,
+    project_path: String,
+    project_title: Option<String>,
+) -> Result<ProjectStyleSkillResult, String> {
+    let id = project_style_skill_id(&project_path);
+    let skill_dir = get_skill_dir(&app, &id)?;
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let title = project_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .unwrap_or("当前小说");
+
+    if skill_dir.exists() {
+        let mut meta = read_skill_meta(&skill_dir)?;
+        if meta.status != "ready" {
+            meta.status = "ready".into();
+            meta.updated_at = now;
+            write_skill_meta(&skill_dir, &meta)?;
+        }
+        return Ok(ProjectStyleSkillResult {
+            skill: meta,
+            created: false,
+        });
+    }
+
+    std::fs::create_dir_all(&skill_dir).map_err(|e| format!("创建项目风格 skill 目录失败: {}", e))?;
+    std::fs::create_dir_all(skill_dir.join("knowledge"))
+        .map_err(|e| format!("创建项目风格知识目录失败: {}", e))?;
+    std::fs::create_dir_all(skill_dir.join("novels"))
+        .map_err(|e| format!("创建项目风格小说目录失败: {}", e))?;
+
+    let mut capability_scores = HashMap::new();
+    capability_scores.insert("project_style_consistency".into(), 0.85);
+    let meta = SkillMeta {
+        id,
+        name: format!("《{}》本书风格", title),
+        description: "随本书已保存章节自动沉淀的独立风格 skill，用于统一后续章节的叙事口吻、节奏、对白和章尾处理。".into(),
+        source_novels: Vec::new(),
+        created_at: now.clone(),
+        updated_at: now,
+        status: "ready".into(),
+        analysis_config: AnalysisConfig::default(),
+        dimensions: vec!["narrative_voice".into(), "dialogue_style".into(), "pacing".into()],
+        tags: vec!["project_style".into(), "auto_evolving".into()],
+        capability_scores,
+    };
+    write_skill_meta(&skill_dir, &meta)?;
+    write_skill_summary(&skill_dir, &default_project_style_summary(title))?;
+    Ok(ProjectStyleSkillResult {
+        skill: meta,
+        created: true,
+    })
+}
+
+/// 将已确认章节沉淀为项目风格 skill 条目，供后续章节检索使用。
+#[tauri::command]
+pub async fn append_project_style_sample(
+    app: tauri::AppHandle,
+    project_path: String,
+    project_title: Option<String>,
+    chapter_title: String,
+    chapter_index: Option<usize>,
+    content: String,
+) -> Result<SkillKBEntry, String> {
+    let result = ensure_project_style_skill(app.clone(), project_path.clone(), project_title).await?;
+    let skill_dir = get_skill_dir(&app, &result.skill.id)?;
+    let category = "narrative_voice".to_string();
+    let content = content.trim();
+    if content.is_empty() {
+        return Err("正文为空，无法沉淀项目风格。".into());
+    }
+
+    let chapter_no = chapter_index.unwrap_or(0);
+    let entry_id = format!(
+        "project_style_{}_{}",
+        chapter_no,
+        &stable_content_hash(&format!("{}:{}:{}", project_path, chapter_title, content))[..10]
+    );
+    let mut entries = read_skill_kb(&skill_dir, &category);
+    if let Some(existing) = entries.iter().find(|entry| entry.id == entry_id) {
+        return Ok(existing.clone());
+    }
+
+    let sample = compact_text_sample(content, 420);
+    let chapter_label = if chapter_no > 0 {
+        format!("第{}章", chapter_no)
+    } else {
+        "当前章节".into()
+    };
+    let description = format!(
+        "来自本书已确认章节{}《{}》的风格样本：沉淀叙事口吻、句长节奏、场景推进、对白密度与章尾处理，用于后续章节保持本书统一风格。",
+        chapter_label,
+        chapter_title
+    );
+    let entry = SkillKBEntry {
+        id: entry_id,
+        category: category.clone(),
+        name: format!("本书风格样本：{}", chapter_title),
+        description: description.clone(),
+        exemplary_passages: vec![ExemplaryPassage {
+            text: sample,
+            chapter: chapter_no,
+            context: "当前项目已保存正文".into(),
+            technique_notes: "后续写作应优先延续此样本体现的叙事口吻、节奏密度、对白习惯和情绪推进方式。".into(),
+        }],
+        source_novel_id: project_style_skill_id(&project_path),
+        source_chapters: if chapter_no > 0 { vec![chapter_no] } else { Vec::new() },
+        dimension: "narrative_voice".into(),
+        applicable_scenes: vec!["本书正文续写".into(), "风格统一".into(), "章节润色".into()],
+        execution_instruction_template: format!(
+            "本章写作时优先保持《{}》已确认章节的风格连续性：沿用相近的句长、镜头切换、对白密度和情绪推进；如果外部 skill 与本书风格冲突，以本书风格为准。",
+            result.skill.name
+        ),
+        tags: vec!["project_style".into(), "auto_sample".into(), chapter_title.clone()],
+        quality_score: 0.92,
+        created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+    };
+
+    entries.push(entry.clone());
+    if entries.len() > 80 {
+        let overflow = entries.len() - 80;
+        entries.drain(0..overflow);
+    }
+    write_skill_kb(&skill_dir, &category, &entries)?;
+    let _ = refresh_generated_skill_indexes(&skill_dir);
+    Ok(entry)
 }
 
 #[tauri::command]
@@ -5000,6 +5183,26 @@ mod tests {
         let score = score_skill_entry(&entry, "审问", &keywords);
 
         assert_eq!(score, Some(1));
+    }
+
+    #[test]
+    fn project_style_skill_id_is_stable() {
+        let first = project_style_skill_id("C:/projects/xs/rebirth-xianyu");
+        let second = project_style_skill_id("C:/projects/xs/rebirth-xianyu");
+        let other = project_style_skill_id("C:/projects/xs/other");
+        assert_eq!(first, second);
+        assert_ne!(first, other);
+        assert!(first.starts_with("project_style_"));
+    }
+
+    #[test]
+    fn default_project_style_summary_has_executable_rules() {
+        let summary = default_project_style_summary("测试书");
+        assert_eq!(summary.schema_version, 2);
+        assert!(!summary.style_portrait.is_empty());
+        assert!(!summary.pacing_model.is_empty());
+        assert!(!summary.banned_writing_patterns.is_empty());
+        assert!(summary.overall_style.contains("测试书"));
     }
 
     #[test]

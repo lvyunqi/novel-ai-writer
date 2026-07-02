@@ -28,6 +28,7 @@
 - P8 regression baseline is established with targeted Rust suites, frontend build, backend compile, offline manual smoke checklist, and no live model calls.
 - P2 writing prompt contract is implemented: Write uses versioned prompt templates, final backend generation uses one hard-rule prompt for tool and non-tool models, and prompt contract string tests guard required constraints.
 - P0 ContextPackV2 relationship/style gaps are implemented: continuity facts include confirmed relationships, and context preview can inject skill-derived executable style directives with banned phrases, pacing, emotion methods, and source entries.
+- Writing skill injection is explicit and prioritized: the writing page can enable/disable skill use, select multiple skills, reorder P1/P2/P3 priority, and optionally maintain a project-specific evolving style skill from saved chapters.
 - P0 ContextPackV2 edge cases are implemented: chapter matching supports id/filename/index, volume title/folder matching is normalized, outline fallback returns nearby gap context, long-context previous chapters are ordered by foundation/checkpoint/recent relevance, and the writing UI shows char/token budget plus truncation risk.
 - P3 Quality Gate structural governance is implemented: local checks can flag character-state conflicts, resolved plot-thread regressions, timeline order anomalies, custom forbidden phrases, and user-configured warning/blocking severities.
 - P5 Stage 3 global skill synthesis is implemented: style summaries now carry v2 structured fields for style portrait, pacing, emotion, character, dialogue, ending hooks, and banned-writing patterns, and context preview consumes those fields as executable directives.
@@ -35,6 +36,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added prioritized writing skill controls and self-evolving project style skill: Write can toggle skill injection, reorder selected skills by priority, create/select a project style skill as P1, and optionally append saved non-blocked chapters as style samples for future generation.
 - Added optional AI quality review for chapter writing: backend `ai_review_write_quality` calls the configured OpenAI-compatible model with proxy/debug support and structured JSON output, while Write shows AI score, strengths, issues, suggestions, stale state, copy, and debug-log actions beside the local Quality Gate.
 - Added a quality-driven repair flow for chapter writing: `buildQualityRevisionUserPrompt` marks the old text as a draft rather than fact source, the writing page reuses the existing `agent_write` tool/context/debug pipeline, and the quality panel has a “按质检修复” action that carries current text plus latest quality issues.
 - Fixed Quality Gate false positives and UI feedback: required-beat checks ignore contract metadata, context preview contracts no longer put metadata into `required_beats`, the writing page shows covered/total beats instead of missing/total, maps `not_expected` to a readable tag state, and manual recheck shows a completion timestamp/toast.
@@ -61,9 +63,12 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Smoke test “AI复检” in the release app with debug mode enabled, confirm request logs are visible and the AI report meaningfully distinguishes semantic issues from local deterministic warnings.
+- Smoke test prioritized skill injection in the release app: enable project style skill, save a non-blocked chapter to append a style sample, refresh context preview, and confirm P1 skill priority appears in the writing prompt/debug log.
 
 ## Verification Baseline
+- `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for project style skill helpers and existing skill behavior: 13 tests.
+- `npm run build` passed for prioritized writing skill controls with the existing large Vite chunk warning.
+- `git diff --check -- src-tauri/src/commands/skill.rs src-tauri/src/lib.rs src/lib/api.ts src/lib/writingPrompt.ts src/pages/Write.tsx src/store/index.ts` passed for skill controls with only Windows LF-to-CRLF warnings.
 - `cargo test --manifest-path src-tauri/Cargo.toml write_quality -- --nocapture` passed for AI review parsing and local Quality Gate: 17 tests.
 - `npm run build` passed for the AI review UI with the existing large Vite chunk warning.
 - `git diff --check -- src-tauri/src/commands/write_quality.rs src-tauri/src/lib.rs src/lib/api.ts src/pages/Write.tsx` passed for AI review with only Windows LF-to-CRLF warnings.

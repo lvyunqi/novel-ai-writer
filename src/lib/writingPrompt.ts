@@ -42,9 +42,14 @@ const contextHash = (contextPack: ChapterContextPreview) =>
     contextPack.budget?.hash || 'unknown';
 
 const activatedSkillLines = (availableSkills: SkillMeta[], activeSkillIds: string[]) =>
-    availableSkills
-        .filter(skill => activeSkillIds.includes(skill.id))
-        .map(skill => `- **${skill.name}**(skill_id=${skill.id}): ${skill.description}`)
+    activeSkillIds
+        .map((skillId, index) => {
+            const skill = availableSkills.find(item => item.id === skillId);
+            if (!skill) return null;
+            const priority = index + 1;
+            return `- P${priority} **${skill.name}**(skill_id=${skill.id}): ${skill.description}`;
+        })
+        .filter((line): line is string => Boolean(line))
         .join('\n');
 
 const summarizeQualityIssues = (issues: QualityRevisionPromptInput['qualityIssues']) =>
@@ -213,15 +218,16 @@ context_pack_hash=${contextHash(contextPack)}
 ${hasSkills ? `• query_writing_skill — 查询已激活 skill，产出本章可执行写作指令，不要只罗列泛泛技巧。
 • get_writing_style_guide — 获取已激活 skill 的整体风格基调和禁用写法。` : ''}
 
-${hasSkills ? `【写作技能（已激活）】
+${hasSkills ? `【写作技能（已激活，按优先级排序）】
 ${skillList}
+规则：P1 优先级最高；多个 skill 冲突时优先 P1，其次 P2/P3。若“本书风格”skill 存在并排在 P1，必须优先保持本书已形成的叙事口吻和节奏，再吸收其他 skill 的局部技巧。
 
 ` : ''}【工具阶段流程】
 1. 先调用 \`think_out_loud\`，列出需核实的事实、前文衔接点、required_beats、forbidden_moves${hasSkills ? ' 和 skill 执行重点' : ''}。
 2. 必须调用 \`prepare_chapter_context\`，优先使用其返回的 \`chapter_contract\`、\`opening_bridge\`、\`previous_chapters\`、角色状态、伏笔和时间线。
 3. 上下文包不足时，再按需调用角色、伏笔、时间线、章节或知识库工具补齐细节；不要为了填充而重复查阅。
 4. 遇到不确定的人名、地名、门派名、功法名或状态变化，必须核实；核实不到就保留为缺口，不得编造。
-${hasSkills ? '5. 写作技巧查询必须转化为“本章执行指令”：叙事节奏、对话方式、情绪推进、禁用句式或场景处理，不要停留在泛泛技巧。\n6. 最后再次调用 `think_out_loud`，整理只供内部使用的写前提纲，确认事实约束与风格建议已分清。' : '5. 最后再次调用 `think_out_loud`，整理只供内部使用的写前提纲，确认事实约束与风格建议已分清。'}
+${hasSkills ? '5. 查询和执行 skill 时必须保留优先级：先查 P1，再按需要查 P2/P3；冲突时说明内部取舍并服从更高优先级。\n6. 写作技巧查询必须转化为“本章执行指令”：叙事节奏、对话方式、情绪推进、禁用句式或场景处理，不要停留在泛泛技巧。\n7. 最后再次调用 `think_out_loud`，整理只供内部使用的写前提纲，确认事实约束与风格建议已分清。' : '5. 最后再次调用 `think_out_loud`，整理只供内部使用的写前提纲，确认事实约束与风格建议已分清。'}
 
 【风格建议】
 • 开头无缝衔接上一章，但不要复述上一章。

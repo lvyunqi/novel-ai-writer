@@ -65,6 +65,8 @@ pub fn run() {
             commands::skill::get_skill,
             commands::skill::create_skill,
             commands::skill::update_skill,
+            commands::skill::ensure_project_style_skill,
+            commands::skill::append_project_style_sample,
             commands::skill::delete_skill,
             commands::skill::import_novel_to_skill,
             commands::skill::start_skill_analysis,

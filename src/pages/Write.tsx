@@ -1,11 +1,11 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, FileText, StopCircle, Brain, X, ShieldCheck, AlertTriangle, Copy, Bug, RotateCcw, ShieldAlert } from 'lucide-react';
+import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, ArrowUp, ArrowDown, FileText, StopCircle, Brain, X, ShieldCheck, AlertTriangle, Copy, Bug, RotateCcw, ShieldAlert } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
-import { aiReviewWriteQuality, applyStateDelta, checkStateDeltaSync, checkWriteQuality, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, type AiQualityReviewReport, type ChapterContextPreview, type QualityContext, type QualityReport, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
+import { aiReviewWriteQuality, appendProjectStyleSample, applyStateDelta, checkStateDeltaSync, checkWriteQuality, ensureProjectStyleSkill, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, type AiQualityReviewReport, type ChapterContextPreview, type QualityContext, type QualityReport, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 import { buildQualityRevisionUserPrompt, buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION } from '../lib/writingPrompt';
 
@@ -103,7 +103,7 @@ const splitConfigLines = (text: string) => text
     .filter(Boolean);
 
 export function Write() {
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, qualityRuleConfig, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds, addLlmDebugLog } = useAppStore();
+    const { projectPath, bookTitle, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, qualityRuleConfig, writingSkillInjectionEnabled, projectStyleSkillEnabled, projectStyleSkillAutoUpdate, setWritingSkillInjectionEnabled, setProjectStyleSkillEnabled, setProjectStyleSkillAutoUpdate, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds, addLlmDebugLog } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
 
@@ -161,6 +161,10 @@ export function Write() {
     const showDraftPanel = rightPanelMode === 'draft';
     const showReviewPanel = rightPanelMode === 'review';
     const showMemoryPanel = rightPanelMode === 'memory';
+    const effectiveActiveSkillIds = writingSkillInjectionEnabled ? activeSkillIds : [];
+    const activeSkills = effectiveActiveSkillIds
+        .map(id => availableSkills.find(skill => skill.id === id))
+        .filter((skill): skill is SkillMeta => Boolean(skill));
 
     // 自动保存 + dirty 标记
     const [isDirty, setIsDirty] = useState(false);
@@ -668,14 +672,47 @@ export function Write() {
         loadData();
     }, [projectPath]);
 
+    const reloadAvailableSkills = useCallback(async () => {
+        let skills = await listSkills();
+        if (projectPath && projectStyleSkillEnabled) {
+            const result = await ensureProjectStyleSkill(projectPath, bookTitle || undefined);
+            if (result?.skill) {
+                skills = [result.skill, ...skills.filter(skill => skill.id !== result.skill.id)];
+                setActiveSkillIds([result.skill.id, ...activeSkillIds.filter(id => id !== result.skill.id)]);
+                if (result.created) {
+                    showToast('已创建本书独立风格 skill，并置为最高优先级', 'success');
+                }
+            }
+        }
+        setAvailableSkills(skills.filter(s => s.status === 'ready'));
+    }, [activeSkillIds, bookTitle, projectPath, projectStyleSkillEnabled, setActiveSkillIds]);
+
     // 加载可用技能列表
     useEffect(() => {
-        const loadAvailableSkills = async () => {
-            const skills = await listSkills();
-            setAvailableSkills(skills.filter(s => s.status === 'ready'));
-        };
-        loadAvailableSkills();
-    }, []);
+        void reloadAvailableSkills();
+    }, [reloadAvailableSkills]);
+
+    const moveActiveSkill = useCallback((skillId: string, direction: -1 | 1) => {
+        const current = [...activeSkillIds];
+        const index = current.indexOf(skillId);
+        const nextIndex = index + direction;
+        if (index < 0 || nextIndex < 0 || nextIndex >= current.length) {
+            return;
+        }
+        [current[index], current[nextIndex]] = [current[nextIndex], current[index]];
+        setActiveSkillIds(current);
+    }, [activeSkillIds, setActiveSkillIds]);
+
+    const toggleProjectStyleSkill = useCallback(async (enabled: boolean) => {
+        setProjectStyleSkillEnabled(enabled);
+        if (!enabled || !projectPath) return;
+        const result = await ensureProjectStyleSkill(projectPath, bookTitle || undefined);
+        if (result?.skill) {
+            setAvailableSkills(prev => [result.skill, ...prev.filter(skill => skill.id !== result.skill.id)]);
+            setActiveSkillIds([result.skill.id, ...activeSkillIds.filter(id => id !== result.skill.id)]);
+            showToast(result.created ? '已创建本书独立风格 skill' : '已启用本书独立风格 skill', 'success');
+        }
+    }, [activeSkillIds, bookTitle, projectPath, setActiveSkillIds, setProjectStyleSkillEnabled]);
 
     // 选择章节并尝试从本地读取已有内容
     const handleSelectChapter = async (vol: OutlineNode, chap: OutlineNode) => {
@@ -803,6 +840,20 @@ export function Write() {
 
             if (!canUpdateMemory) {
                 return;
+            }
+
+            if (projectStyleSkillEnabled && projectStyleSkillAutoUpdate) {
+                const savedEntry = await appendProjectStyleSample(
+                    projectPath,
+                    bookTitle || undefined,
+                    chap.title,
+                    getSelectedChapterIndex(),
+                    content
+                );
+                if (savedEntry) {
+                    await reloadAvailableSkills();
+                    showToast('已沉淀本章为本书风格样本', 'success');
+                }
             }
 
             if (!stateDeltaReport) {
@@ -941,7 +992,7 @@ export function Write() {
                 chapIndex,
                 selectedChapter.node.characters_involved || [],
                 llmLongContextEnabled,
-                activeSkillIds
+                effectiveActiveSkillIds
             );
             if (!preview) {
                 setContextPreview(null);
@@ -957,7 +1008,7 @@ export function Write() {
         } finally {
             setIsLoadingContextPreview(false);
         }
-    }, [projectPath, selectedChapter, getSelectedVolumeChapterIndex, llmLongContextEnabled, resetContractDraftFromPreview]);
+    }, [effectiveActiveSkillIds, projectPath, selectedChapter, getSelectedVolumeChapterIndex, llmLongContextEnabled, resetContractDraftFromPreview]);
 
     const handleGenerateArcSummary = async () => {
         if (!selectedChapter || !projectPath) return;
@@ -1045,7 +1096,7 @@ export function Write() {
             previewChapIndex,
             selectedChapter.node.characters_involved || [],
             llmLongContextEnabled,
-            activeSkillIds
+            effectiveActiveSkillIds
         );
         if (!freshPreview) {
             showToast('上下文过期检查失败，请重新刷新上下文预览', 'error');
@@ -1195,7 +1246,7 @@ export function Write() {
                 temperature: 0.8,
                 maxTokens: normalizeMaxTokens(llmMaxTokens),
                 maxToolRounds: null,
-                skillIds: activeSkillIds.length > 0 ? activeSkillIds : null
+                skillIds: effectiveActiveSkillIds.length > 0 ? effectiveActiveSkillIds : null
             });
 
             if (result?.success && typeof result.data === 'string') {
@@ -1264,7 +1315,7 @@ export function Write() {
         const prompt = buildWritingUserPrompt(promptParts.baseInput);
         const systemPrompt = buildWritingSystemPrompt({
             contextPack: promptParts.promptContextPack,
-            activeSkillIds,
+            activeSkillIds: effectiveActiveSkillIds,
             availableSkills,
         });
 
@@ -1308,7 +1359,7 @@ export function Write() {
         });
         const systemPrompt = buildWritingSystemPrompt({
             contextPack: promptParts.promptContextPack,
-            activeSkillIds,
+            activeSkillIds: effectiveActiveSkillIds,
             availableSkills,
         });
 
@@ -2206,22 +2257,83 @@ export function Write() {
 
                                 <div className={`space-y-6 ${showDraftPanel ? '' : 'hidden'}`}>
                                 {/* 写作技能选择器 */}
-                                <div className="space-y-2">
-                                    <h4 className="font-bold text-foreground flex items-center">
-                                        <Brain className="w-3.5 h-3.5 mr-1.5 text-purple-400" />
-                                        写作技能
-                                    </h4>
+                                <div className="space-y-3">
+                                    <div className="flex items-center justify-between gap-3">
+                                        <h4 className="font-bold text-foreground flex items-center">
+                                            <Brain className="w-3.5 h-3.5 mr-1.5 text-purple-400" />
+                                            写作技能
+                                        </h4>
+                                        <button
+                                            type="button"
+                                            onClick={() => setWritingSkillInjectionEnabled(!writingSkillInjectionEnabled)}
+                                            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${writingSkillInjectionEnabled ? 'bg-primary' : 'bg-muted-foreground/30'}`}
+                                            title={writingSkillInjectionEnabled ? '关闭写作 skill 注入' : '启用写作 skill 注入'}
+                                        >
+                                            <span className={`inline-block h-4 w-4 rounded-full bg-white shadow transition ${writingSkillInjectionEnabled ? 'translate-x-6' : 'translate-x-1'}`} />
+                                        </button>
+                                    </div>
+                                    <div className="grid grid-cols-1 gap-2">
+                                        <label className="flex items-center justify-between rounded-lg border border-border/50 bg-muted/20 px-3 py-2">
+                                            <span className="text-xs text-foreground">本书独立风格 skill</span>
+                                            <input
+                                                type="checkbox"
+                                                checked={projectStyleSkillEnabled}
+                                                onChange={e => void toggleProjectStyleSkill(e.target.checked)}
+                                                className="accent-primary"
+                                            />
+                                        </label>
+                                        <label className="flex items-center justify-between rounded-lg border border-border/50 bg-muted/20 px-3 py-2">
+                                            <span className="text-xs text-foreground">保存后沉淀本章风格</span>
+                                            <input
+                                                type="checkbox"
+                                                checked={projectStyleSkillAutoUpdate}
+                                                onChange={e => setProjectStyleSkillAutoUpdate(e.target.checked)}
+                                                disabled={!projectStyleSkillEnabled}
+                                                className="accent-primary disabled:opacity-40"
+                                            />
+                                        </label>
+                                    </div>
+                                    <p className="text-[11px] text-muted-foreground leading-relaxed">
+                                        {writingSkillInjectionEnabled
+                                            ? '生成时会按 P1/P2/P3 优先级注入 skill；冲突时优先级更高的 skill 生效。'
+                                            : '当前已关闭 skill 注入，生成不会读取或查询写作技能。'}
+                                    </p>
                                     {activeSkillIds.length > 0 && (
                                         <div className="space-y-1">
-                                            {availableSkills.filter(s => activeSkillIds.includes(s.id)).map(skill => (
-                                                <div key={skill.id} className="flex items-center justify-between px-3 py-1.5 bg-purple-500/10 border border-purple-500/20 rounded-lg">
-                                                    <span className="text-xs font-medium text-purple-300">{skill.name}</span>
-                                                    <button
-                                                        onClick={() => setActiveSkillIds(activeSkillIds.filter(id => id !== skill.id))}
-                                                        className="text-muted-foreground hover:text-red-400 transition-colors"
-                                                    >
-                                                        <X className="w-3 h-3" />
-                                                    </button>
+                                            {activeSkills.map((skill, idx) => (
+                                                <div key={skill.id} className={`flex items-center justify-between gap-2 px-3 py-1.5 border rounded-lg ${idx === 0 ? 'bg-purple-500/15 border-purple-500/30' : 'bg-purple-500/10 border-purple-500/20'}`}>
+                                                    <div className="min-w-0">
+                                                        <div className="flex items-center gap-1">
+                                                            <span className="text-[10px] font-bold text-purple-300">P{idx + 1}</span>
+                                                            <span className="text-xs font-medium text-purple-300 truncate">{skill.name}</span>
+                                                        </div>
+                                                        <div className="text-[10px] text-muted-foreground truncate">{skill.description}</div>
+                                                    </div>
+                                                    <div className="flex items-center gap-1 shrink-0">
+                                                        <button
+                                                            onClick={() => moveActiveSkill(skill.id, -1)}
+                                                            disabled={idx === 0}
+                                                            className="p-1 text-muted-foreground hover:text-foreground disabled:opacity-30"
+                                                            title="提高优先级"
+                                                        >
+                                                            <ArrowUp className="w-3 h-3" />
+                                                        </button>
+                                                        <button
+                                                            onClick={() => moveActiveSkill(skill.id, 1)}
+                                                            disabled={idx === activeSkills.length - 1}
+                                                            className="p-1 text-muted-foreground hover:text-foreground disabled:opacity-30"
+                                                            title="降低优先级"
+                                                        >
+                                                            <ArrowDown className="w-3 h-3" />
+                                                        </button>
+                                                        <button
+                                                            onClick={() => setActiveSkillIds(activeSkillIds.filter(id => id !== skill.id))}
+                                                            className="p-1 text-muted-foreground hover:text-red-400 transition-colors"
+                                                            title="移除技能"
+                                                        >
+                                                            <X className="w-3 h-3" />
+                                                        </button>
+                                                    </div>
                                                 </div>
                                             ))}
                                         </div>
@@ -2235,7 +2347,7 @@ export function Write() {
                                                 + 选择技能...
                                             </button>
                                             {showSkillPicker && (
-                                                <div className="absolute left-0 top-6 z-10 w-64 bg-background border border-border/50 rounded-lg shadow-xl p-2 space-y-1">
+                                                <div className="absolute left-0 top-6 z-10 w-72 bg-background border border-border/50 rounded-lg shadow-xl p-2 space-y-1">
                                                     {availableSkills.filter(s => !activeSkillIds.includes(s.id)).map(skill => (
                                                         <button
                                                             key={skill.id}
@@ -2246,7 +2358,7 @@ export function Write() {
                                                             className="w-full text-left px-3 py-2 text-xs hover:bg-muted/50 rounded transition-colors"
                                                         >
                                                             <div className="font-medium">{skill.name}</div>
-                                                            <div className="text-muted-foreground truncate">{skill.description}</div>
+                                                            <div className="text-muted-foreground line-clamp-2">{skill.description}</div>
                                                         </button>
                                                     ))}
                                                     {availableSkills.filter(s => !activeSkillIds.includes(s.id)).length === 0 && (
