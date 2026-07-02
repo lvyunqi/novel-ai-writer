@@ -367,6 +367,21 @@ function firstMatch(text: string, patterns: RegExp[]): string {
     return '';
 }
 
+function splitMarkdownSection(text: string, headingPatterns: RegExp[]): string {
+    const lines = text.split(/\r?\n/);
+    const startIndex = lines.findIndex(line => headingPatterns.some(pattern => pattern.test(line)));
+    if (startIndex < 0) return '';
+
+    const sectionLines: string[] = [];
+    for (let i = startIndex + 1; i < lines.length; i++) {
+        const line = lines[i];
+        const trimmed = line.trim();
+        if (/^#{1,3}\s+/.test(trimmed) && sectionLines.some(Boolean)) break;
+        sectionLines.push(line);
+    }
+    return sectionLines.join('\n').trim();
+}
+
 function extractMarkdownSection(text: string, headingPatterns: RegExp[], maxLength = 900): string {
     const lines = text.split(/\r?\n/);
     const startIndex = lines.findIndex(line => headingPatterns.some(pattern => pattern.test(line)));
@@ -441,7 +456,7 @@ function ensureVolumeChapters(volume: ThemeVolume): ThemeVolume {
 }
 
 function extractMarkdownVolumes(text: string): ThemeVolume[] {
-    const volumeRegex = /^#{2,4}\s*(?:\*\*)?\s*(第[一二三四五六七八九十百零〇0-9]+卷[：:][^\n（(*]+)(?:[（(]([^）)]*)[）)])?.*$/gm;
+    const volumeRegex = /^#{2,4}\s*(?:[^\u4e00-\u9fa5A-Za-z0-9第]*)\s*(第[一二三四五六七八九十百零〇0-9]+卷[：:][^\n（(*]+)(?:[（(]([^）)]*)[）)])?.*$/gm;
     const matches = [...text.matchAll(volumeRegex)];
 
     return matches.map((match, index) => {
@@ -516,7 +531,72 @@ function termsToEntities(text: string, terms: string[], fallbackLabel: string): 
     }));
 }
 
+function parseMarkdownTables(sectionText: string): ThemeEntity[] {
+    const lines = sectionText.split(/\r?\n/);
+    const entities: ThemeEntity[] = [];
+
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('|') || !trimmed.endsWith('|')) continue;
+        if (/^\|\s*-+/.test(trimmed) || /角色|势力名|地点名|物品名|描述|作用|立场/.test(trimmed)) continue;
+
+        const cells = trimmed
+            .split('|')
+            .slice(1, -1)
+            .map(cell => cleanMarkdownInline(cell));
+        const [name, ...rest] = cells;
+        if (!name || name.length > 32) continue;
+        const description = rest.filter(Boolean).join('；');
+        entities.push({ name, description });
+    }
+
+    return dedupeEntities(entities);
+}
+
+function parseMarkdownNamedList(sectionText: string): ThemeEntity[] {
+    const entities: ThemeEntity[] = [];
+    const regex = /(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*)?([《「“]?[\u4e00-\u9fa5A-Za-z0-9·]{2,24}[》」”]?)(?:\*\*)?\s*[：:]\s*([^\n]+)/g;
+    let match;
+    while ((match = regex.exec(sectionText)) !== null) {
+        const name = cleanMarkdownInline(match[1]);
+        const description = compactText(match[2], 220);
+        if (!name || /^第[一二三四五六七八九十百零〇0-9]+卷/.test(name)) continue;
+        entities.push({ name, description });
+    }
+    return dedupeEntities(entities);
+}
+
+function dedupeEntities(items: ThemeEntity[]): ThemeEntity[] {
+    const seen = new Set<string>();
+    return items.filter(item => {
+        const key = item.name.trim();
+        if (!key || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+    });
+}
+
+function extractMarkdownEntitiesFromSection(
+    fullText: string,
+    headingPatterns: RegExp[],
+    fallbackTerms: ThemeEntity[] = []
+): ThemeEntity[] {
+    const sectionText = splitMarkdownSection(fullText, headingPatterns);
+    const parsed = [
+        ...parseMarkdownTables(sectionText),
+        ...parseMarkdownNamedList(sectionText),
+    ];
+    return dedupeEntities(parsed.length > 0 ? parsed : fallbackTerms).slice(0, 24);
+}
+
 function extractMarkdownCharacters(text: string): ThemeEntity[] {
+    const tableCharacters = parseMarkdownTables(splitMarkdownSection(text, [/主要出场人物/, /主要人物/, /角色/]))
+        .map((entity, index) => ({
+            ...entity,
+            role: index === 0 ? '主角' : '重要角色',
+        }));
+    if (tableCharacters.length > 0) return tableCharacters;
+
     const terms: string[] = [];
     const patterns = [
         /主角\s*([\u4e00-\u9fa5]{2,5})/g,
@@ -559,6 +639,8 @@ function buildMarkdownProjectTheme(fullText: string): ProjectThemeData | null {
     ].filter(Boolean).join('；');
 
     const coreConflict = extractMarkdownSection(fullText, [/核心冲突/], 1200);
+    const endingDirection = extractMarkdownSection(fullText, [/终局之战/, /结局方向/, /最终结局/], 700);
+    const protagonistArc = extractMarkdownSection(fullText, [/主角弧线/, /成长线/, /情感线/], 700);
     const folderName = firstMatch(fullText, [
         /(?:简写英文名|项目英文名|英文简写)[^\n`]*`([a-z0-9][a-z0-9-]{1,63})`/i,
         /(?:folder_name|folderName|short_name|项目英文名|英文名)[:：\s]+([a-z0-9][a-z0-9-]{1,63})/i,
@@ -580,40 +662,63 @@ function buildMarkdownProjectTheme(fullText: string): ProjectThemeData | null {
         genre,
         core_conflict: coreConflict || compactText(cleanedText, 700),
         plot_outline: normalizedVolumes.map(volume => `【${volume.title}】${volume.summary}`).join('\n\n'),
-        themes: [],
-        ending_direction: '',
-        protagonist_arc: '',
+        themes: [
+            ...collectQuotedTerms(fullText, ['道', '规则', '天道', '命运', '自由'], 8),
+            ...collectTermsBySuffix(fullText, ['自由', '规则', '天道', '命运', '传承'], 8),
+        ].filter((term, index, arr) => arr.indexOf(term) === index).slice(0, 8),
+        ending_direction: endingDirection,
+        protagonist_arc: protagonistArc,
         forbidden_moves: [],
         target_chapters: volumes.length > 0 ? volumeChapterTotal : totalChapters || volumeChapterTotal,
         volumes: normalizedVolumes,
         main_characters: extractMarkdownCharacters(fullText),
-        main_relationships: collectQuotedTerms(fullText, ['契约', '同心结'], 6)
-            .map(term => ({ name: term, description: describeTerm(fullText, term, '从初始化正文中识别出的关系设定，请在校对页补充细节。') })),
-        main_factions: termsToEntities(
+        main_relationships: extractMarkdownEntitiesFromSection(
             fullText,
-            [
-                ...collectTermsBySuffix(fullText, ['联盟', '商会', '军', '天庭', '枢密院', '世家', '豪门', '部', '族'], 10),
-                ...collectQuotedTerms(fullText, ['联盟', '商会', '军', '天庭', '枢密院', '世家', '豪门', '部', '族'], 10),
-            ].filter((term, index, arr) => arr.indexOf(term) === index).slice(0, 10),
-            '势力组织'
+            [/情感线/, /人物关系/, /主要关系/],
+            collectQuotedTerms(fullText, ['契约', '同心结', '孽缘'], 6)
+                .map(term => ({ name: term, description: describeTerm(fullText, term, '从初始化正文中识别出的关系设定，请在校对页补充细节。') }))
         ),
-        system_rules: termsToEntities(
+        main_factions: extractMarkdownEntitiesFromSection(
             fullText,
-            [
-                ...collectQuotedTerms(fullText, ['系统', '契约', '之瞳', '道', '令', '功', '术', '法门', '体系'], 10),
-                ...collectTermsBySuffix(fullText, ['系统', '契约', '之瞳', '道', '令', '功', '术', '法门', '体系'], 10),
-            ].filter((term, index, arr) => arr.indexOf(term) === index).slice(0, 10),
-            '力量体系'
+            [/主要势力组织/, /势力组织/, /主要势力/],
+            termsToEntities(
+                fullText,
+                [
+                    ...collectTermsBySuffix(fullText, ['学院', '宗', '门', '阁', '盟', '商会', '军', '天庭', '枢密院', '世家', '豪门', '部', '族'], 16),
+                    ...collectQuotedTerms(fullText, ['学院', '宗', '门', '阁', '盟', '商会', '军', '天庭', '枢密院', '世家', '豪门', '部', '族'], 16),
+                ].filter((term, index, arr) => arr.indexOf(term) === index).slice(0, 16),
+                '势力组织'
+            )
         ),
-        key_locations: termsToEntities(
+        system_rules: extractMarkdownEntitiesFromSection(
             fullText,
-            collectTermsBySuffix(fullText, ['山脉', '暗河', '古墟', '雪原', '寂灭海', '碑林', '玄境', '天外天', '大陆', '上界'], 10),
-            '地点'
+            [/力量体系/, /体系/, /核心规则/],
+            termsToEntities(
+                fullText,
+                [
+                    ...collectQuotedTerms(fullText, ['系统', '契约', '之瞳', '道', '令', '功', '术', '法门', '体系', '印记', '规则'], 16),
+                    ...collectTermsBySuffix(fullText, ['系统', '契约', '之瞳', '道', '令', '功', '术', '法门', '体系', '印记', '规则'], 16),
+                ].filter((term, index, arr) => arr.indexOf(term) === index).slice(0, 16),
+                '力量体系'
+            )
         ),
-        important_items: termsToEntities(
+        key_locations: extractMarkdownEntitiesFromSection(
             fullText,
-            collectTermsBySuffix(fullText, ['碑', '梭', '印记', '焰', '器', '道果'], 10),
-            '重要物品'
+            [/关键地点/, /主要地点/, /地点/],
+            termsToEntities(
+                fullText,
+                collectTermsBySuffix(fullText, ['村', '圣地', '塔', '领域', '阁', '山脉', '暗河', '古墟', '雪原', '寂灭海', '碑林', '玄境', '天外天', '大陆', '上界'], 16),
+                '地点'
+            )
+        ),
+        important_items: extractMarkdownEntitiesFromSection(
+            fullText,
+            [/重要物品/, /关键物品/, /物品/],
+            termsToEntities(
+                fullText,
+                collectTermsBySuffix(fullText, ['石', '丹', '书', '印', '锅', '碑', '梭', '印记', '焰', '器', '道果'], 16),
+                '重要物品'
+            )
         ),
         historical_events: termsToEntities(fullText, normalizedVolumes.map(volume => volume.title), '阶段事件'),
         worldview_elements: termsToEntities(
@@ -699,7 +804,7 @@ function parseProjectThemeFromText(fullText: string): ProjectThemeParseResult {
 }
 
 export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
-    const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, setProjectPath, setActivePanel } = useAppStore();
+    const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, setProjectPath, setBookTitle, setActivePanel } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
 
@@ -825,6 +930,7 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
             });
             if (res.success) {
                 setProjectPath(fullProjectPath);
+                setBookTitle(parsedData.title || folderName);
                 setActivePanel('dashboard');
                 onCancel(); // 清除向导内部状态，返回到正常面板
             } else {

@@ -33,6 +33,9 @@ export function ProjectManagement() {
                 const outlineRes = await invoke<any>('load_outline', { projectPath });
                 if (outlineRes.success && outlineRes.data && outlineRes.data !== 'null') {
                     const data = JSON.parse(outlineRes.data);
+                    if (typeof data.title === 'string' && data.title.trim()) {
+                        setBookTitle(data.title.trim());
+                    }
                     const volumes = data.volumes || [];
                     let chapCount = 0;
                     volumes.forEach((v: any) => {
@@ -43,7 +46,7 @@ export function ProjectManagement() {
             } catch { /* ignore */ }
         };
         loadMeta();
-    }, [projectPath]);
+    }, [projectPath, setBookTitle]);
 
     const handleLoadProject = async (path?: string) => {
         const targetPath = path || pathInput.trim();
@@ -60,9 +63,7 @@ export function ProjectManagement() {
             if (res.success) {
                 setProjectPath(targetPath);
                 addRecentProject(targetPath);
-                if (res.book_title) {
-                    setBookTitle(res.book_title);
-                }
+                setBookTitle(res.book_title || targetPath.split(/[/\\]/).pop() || null);
                 setActivePanel('dashboard');
             } else {
                 setErrorMsg(`加载失败: ${res.error}`);
