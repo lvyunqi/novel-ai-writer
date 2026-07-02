@@ -195,6 +195,7 @@ pub fn read_all_knowledge_entries(project_path: &str) -> Vec<KnowledgeEntryData>
         }
     }
 
+    flag_character_identity_conflicts(&mut all_entries);
     all_entries
 }
 
@@ -207,7 +208,7 @@ pub fn write_knowledge_entries(
     std::fs::create_dir_all(&kb_dir).map_err(|e| format!("创建知识库目录失败: {}", e))?;
 
     // 按类别分组
-    let normalized_entries: Vec<KnowledgeEntryData> = entries
+    let mut normalized_entries: Vec<KnowledgeEntryData> = entries
         .iter()
         .cloned()
         .map(|mut entry| {
@@ -215,6 +216,7 @@ pub fn write_knowledge_entries(
             entry
         })
         .collect();
+    flag_character_identity_conflicts(&mut normalized_entries);
     let mut by_category: HashMap<String, Vec<&KnowledgeEntryData>> = HashMap::new();
     for entry in &normalized_entries {
         by_category
@@ -379,6 +381,107 @@ fn collect_character_identity_keys(
         }
     }
     keys
+}
+
+fn character_identity_match_indices(
+    entries: &[KnowledgeEntryData],
+    name: &str,
+    attrs: &HashMap<String, serde_json::Value>,
+) -> Vec<usize> {
+    let incoming_keys = collect_character_identity_keys(name, attrs);
+    if incoming_keys.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matches = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.category == "character")
+        .filter(|(_, entry)| {
+            let entry_keys = collect_character_identity_keys(&entry.name, &entry.attributes);
+            !entry_keys.is_disjoint(&incoming_keys)
+        })
+        .map(|(idx, _)| idx)
+        .collect::<Vec<_>>();
+    matches.sort_unstable();
+    matches.dedup();
+    matches
+}
+
+fn character_conflict_refs(
+    entries: &[KnowledgeEntryData],
+    indices: &[usize],
+) -> Vec<serde_json::Value> {
+    indices
+        .iter()
+        .filter_map(|idx| entries.get(*idx))
+        .map(|entry| {
+            serde_json::json!({
+                "id": entry.id,
+                "name": entry.name,
+                "first_appearance": entry.first_appearance,
+                "aliases": entry.attributes.get("aliases").cloned().unwrap_or_else(|| serde_json::json!([])),
+            })
+        })
+        .collect()
+}
+
+fn mark_character_identity_conflict(
+    entry: &mut KnowledgeEntryData,
+    refs: &[serde_json::Value],
+    reason: &str,
+) {
+    entry.status = "conflicted".to_string();
+    entry.confidence = entry.confidence.min(0.5);
+    entry
+        .attributes
+        .insert("fact_status".to_string(), serde_json::json!("conflicted"));
+    entry
+        .attributes
+        .insert("conflict".to_string(), serde_json::json!(true));
+    entry
+        .attributes
+        .insert("conflict_reason".to_string(), serde_json::json!(reason));
+    entry
+        .attributes
+        .insert("conflict_with".to_string(), serde_json::json!(refs));
+    entry.attributes.insert(
+        "identity_review_required".to_string(),
+        serde_json::json!(true),
+    );
+}
+
+fn flag_character_identity_conflicts(entries: &mut [KnowledgeEntryData]) -> usize {
+    let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.category != "character" {
+            continue;
+        }
+        for key in collect_character_identity_keys(&entry.name, &entry.attributes) {
+            by_key.entry(key).or_default().push(idx);
+        }
+    }
+
+    let mut conflict_groups = 0;
+    for (key, mut indices) in by_key {
+        indices.sort_unstable();
+        indices.dedup();
+        if indices.len() <= 1 {
+            continue;
+        }
+        conflict_groups += 1;
+        let refs = character_conflict_refs(entries, &indices);
+        let reason = format!(
+            "角色身份键「{}」同时命中多个角色，系统已停止自动合并。",
+            key
+        );
+        for idx in indices {
+            if let Some(entry) = entries.get_mut(idx) {
+                mark_character_identity_conflict(entry, &refs, &reason);
+            }
+        }
+    }
+    conflict_groups
 }
 
 fn read_attr_string(attrs: &HashMap<String, serde_json::Value>, keys: &[&str]) -> Option<String> {
@@ -946,6 +1049,15 @@ pub fn find_entry_for_upsert(
     category: &str,
     attrs: &HashMap<String, serde_json::Value>,
 ) -> Option<usize> {
+    if category == "character" {
+        let matches = character_identity_match_indices(entries, name, attrs);
+        return if matches.len() == 1 {
+            matches.first().copied()
+        } else {
+            None
+        };
+    }
+
     if category == "relationship" {
         if let Some(key) = relationship_key_from_attrs(name, attrs) {
             return entries.iter().position(|entry| {
@@ -962,27 +1074,6 @@ pub fn find_entry_for_upsert(
 
     if let Some(idx) = find_entry_by_name_category(entries, name, category) {
         return Some(idx);
-    }
-    if category == "character" {
-        let incoming_keys = collect_character_identity_keys(name, attrs);
-        if !incoming_keys.is_empty() {
-            let mut matches = entries
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| entry.category == "character")
-                .filter(|(_, entry)| {
-                    let entry_keys =
-                        collect_character_identity_keys(&entry.name, &entry.attributes);
-                    !entry_keys.is_disjoint(&incoming_keys)
-                })
-                .map(|(idx, _)| idx)
-                .collect::<Vec<_>>();
-            matches.sort_unstable();
-            matches.dedup();
-            if matches.len() == 1 {
-                return matches.first().copied();
-            }
-        }
     }
     None
 }
@@ -2546,13 +2637,12 @@ pub async fn save_knowledge_entry(
     })
 }
 
-/// 一键清理知识库中的重复条目
-/// 按 (normalized_name, category) 分组，保留 attributes 最丰富的，合并其他条目的非空字段，删除多余条目
+/// 一键清理知识库中的重复条目。
+/// 关系等结构化实体可自动合并；角色只标记身份冲突，避免同名角色被误吞。
 #[tauri::command]
 pub async fn deduplicate_knowledge(project_path: String) -> Result<GenericResult, String> {
     let entries = read_all_knowledge_entries(&project_path);
 
-    // 按 (normalized_name, category) 分组，这样 "林尘与白离" / "林尘 - 白离" / "林尘 × 白离" 会归为一组
     let mut groups: HashMap<(String, String), Vec<KnowledgeEntryData>> = HashMap::new();
     for entry in entries {
         let identity_key = if entry.category == "relationship" {
@@ -2562,6 +2652,9 @@ pub async fn deduplicate_knowledge(project_path: String) -> Result<GenericResult
                 .and_then(|value| value.as_str())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| normalize_name(&entry.name))
+        } else if entry.category == "character" {
+            // 角色重名很常见，不能只按名称自动合并；后续统一标记冲突。
+            format!("character-entry:{}", entry.id)
         } else {
             normalize_name(&entry.name)
         };
@@ -2610,7 +2703,9 @@ pub async fn deduplicate_knowledge(project_path: String) -> Result<GenericResult
         deduplicated.push(keeper);
     }
 
-    if removed_count == 0 {
+    let conflict_group_count = flag_character_identity_conflicts(&mut deduplicated);
+
+    if removed_count == 0 && conflict_group_count == 0 {
         return Ok(GenericResult {
             success: true,
             data: Some("未发现重复条目，知识库已是干净状态".to_string()),
@@ -2620,12 +2715,27 @@ pub async fn deduplicate_knowledge(project_path: String) -> Result<GenericResult
 
     write_knowledge_entries(&project_path, &deduplicated)?;
 
-    let summary = format!(
-        "清理完成：合并了 {} 组重复条目，删除了 {} 个多余条目。\n合并的条目：{}",
-        merged_count,
-        removed_count,
-        merged_names.join("、")
-    );
+    let summary = if removed_count == 0 {
+        format!(
+            "清理完成：未自动合并角色同名/别名冲突，已标记 {} 组需要人工消歧的角色身份冲突。",
+            conflict_group_count
+        )
+    } else if conflict_group_count == 0 {
+        format!(
+            "清理完成：合并了 {} 组重复条目，删除了 {} 个多余条目。\n合并的条目：{}",
+            merged_count,
+            removed_count,
+            merged_names.join("、")
+        )
+    } else {
+        format!(
+            "清理完成：合并了 {} 组非角色重复条目，删除了 {} 个多余条目；另标记了 {} 组需要人工消歧的角色身份冲突。\n合并的条目：{}",
+            merged_count,
+            removed_count,
+            conflict_group_count,
+            merged_names.join("、")
+        )
+    };
 
     Ok(GenericResult {
         success: true,
@@ -2697,6 +2807,59 @@ mod tests {
             find_entry_for_upsert(&entries, "守闸人", "character", &incoming_attrs),
             Some(0)
         );
+    }
+
+    #[test]
+    fn character_upsert_refuses_ambiguous_same_name_matches() {
+        let mut first_attrs = HashMap::new();
+        normalize_knowledge_attributes("character", "林照", &mut first_attrs);
+        first_attrs.insert("role".to_string(), serde_json::json!("protagonist"));
+        let mut second_attrs = HashMap::new();
+        normalize_knowledge_attributes("character", "林照", &mut second_attrs);
+        second_attrs.insert("role".to_string(), serde_json::json!("antagonist"));
+        let entries = vec![
+            test_entry("character", "林照", first_attrs),
+            test_entry("character", "林照", second_attrs),
+        ];
+
+        let mut incoming_attrs = HashMap::new();
+        normalize_knowledge_attributes("character", "林照", &mut incoming_attrs);
+
+        assert_eq!(
+            find_entry_for_upsert(&entries, "林照", "character", &incoming_attrs),
+            None
+        );
+    }
+
+    #[test]
+    fn duplicate_character_identity_is_marked_conflicted_instead_of_merged() {
+        let mut first_attrs = HashMap::new();
+        normalize_knowledge_attributes("character", "林照", &mut first_attrs);
+        let mut second_attrs = HashMap::new();
+        normalize_knowledge_attributes("character", "林照", &mut second_attrs);
+        let mut entries = vec![
+            test_entry("character", "林照", first_attrs),
+            test_entry("character", "林照", second_attrs),
+        ];
+
+        let conflict_count = flag_character_identity_conflicts(&mut entries);
+
+        assert_eq!(conflict_count, 1);
+        assert!(entries.iter().all(|entry| entry.status == "conflicted"));
+        assert!(entries.iter().all(|entry| {
+            entry
+                .attributes
+                .get("identity_review_required")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false)
+        }));
+        assert!(entries.iter().all(|entry| {
+            entry
+                .attributes
+                .get("conflict_with")
+                .and_then(|value| value.as_array())
+                .is_some_and(|items| items.len() == 2)
+        }));
     }
 
     #[test]

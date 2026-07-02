@@ -11,8 +11,9 @@ use super::character_state::{
 };
 use super::common::GenericResult;
 use super::knowledge::{
-    apply_confirmed_governance, find_entry_by_name_category, normalize_knowledge_attributes,
-    read_all_knowledge_entries, write_knowledge_entries, KnowledgeEntryData,
+    apply_confirmed_governance, find_entry_by_name_category, find_entry_for_upsert,
+    normalize_knowledge_attributes, read_all_knowledge_entries, write_knowledge_entries,
+    KnowledgeEntryData,
 };
 use super::llm_shared::{
     build_chat_completion_body, build_http_client, emit_llm_debug_log, emit_llm_error,
@@ -1177,27 +1178,6 @@ fn main_timeline_name() -> &'static str {
     "主线时间轴"
 }
 
-fn find_alias_entry_index(
-    entries: &[KnowledgeEntryData],
-    candidate: &StateDeltaCandidate,
-) -> Option<usize> {
-    let candidate_key = normalize_key(&candidate.name);
-    if candidate_key.is_empty() {
-        return None;
-    }
-
-    entries.iter().position(|entry| {
-        entry.category == candidate.category
-            && collect_string_array(entry.attributes.get("aliases"))
-                .into_iter()
-                .chain(collect_string_array(entry.attributes.get("alias")))
-                .chain(collect_string_array(entry.attributes.get("nicknames")))
-                .chain(collect_string_array(entry.attributes.get("also_known_as")))
-                .chain(collect_string_array(entry.attributes.get("别名")))
-                .any(|alias| normalize_key(&alias) == candidate_key)
-    })
-}
-
 fn make_delta_source(candidate: &StateDeltaCandidate, now: &str) -> serde_json::Value {
     serde_json::json!({
         "chapter": candidate.source_chapter,
@@ -1297,8 +1277,7 @@ fn apply_candidate_to_entries(
         find_entry_by_name_category(entries, main_timeline_name(), "timeline")
             .or_else(|| find_entry_by_name_category(entries, &candidate.name, &candidate.category))
     } else {
-        find_entry_by_name_category(entries, &candidate.name, &candidate.category)
-            .or_else(|| find_alias_entry_index(entries, candidate))
+        find_entry_for_upsert(entries, &candidate.name, &candidate.category, &incoming)
     };
 
     if let Some(idx) = target_idx {

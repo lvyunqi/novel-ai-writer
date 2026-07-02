@@ -38,6 +38,12 @@ const categories = [
 const categoryLabelMap: Record<string, string> = {};
 categories.forEach(c => { categoryLabelMap[c.id] = c.label; });
 
+const knowledgeStatusLabel: Record<string, string> = {
+    confirmed: '已确认',
+    candidate: '候选',
+    conflicted: '冲突',
+};
+
 // ======================== 结构化表单类型 ========================
 
 interface CharacterForm {
@@ -1001,9 +1007,20 @@ export function KnowledgeBase() {
                                 >
                                     <div className="flex justify-between items-start mb-3">
                                         <h3 className="text-xl font-bold">{item.name}</h3>
-                                        <span className="text-xs px-2.5 py-1 rounded-full bg-primary/10 text-primary border border-primary/20">
-                                            {categoryLabelMap[item.category] || item.category}
-                                        </span>
+                                        <div className="flex gap-1.5 flex-wrap justify-end">
+                                            <span className="text-xs px-2.5 py-1 rounded-full bg-primary/10 text-primary border border-primary/20">
+                                                {categoryLabelMap[item.category] || item.category}
+                                            </span>
+                                            {item.status && item.status !== 'confirmed' && (
+                                                <span className={`text-xs px-2.5 py-1 rounded-full border ${
+                                                    item.status === 'conflicted'
+                                                        ? 'bg-red-500/10 text-red-400 border-red-500/20'
+                                                        : 'bg-amber-500/10 text-amber-400 border-amber-500/20'
+                                                }`}>
+                                                    {knowledgeStatusLabel[item.status] || item.status}
+                                                </span>
+                                            )}
+                                        </div>
                                     </div>
                                     {meta && <p className="text-xs text-primary/80 mb-2">{meta}</p>}
                                     <p className="text-muted-foreground text-sm line-clamp-3 leading-relaxed">

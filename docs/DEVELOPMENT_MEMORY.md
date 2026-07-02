@@ -13,19 +13,25 @@
 - Model debug mode is implemented for common LLM request paths, with in-memory frontend logs and backend request/response/error/stream-complete events that omit API keys and include stream finish reasons.
 - P6 knowledge identity normalization is implemented: character entries persist `aliases`/`canonical_key`, upserts can merge by unique alias, relationship entries persist `relationship_key` by participant pair/direction, and knowledge-base cards show aliases.
 - P6 plot/timeline governance is implemented: plot threads normalize to a six-state state machine with clue/status history, and timeline events carry `event_order`, `story_time`, `chapter_order`, and stable sort keys.
+- P6 character identity conflict handling is implemented: same-name/alias character collisions are marked `conflicted` for review instead of being auto-merged by normalized name.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added P6 conflict-aware character identity handling: character upsert now refuses ambiguous same-name/alias matches, read/write normalization flags duplicate identities as conflicted, dedup no longer auto-merges characters by name, StateDelta uses the same safe upsert path, and Knowledge Base cards show candidate/conflict badges.
 - Added P6 plot-thread state machine and timeline ordering: knowledge read/write normalization migrates old entries, chapter extraction records status history and sorted timeline events, StateDelta accepts the expanded status changes, tools/schema/UI expose the new statuses and event order fields.
 - Added P6 character alias and relationship identity normalization: manual CRUD, outline refinement, project initialization, chapter extraction, read/write sync, and dedup paths now normalize identity fields; relationships no longer use current relationship type as entity identity.
 - Added P6 knowledge conflict reporting: conflicted knowledge entries now surface as `knowledge_conflicts`, create blocking `context_gaps`, and display in the writing page context preview.
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
-- Added P5 Stage 5 skill KB indexes: generated indexes now group entries by scene, emotion target, narrative function, and character relationship; retrieval scores execution instructions and index hits; the Skills page can filter KB entries by generated execution indexes.
 
 ## Next Step
-- Continue P6 by making same-name character dedup/upsert conflict-aware instead of blindly merging by normalized name.
+- Continue P6 by separating volatile character state fields (ability, location, possessions) from static character profile writes.
 
 ## Verification Baseline
+- `cargo test knowledge::tests` passed for P6 conflict-aware character identity handling: 8 tests.
+- `cargo test state_delta` passed after routing StateDelta through safe knowledge upsert: 14 tests.
+- `cargo check` passed for P6 character identity conflicts with only the existing `UnifiedBatchResult` dead_code warning.
+- `npm run build` passed for P6 Knowledge Base status badges with the existing large Vite chunk warning.
+- `git diff --check` passed for P6 character identity conflicts with only Windows LF-to-CRLF warnings.
 - `cargo test knowledge::tests` passed for P6 plot/timeline governance and identity normalization: 6 tests.
 - `cargo test state_delta` passed after expanded plot-thread change types and normalization: 14 tests.
 - `cargo check` passed for P6 plot/timeline governance with only the existing `UnifiedBatchResult` dead_code warning.
