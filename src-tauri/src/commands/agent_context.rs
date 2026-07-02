@@ -1030,6 +1030,66 @@ mod tests {
         assert_ne!(first, different);
     }
 
+    #[test]
+    fn chapter_contract_matches_by_index_when_title_is_missing() {
+        let outline = OutlineData {
+            title: "测试书".to_string(),
+            total_target_chapters: 3,
+            volumes: vec![OutlineNodeData {
+                id: "vol-1".to_string(),
+                level: 1,
+                title: "第一卷 烟雨".to_string(),
+                summary: "卷一主线".to_string(),
+                status: "in_progress".to_string(),
+                key_events: Vec::new(),
+                characters_involved: Vec::new(),
+                custom_requirements: String::new(),
+                children: vec![
+                    OutlineNodeData {
+                        id: "ch-1".to_string(),
+                        level: 2,
+                        title: "第一章 雨夜".to_string(),
+                        summary: "林照抵达城北水闸。".to_string(),
+                        status: "completed".to_string(),
+                        key_events: vec!["林照抵达水闸".to_string()],
+                        characters_involved: vec!["林照".to_string()],
+                        custom_requirements: String::new(),
+                        children: Vec::new(),
+                    },
+                    OutlineNodeData {
+                        id: "ch-2".to_string(),
+                        level: 2,
+                        title: "第二章 换防".to_string(),
+                        summary: "沈砚发现守卫已经换防。".to_string(),
+                        status: "not_started".to_string(),
+                        key_events: vec!["沈砚确认换防".to_string()],
+                        characters_involved: vec!["沈砚".to_string()],
+                        custom_requirements: "保持紧张节奏".to_string(),
+                        children: Vec::new(),
+                    },
+                ],
+            }],
+        };
+        let request = ChapterContextRequest {
+            volume_title: Some("第一卷".to_string()),
+            chapter_title: Some("导出文件名不等于章节标题".to_string()),
+            chapter_index: Some(2),
+            ..Default::default()
+        };
+        let mut gaps = Vec::new();
+
+        let contract = build_chapter_contract(Some(&outline), &request, "第一卷_烟雨", &mut gaps);
+
+        assert_eq!(contract["outline_status"]["matched"], json!(true));
+        assert_eq!(contract["outline_status"]["chapter_title"], json!("第二章 换防"));
+        assert_eq!(contract["required_beats"][0], json!("沈砚确认换防"));
+        assert!(contract["emotional_target"]
+            .as_str()
+            .unwrap_or("")
+            .contains("紧张"));
+        assert!(gaps.is_empty());
+    }
+
     #[tokio::test]
     async fn context_pack_v2_keeps_legacy_fields_and_reports_gaps() {
         let dir = temp_project_dir();

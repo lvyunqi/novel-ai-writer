@@ -1079,4 +1079,35 @@ mod tests {
             acquire_chapter_generation_lock(&project_path, Some("第一卷"), Some("第二章"), Some(2));
         assert!(second.is_ok());
     }
+
+    #[tokio::test]
+    async fn effective_context_pack_prefers_confirmed_contract_payload() {
+        let project_path = format!("C:/tmp/novel-ai-writer-context-{}", Uuid::new_v4());
+        let defaults = ChapterContextRequest {
+            volume_title: Some("第一卷".to_string()),
+            chapter_title: Some("第一章".to_string()),
+            chapter_index: Some(1),
+            max_previous_chapters: 1,
+            include_summaries: true,
+            long_context: false,
+            involved_characters: Vec::new(),
+        };
+        let confirmed = serde_json::json!({
+            "context_pack_version": 2,
+            "schema": "novel_ai_writer.context_pack.v2",
+            "chapter_contract": {
+                "scene_function": "用户确认后的本章目标",
+                "required_beats": ["用户确认事件"]
+            },
+            "budget": { "hash": "confirmed-hash" }
+        })
+        .to_string();
+
+        let pack =
+            prepare_effective_context_pack(&project_path, &defaults, Some(&confirmed)).await;
+
+        assert_eq!(pack, confirmed);
+        assert!(pack.contains("用户确认后的本章目标"));
+        assert!(!pack.contains("outline_missing"));
+    }
 }

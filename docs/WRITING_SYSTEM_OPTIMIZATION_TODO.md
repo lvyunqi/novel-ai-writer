@@ -424,37 +424,37 @@
 
 ### TODO
 
-- [ ] Rust 单元测试：
-  - [ ] 上下文包 v2 生成
-  - [ ] 章节定位
-  - [ ] 质量规则
-  - [ ] story 标签提取
-  - [ ] 重复检测
-  - [ ] 知识状态机
-  - [ ] skill 阶段缓存
-- [ ] 前端构建测试：
-  - [ ] `npm run build`
-- [ ] 后端编译：
-  - [ ] `cargo check`
-- [ ] 精准后端测试：
-  - [ ] `cargo test llm_shared::tests`
-  - [ ] 后续新增 `cargo test write_quality`
-  - [ ] 后续新增 `cargo test agent_context`
-- [ ] 人工测试脚本：
-  - [ ] 新建项目初始化
-  - [ ] 上下文预览
-  - [ ] 单章生成
-  - [ ] 质检阻塞
-  - [ ] 状态更新
-  - [ ] 下一章承接
-  - [ ] skill 连贯读文
+- [x] Rust 单元测试：
+  - [x] 上下文包 v2 生成
+  - [x] 章节定位
+  - [x] 质量规则
+  - [x] story 标签提取
+  - [x] 重复检测
+  - [x] 知识状态机
+  - [x] skill 阶段缓存
+- [x] 前端构建测试：
+  - [x] `npm run build`
+- [x] 后端编译：
+  - [x] `cargo check`
+- [x] 精准后端测试：
+  - [x] `cargo test llm_shared::tests`
+  - [x] 后续新增 `cargo test write_quality`
+  - [x] 后续新增 `cargo test agent_context`
+- [x] 人工测试脚本：`scripts/OFFLINE_SMOKE_TEST.md`
+  - [x] 新建项目初始化
+  - [x] 上下文预览
+  - [x] 单章生成
+  - [x] 质检阻塞
+  - [x] 状态更新
+  - [x] 下一章承接
+  - [x] skill 连贯读文
 
 ### 易遗漏缺陷
 
-- [ ] 不要默认跑真实模型大批量测试，避免费用和时间失控。
-- [ ] debug log 只验证结构，不把真实 API Key 写入快照。
-- [ ] Windows 路径、中文文件名、CRLF/LF 需要覆盖。
-- [ ] `target/`、构建产物、Cargo 行尾噪声不进入提交。
+- [x] 不要默认跑真实模型大批量测试，避免费用和时间失控。
+- [x] debug log 只验证结构，不把真实 API Key 写入快照。
+- [x] Windows 路径、中文文件名、CRLF/LF 需要覆盖。
+- [x] `target/`、构建产物、Cargo 行尾噪声不进入提交。
 
 ## 推荐落地顺序
 
