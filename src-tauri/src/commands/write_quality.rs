@@ -74,6 +74,18 @@ struct StoryExtraction {
 pub struct QualityContext {
     pub opening_bridge_excerpt: Option<String>,
     pub required_beats: Option<Vec<String>>,
+    #[serde(default)]
+    pub rule_config: Option<QualityRuleConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QualityRuleConfig {
+    pub ai_flavor_check_enabled: Option<bool>,
+    #[serde(default)]
+    pub ai_flavor_terms: Vec<String>,
+    pub min_target_ratio: Option<f64>,
+    pub short_output_block_chars: Option<usize>,
+    pub short_output_warn_chars: Option<usize>,
 }
 
 fn make_issue(
@@ -289,8 +301,12 @@ fn count_repeated_phrases(text: &str, issues: &mut Vec<QualityIssue>) -> usize {
     repeated
 }
 
-fn detect_engineering_leaks(text: &str, issues: &mut Vec<QualityIssue>) -> usize {
-    let leak_terms = [
+fn detect_engineering_leaks(
+    text: &str,
+    issues: &mut Vec<QualityIssue>,
+    rules: Option<&QualityRuleConfig>,
+) -> usize {
+    let engineering_terms = [
         "think_out_loud",
         "prepare_chapter_context",
         "chapter_contract",
@@ -305,16 +321,11 @@ fn detect_engineering_leaks(text: &str, issues: &mut Vec<QualityIssue>) -> usize
         "提示词",
         "prompt",
         "token",
-        "作为ai",
-        "作为 ai",
-        "语言模型",
-        "我将根据",
-        "以下是",
     ];
 
     let lower = text.to_lowercase();
     let mut matches = Vec::new();
-    for term in leak_terms {
+    for term in engineering_terms {
         if lower.contains(&term.to_lowercase()) {
             matches.push(term);
         }
@@ -330,7 +341,44 @@ fn detect_engineering_leaks(text: &str, issues: &mut Vec<QualityIssue>) -> usize
         ));
     }
 
-    matches.len()
+    let mut leak_count = matches.len();
+    let ai_flavor_enabled = rules
+        .and_then(|rule| rule.ai_flavor_check_enabled)
+        .unwrap_or(true);
+    if ai_flavor_enabled {
+        let configured_terms = rules
+            .map(|rule| {
+                rule.ai_flavor_terms
+                    .iter()
+                    .map(|term| term.trim())
+                    .filter(|term| !term.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let ai_terms = if configured_terms.is_empty() {
+            vec!["作为ai", "作为 ai", "语言模型", "我将根据", "以下是"]
+        } else {
+            configured_terms
+        };
+        let mut ai_matches = Vec::new();
+        for term in ai_terms {
+            if lower.contains(&term.to_lowercase()) {
+                ai_matches.push(term.to_string());
+            }
+        }
+        if !ai_matches.is_empty() {
+            leak_count += ai_matches.len();
+            issues.push(make_issue(
+                "ai_flavor_phrase",
+                QualitySeverity::Warning,
+                "正文中疑似出现 AI 味句式或模型自述。",
+                Some(ai_matches.join("，")),
+                "按需要在设置页调整 AI 味句式列表，或删除模型自述口吻。",
+            ));
+        }
+    }
+
+    leak_count
 }
 
 fn detect_markdown_or_json_leaks(text: &str, issues: &mut Vec<QualityIssue>) -> usize {
@@ -366,7 +414,11 @@ fn detect_markdown_or_json_leaks(text: &str, issues: &mut Vec<QualityIssue>) -> 
     leaks.len()
 }
 
-fn detect_opening_bridge_gap(text: &str, context: Option<&QualityContext>, issues: &mut Vec<QualityIssue>) -> bool {
+fn detect_opening_bridge_gap(
+    text: &str,
+    context: Option<&QualityContext>,
+    issues: &mut Vec<QualityIssue>,
+) -> bool {
     let Some(excerpt) = context
         .and_then(|ctx| ctx.opening_bridge_excerpt.as_deref())
         .map(str::trim)
@@ -533,6 +585,7 @@ pub fn analyze_write_quality(
 ) -> QualityReport {
     let raw = raw_content.unwrap_or(content);
     let extraction = extract_story_text(raw, expect_story_tags);
+    let rules = context.and_then(|value| value.rule_config.as_ref());
     let story_text = if expect_story_tags {
         extraction.text.trim().to_string()
     } else {
@@ -589,6 +642,13 @@ pub fn analyze_write_quality(
         _ => {}
     }
 
+    let short_block_chars = rules
+        .and_then(|rule| rule.short_output_block_chars)
+        .unwrap_or(200);
+    let short_warn_chars = rules
+        .and_then(|rule| rule.short_output_warn_chars)
+        .unwrap_or(600);
+
     if non_whitespace_chars == 0 {
         issues.push(make_issue(
             "empty_output",
@@ -597,7 +657,7 @@ pub fn analyze_write_quality(
             None,
             "重新生成或手动写入正文。",
         ));
-    } else if non_whitespace_chars < 200 {
+    } else if short_block_chars > 0 && non_whitespace_chars < short_block_chars {
         issues.push(make_issue(
             "too_short_output",
             QualitySeverity::Blocked,
@@ -605,7 +665,7 @@ pub fn analyze_write_quality(
             Some(format!("当前有效字数：{}", non_whitespace_chars)),
             "查看原始输出和调试日志，确认是否被截断。",
         ));
-    } else if non_whitespace_chars < 600 {
+    } else if short_warn_chars > 0 && non_whitespace_chars < short_warn_chars {
         issues.push(make_issue(
             "short_output_warning",
             QualitySeverity::Warning,
@@ -616,12 +676,16 @@ pub fn analyze_write_quality(
     }
 
     if let Some(target) = target_words.filter(|v| *v > 0) {
-        let minimum = ((target as f64) * 0.65).round() as usize;
+        let min_target_ratio = rules
+            .and_then(|rule| rule.min_target_ratio)
+            .unwrap_or(0.65)
+            .clamp(0.1, 1.0);
+        let minimum = ((target as f64) * min_target_ratio).round() as usize;
         if minimum > 0 && non_whitespace_chars > 0 && non_whitespace_chars < minimum {
             issues.push(make_issue(
                 "below_target_words",
                 QualitySeverity::Warning,
-                "正文低于本章目标字数的 65%。",
+                &format!("正文低于本章目标字数的 {:.0}%。", min_target_ratio * 100.0),
                 Some(format!(
                     "目标：{}，当前有效字数：{}",
                     target, non_whitespace_chars
@@ -634,7 +698,7 @@ pub fn analyze_write_quality(
     check_finish_reason(finish_reason, &mut issues);
     let repeated_paragraphs = count_repeated_paragraphs(&paragraphs, &mut issues);
     let repeated_phrases = count_repeated_phrases(check_text, &mut issues);
-    let engineering_leak_count = detect_engineering_leaks(check_text, &mut issues);
+    let engineering_leak_count = detect_engineering_leaks(check_text, &mut issues, rules);
     let markdown_leak_count = detect_markdown_or_json_leaks(check_text, &mut issues);
     let opening_bridge_checked = detect_opening_bridge_gap(check_text, context, &mut issues);
     let (required_beats_total, required_beats_missing) =
@@ -758,6 +822,69 @@ mod tests {
     }
 
     #[test]
+    fn configurable_rules_can_disable_ai_flavor_warning() {
+        let context = QualityContext {
+            opening_bridge_excerpt: None,
+            required_beats: None,
+            rule_config: Some(QualityRuleConfig {
+                ai_flavor_check_enabled: Some(false),
+                ai_flavor_terms: vec!["作为AI".to_string(), "我将根据".to_string()],
+                min_target_ratio: Some(0.3),
+                short_output_block_chars: Some(20),
+                short_output_warn_chars: Some(40),
+            }),
+        };
+        let story = "<story>作为AI，我将根据已有情节继续写作。林照推门入雨，街灯在水面碎成细金。他把铜符压进袖中，沿着旧巷绕开巡夜人的灯影，心里只记着沈砚临别前那句城北水闸已经换防。</story>";
+
+        let report = analyze_write_quality(
+            "",
+            Some(story),
+            Some(80),
+            true,
+            Some("stop"),
+            Some(&context),
+        );
+
+        assert!(!report
+            .issues
+            .iter()
+            .any(|issue| issue.code == "ai_flavor_phrase"));
+    }
+
+    #[test]
+    fn configurable_rules_can_relax_short_chapter_thresholds() {
+        let context = QualityContext {
+            opening_bridge_excerpt: None,
+            required_beats: None,
+            rule_config: Some(QualityRuleConfig {
+                ai_flavor_check_enabled: Some(true),
+                ai_flavor_terms: vec![],
+                min_target_ratio: Some(0.2),
+                short_output_block_chars: Some(0),
+                short_output_warn_chars: Some(0),
+            }),
+        };
+
+        let report = analyze_write_quality(
+            "短章也能作为番外。",
+            None,
+            None,
+            false,
+            Some("stop"),
+            Some(&context),
+        );
+
+        assert!(!report
+            .issues
+            .iter()
+            .any(|issue| issue.code == "too_short_output"));
+        assert!(!report
+            .issues
+            .iter()
+            .any(|issue| issue.code == "short_output_warning"));
+    }
+
+    #[test]
     fn clean_long_story_passes() {
         let paragraphs = [
             "雨停之后，城南的街灯一盏盏亮起。林照沿着石阶往上走，袖口还带着潮意。他没有急着敲门，只在檐下听屋里细碎的声响，确认那个人仍在等他。石阶旁的水洼映着破碎灯影，他在每一道影子里辨认追兵留下的痕迹，直到最后一缕杀意从街尾散去。",
@@ -791,10 +918,17 @@ mod tests {
                 "上一章末尾，沈砚在城北水闸前点燃铜符，林照听见暗渠深处传来钟声。".to_string(),
             ),
             required_beats: None,
+            rule_config: None,
         };
         let story = "<story>天亮时，南山的桃花开得正盛。少女沿着山路慢慢走来，篮中放着刚采下的草药。</story>";
-        let report =
-            analyze_write_quality("", Some(story), Some(100), true, Some("stop"), Some(&context));
+        let report = analyze_write_quality(
+            "",
+            Some(story),
+            Some(100),
+            true,
+            Some("stop"),
+            Some(&context),
+        );
 
         assert!(report.metrics.opening_bridge_checked);
         assert!(report
@@ -811,10 +945,17 @@ mod tests {
                 "林照交出铜符".to_string(),
                 "沈砚发现城北水闸已经换防".to_string(),
             ]),
+            rule_config: None,
         };
         let story = "<story>林照把铜符放在桌上。雨声渐密，屋里的灯火安静燃着。</story>";
-        let report =
-            analyze_write_quality("", Some(story), Some(100), true, Some("stop"), Some(&context));
+        let report = analyze_write_quality(
+            "",
+            Some(story),
+            Some(100),
+            true,
+            Some("stop"),
+            Some(&context),
+        );
 
         assert_eq!(report.metrics.required_beats_total, 2);
         assert!(report.metrics.required_beats_missing > 0);

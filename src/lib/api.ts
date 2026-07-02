@@ -138,6 +138,15 @@ export interface QualityReport {
 export interface QualityContext {
     opening_bridge_excerpt?: string;
     required_beats?: string[];
+    rule_config?: QualityRuleConfig;
+}
+
+export interface QualityRuleConfig {
+    ai_flavor_check_enabled?: boolean;
+    ai_flavor_terms?: string[];
+    min_target_ratio?: number;
+    short_output_block_chars?: number;
+    short_output_warn_chars?: number;
 }
 
 export interface StateDeltaCandidate {

@@ -52,6 +52,27 @@ export interface LlmDebugLog {
     detail?: unknown
 }
 
+export interface QualityRuleConfig {
+    /** 是否检查 AI 味/模型自述句式 */
+    aiFlavorCheckEnabled: boolean
+    /** AI 味/模型自述句式，逗号或换行分隔 */
+    aiFlavorTerms: string
+    /** 低于目标字数多少比例时提示 */
+    minTargetRatio: number
+    /** 低于多少有效字数直接阻断 */
+    shortOutputBlockChars: number
+    /** 低于多少有效字数提示偏短 */
+    shortOutputWarnChars: number
+}
+
+export const DEFAULT_QUALITY_RULE_CONFIG: QualityRuleConfig = {
+    aiFlavorCheckEnabled: true,
+    aiFlavorTerms: '作为AI\n作为 ai\n语言模型\n我将根据\n以下是',
+    minTargetRatio: 0.65,
+    shortOutputBlockChars: 200,
+    shortOutputWarnChars: 600,
+}
+
 interface AppState {
     /** 当前加载的小说项目路径 */
     projectPath: string | null
@@ -87,6 +108,8 @@ interface AppState {
     llmMaxTokens: number
     /** 最近的模型请求调试日志，仅保存在内存中 */
     llmDebugLogs: LlmDebugLog[]
+    /** 写作质检规则配置 */
+    qualityRuleConfig: QualityRuleConfig
 
     /** 最近打开的项目路径列表 (最多5个) */
     recentProjects: string[]
@@ -116,6 +139,7 @@ interface AppState {
     setLlmMaxTokens: (tokens: number) => void
     addLlmDebugLog: (log: LlmDebugLog) => void
     clearLlmDebugLogs: () => void
+    setQualityRuleConfig: (config: Partial<QualityRuleConfig>) => void
     addRecentProject: (path: string) => void
     setActiveSkillIds: (ids: string[]) => void
 }
@@ -144,6 +168,7 @@ export const useAppStore = create<AppState>()(
             llmLongContextEnabled: false,
             llmMaxTokens: DEFAULT_LLM_MAX_TOKENS,
             llmDebugLogs: [],
+            qualityRuleConfig: DEFAULT_QUALITY_RULE_CONFIG,
 
             recentProjects: [],
             pendingChapterId: null,
@@ -169,6 +194,13 @@ export const useAppStore = create<AppState>()(
                 llmDebugLogs: [log, ...state.llmDebugLogs].slice(0, 80)
             })),
             clearLlmDebugLogs: () => set({ llmDebugLogs: [] }),
+            setQualityRuleConfig: (config) => set((state) => ({
+                qualityRuleConfig: {
+                    ...DEFAULT_QUALITY_RULE_CONFIG,
+                    ...state.qualityRuleConfig,
+                    ...config,
+                }
+            })),
             setActiveSkillIds: (ids) => set({ activeSkillIds: ids }),
             addRecentProject: (path) => set((state) => {
                 const filtered = state.recentProjects.filter(p => p !== path)
@@ -193,6 +225,10 @@ export const useAppStore = create<AppState>()(
                 llmDebugEnabled: state.llmDebugEnabled,
                 llmLongContextEnabled: state.llmLongContextEnabled,
                 llmMaxTokens: normalizeMaxTokens(state.llmMaxTokens),
+                qualityRuleConfig: {
+                    ...DEFAULT_QUALITY_RULE_CONFIG,
+                    ...state.qualityRuleConfig,
+                },
                 recentProjects: state.recentProjects,
                 activeSkillIds: state.activeSkillIds,
             }),

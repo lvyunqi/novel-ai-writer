@@ -29,7 +29,7 @@ interface OutlineData {
 }
 
 export function Write() {
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds, addLlmDebugLog } = useAppStore();
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, qualityRuleConfig, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds, addLlmDebugLog } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
 
@@ -113,19 +113,28 @@ export function Write() {
     }, [contextPreview]);
 
     const getQualityContext = useCallback((): QualityContext | undefined => {
-        if (!contextPreview) return undefined;
-        const bridge = contextPreview.opening_bridge?.available
+        const aiFlavorTerms = qualityRuleConfig.aiFlavorTerms
+            .split(/[\n,，]/)
+            .map(term => term.trim())
+            .filter(Boolean);
+        const bridge = contextPreview?.opening_bridge?.available
             ? contextPreview.opening_bridge.previous_tail_excerpt
             : undefined;
-        const beats = (contextPreview.chapter_contract?.required_beats || [])
+        const beats = (contextPreview?.chapter_contract?.required_beats || [])
             .map(beat => String(beat).trim())
             .filter(Boolean);
-        if (!bridge && beats.length === 0) return undefined;
         return {
             opening_bridge_excerpt: bridge,
             required_beats: beats.length > 0 ? beats : undefined,
+            rule_config: {
+                ai_flavor_check_enabled: qualityRuleConfig.aiFlavorCheckEnabled,
+                ai_flavor_terms: aiFlavorTerms,
+                min_target_ratio: qualityRuleConfig.minTargetRatio,
+                short_output_block_chars: qualityRuleConfig.shortOutputBlockChars,
+                short_output_warn_chars: qualityRuleConfig.shortOutputWarnChars,
+            },
         };
-    }, [contextPreview]);
+    }, [contextPreview, qualityRuleConfig]);
 
     const buildQualityDebugPayload = useCallback((report: QualityReport) => ({
         chapter: selectedChapter ? {

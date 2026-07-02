@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { fetchModels } from '../lib/api';
-import { RefreshCw, Moon, Sun, CheckCircle2, Eye, EyeOff, Wifi, WifiOff, Loader2, Bug, Trash2, Copy, Maximize2 } from 'lucide-react';
+import { RefreshCw, Moon, Sun, CheckCircle2, Eye, EyeOff, Wifi, WifiOff, Loader2, Bug, Trash2, Copy, Maximize2, ShieldCheck } from 'lucide-react';
 import { useAppStore } from '../store';
 import { cn } from '../lib/utils';
 import { showToast } from '../components/ui/ToastContainer';
@@ -24,6 +24,7 @@ export function Settings() {
         llmLongContextEnabled, setLlmLongContextEnabled,
         llmMaxTokens, setLlmMaxTokens,
         llmDebugLogs, clearLlmDebugLogs,
+        qualityRuleConfig, setQualityRuleConfig,
     } = useAppStore();
 
     // 本地编辑态
@@ -36,6 +37,11 @@ export function Settings() {
     const [debugEnabled, setDebugEnabled] = useState(llmDebugEnabled);
     const [longContextEnabled, setLongContextEnabled] = useState(llmLongContextEnabled);
     const [maxTokens, setMaxTokens] = useState(String(normalizeMaxTokens(llmMaxTokens)));
+    const [aiFlavorCheckEnabled, setAiFlavorCheckEnabled] = useState(qualityRuleConfig.aiFlavorCheckEnabled);
+    const [aiFlavorTerms, setAiFlavorTerms] = useState(qualityRuleConfig.aiFlavorTerms);
+    const [minTargetRatio, setMinTargetRatio] = useState(String(Math.round(qualityRuleConfig.minTargetRatio * 100)));
+    const [shortOutputBlockChars, setShortOutputBlockChars] = useState(String(qualityRuleConfig.shortOutputBlockChars));
+    const [shortOutputWarnChars, setShortOutputWarnChars] = useState(String(qualityRuleConfig.shortOutputWarnChars));
     const [loading, setLoading] = useState(false);
     const [models, setModels] = useState<string[]>([]);
     const [showKey, setShowKey] = useState(false);
@@ -58,7 +64,12 @@ export function Settings() {
         setDebugEnabled(llmDebugEnabled);
         setLongContextEnabled(llmLongContextEnabled);
         setMaxTokens(String(normalizeMaxTokens(llmMaxTokens)));
-    }, [llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens]);
+        setAiFlavorCheckEnabled(qualityRuleConfig.aiFlavorCheckEnabled);
+        setAiFlavorTerms(qualityRuleConfig.aiFlavorTerms);
+        setMinTargetRatio(String(Math.round(qualityRuleConfig.minTargetRatio * 100)));
+        setShortOutputBlockChars(String(qualityRuleConfig.shortOutputBlockChars));
+        setShortOutputWarnChars(String(qualityRuleConfig.shortOutputWarnChars));
+    }, [llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, qualityRuleConfig]);
 
     // 自动保存：每次本地编辑态变化后 1.5 秒自动同步到 store
     const scheduleAutoSave = useCallback(() => {
@@ -73,15 +84,22 @@ export function Settings() {
             setLlmDebugEnabled(debugEnabled);
             setLlmLongContextEnabled(longContextEnabled);
             setLlmMaxTokens(normalizeMaxTokens(maxTokens));
+            setQualityRuleConfig({
+                aiFlavorCheckEnabled,
+                aiFlavorTerms,
+                minTargetRatio: Math.min(1, Math.max(0.1, Number(minTargetRatio) / 100 || 0.65)),
+                shortOutputBlockChars: Math.max(0, Number(shortOutputBlockChars) || 200),
+                shortOutputWarnChars: Math.max(0, Number(shortOutputWarnChars) || 600),
+            });
             setAutoSaved(true);
             setTimeout(() => setAutoSaved(false), 2500);
         }, 1500);
-    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, maxTokens, setLlmProvider, setLlmEndpoint, setLlmApiKey, setLlmModel, setLlmProxyEnabled, setLlmProxyUrl, setLlmDebugEnabled, setLlmLongContextEnabled, setLlmMaxTokens]);
+    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, maxTokens, aiFlavorCheckEnabled, aiFlavorTerms, minTargetRatio, shortOutputBlockChars, shortOutputWarnChars, setLlmProvider, setLlmEndpoint, setLlmApiKey, setLlmModel, setLlmProxyEnabled, setLlmProxyUrl, setLlmDebugEnabled, setLlmLongContextEnabled, setLlmMaxTokens, setQualityRuleConfig]);
 
     useEffect(() => {
         scheduleAutoSave();
         return () => { if (autoSaveRef.current) clearTimeout(autoSaveRef.current); };
-    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, maxTokens, scheduleAutoSave]);
+    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, maxTokens, aiFlavorCheckEnabled, aiFlavorTerms, minTargetRatio, shortOutputBlockChars, shortOutputWarnChars, scheduleAutoSave]);
 
     const handleProviderChange = (nextProvider: LlmProvider) => {
         const preset = getProviderPreset(nextProvider);
@@ -359,6 +377,86 @@ export function Settings() {
                         />
                     </div>
 
+                    <div className="space-y-4 rounded-xl border border-border/50 bg-background/30 p-4">
+                        <div className="flex items-start justify-between gap-4">
+                            <div>
+                                <label className="text-sm font-medium text-muted-foreground flex items-center">
+                                    <ShieldCheck className="w-4 h-4 mr-2" />
+                                    写作质检规则
+                                </label>
+                                <p className="text-xs text-muted-foreground mt-1">
+                                    控制确定性质检的阈值和 AI 味句式提醒；阻断项仍会阻止自动写入长期记忆。
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setAiFlavorCheckEnabled(!aiFlavorCheckEnabled)}
+                                className={cn(
+                                    "relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors",
+                                    aiFlavorCheckEnabled ? "bg-primary" : "bg-muted-foreground/30"
+                                )}
+                                title={aiFlavorCheckEnabled ? '关闭 AI 味句式检查' : '启用 AI 味句式检查'}
+                            >
+                                <span
+                                    className={cn(
+                                        "pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition",
+                                        aiFlavorCheckEnabled ? "translate-x-5" : "translate-x-0"
+                                    )}
+                                />
+                            </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                            <div>
+                                <label className="text-xs text-muted-foreground">目标字数最低比例</label>
+                                <input
+                                    type="number"
+                                    min={10}
+                                    max={100}
+                                    value={minTargetRatio}
+                                    onChange={(e) => setMinTargetRatio(e.target.value)}
+                                    className="mt-1 w-full bg-background border border-border/50 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                                />
+                            </div>
+                            <div>
+                                <label className="text-xs text-muted-foreground">阻断短文阈值</label>
+                                <input
+                                    type="number"
+                                    min={0}
+                                    value={shortOutputBlockChars}
+                                    onChange={(e) => setShortOutputBlockChars(e.target.value)}
+                                    className="mt-1 w-full bg-background border border-border/50 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                                />
+                            </div>
+                            <div>
+                                <label className="text-xs text-muted-foreground">偏短提醒阈值</label>
+                                <input
+                                    type="number"
+                                    min={0}
+                                    value={shortOutputWarnChars}
+                                    onChange={(e) => setShortOutputWarnChars(e.target.value)}
+                                    className="mt-1 w-full bg-background border border-border/50 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                                />
+                            </div>
+                        </div>
+
+                        <div>
+                            <label className="text-xs text-muted-foreground">AI 味/模型自述句式</label>
+                            <textarea
+                                value={aiFlavorTerms}
+                                onChange={(e) => setAiFlavorTerms(e.target.value)}
+                                disabled={!aiFlavorCheckEnabled}
+                                rows={4}
+                                className="mt-1 w-full bg-background border border-border/50 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 disabled:opacity-50 resize-none"
+                            />
+                        </div>
+
+                        <div className="rounded-lg border border-border/40 bg-background/50 px-4 py-3 text-xs text-muted-foreground leading-relaxed">
+                            <div>当前上下文预算：{longContextEnabled ? '长上下文包启用' : '标准上下文包'} · 最大输出 {normalizeMaxTokens(maxTokens).toLocaleString()} tokens。</div>
+                            <div className="mt-1">每章实际输入大小会在写作页“上下文预览”中显示 hash、估算字符数和 token 预算。</div>
+                        </div>
+                    </div>
+
                     <div className="space-y-3 rounded-xl border border-border/50 bg-background/30 p-4">
                         <div className="flex items-center justify-between gap-4">
                             <div>
@@ -389,6 +487,11 @@ export function Settings() {
                         </div>
 
                         <div className="rounded-lg border border-border/40 bg-background/50">
+                            {debugEnabled && (
+                                <div className="mx-4 mt-4 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300 leading-relaxed">
+                                    调试日志会展示完整请求体，可能包含小说正文、世界观设定和提示词。日志仅保存在当前内存中，排查完成后建议清空。
+                                </div>
+                            )}
                             <div className="flex items-center justify-between px-4 py-3 border-b border-border/40">
                                 <div className="text-xs text-muted-foreground">
                                     最近日志 {llmDebugLogs.length} 条
