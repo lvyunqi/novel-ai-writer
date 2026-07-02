@@ -13,10 +13,12 @@ import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../li
 import {
     listSkills, getSkill, createSkill, deleteSkill,
     importNovelToSkill, startSkillAnalysis, getAnalysisProgress, cancelSkillAnalysis,
+    previewSkillAnalysisArtifact,
     listSkillKBEntries, deleteSkillKBEntry, previewNovelChapters, queryModelContext,
     listSkillIndexes, querySkillIndex,
     type SkillMeta, type SkillKBEntry, type AnalysisProgress, type ImportResult,
-    type ModelContextInfo, type AnalysisMode, type ChapterBoundaryTable, type SkillIndex
+    type ModelContextInfo, type AnalysisMode, type ChapterBoundaryTable, type SkillIndex,
+    type AnalysisStageStatus, type AnalysisArtifactPreview
 } from '../lib/api';
 
 // Dimension metadata
@@ -93,6 +95,11 @@ export function Skills() {
 
     // Analysis state
     const [analysisProgress, setAnalysisProgress] = useState<AnalysisProgress | null>(null);
+    const [activeAnalysisNovelId, setActiveAnalysisNovelId] = useState<string | null>(null);
+    const [selectedArtifactStageId, setSelectedArtifactStageId] = useState<string | null>(null);
+    const [artifactPreview, setArtifactPreview] = useState<AnalysisArtifactPreview | null>(null);
+    const [artifactLoading, setArtifactLoading] = useState(false);
+    const [artifactError, setArtifactError] = useState<string | null>(null);
     const progressTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
     // Create dialog
@@ -236,6 +243,10 @@ export function Skills() {
             normalizeMaxTokens(llmMaxTokens)
         );
         if (result.success) {
+            setActiveAnalysisNovelId(importResult.novel_id);
+            setSelectedArtifactStageId(null);
+            setArtifactPreview(null);
+            setArtifactError(null);
             setView('analysis');
             showToast('分析已启动', 'success');
         } else {
@@ -265,9 +276,46 @@ export function Skills() {
             normalizeMaxTokens(llmMaxTokens)
         );
         if (result.success) {
+            setActiveAnalysisNovelId(novelId);
+            setSelectedArtifactStageId(null);
+            setArtifactPreview(null);
+            setArtifactError(null);
             setView('analysis');
             showToast('重新分析已启动', 'success');
         }
+    };
+
+    const handleResumeAnalysis = async () => {
+        const novelId = activeAnalysisNovelId || selectedSkill?.source_novels[0]?.id;
+        if (!novelId) {
+            showToast('没有可继续的来源小说', 'error');
+            return;
+        }
+        await handleReanalyze(novelId);
+    };
+
+    const handlePreviewArtifact = async (stage: AnalysisStageStatus) => {
+        if (!selectedSkillId || !stage.artifact_path) return;
+        setSelectedArtifactStageId(stage.id);
+        setArtifactLoading(true);
+        setArtifactError(null);
+        const preview = await previewSkillAnalysisArtifact(selectedSkillId, stage.artifact_path);
+        setArtifactLoading(false);
+        if (preview) {
+            setArtifactPreview(preview);
+        } else {
+            setArtifactPreview(null);
+            setArtifactError('阶段产物暂不可读，可能尚未生成或已被清理。');
+        }
+    };
+
+    const summarizeArtifactPreview = (preview: AnalysisArtifactPreview) => {
+        if (preview.kind === 'directory') {
+            return `目录产物，包含 ${preview.files.length} 个可见文件。`;
+        }
+        const content = preview.content || '';
+        const lines = content.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+        return lines.slice(0, 6).join('\n') || '文件已生成，但暂未提取到可读摘要。';
     };
 
     // Poll progress when in analysis view
@@ -1231,12 +1279,69 @@ export function Skills() {
                                                 <div className="flex items-center gap-2">
                                                     <span className="font-medium text-foreground">{stage.name}</span>
                                                     <span className="text-muted-foreground">{stage.status}</span>
+                                                    {stage.artifact_path && stage.status !== 'pending' && stage.status !== 'skipped' && (
+                                                        <button
+                                                            onClick={() => handlePreviewArtifact(stage)}
+                                                            className="ml-auto px-2 py-0.5 rounded text-primary hover:bg-primary/10 transition-colors"
+                                                        >
+                                                            预览产物
+                                                        </button>
+                                                    )}
                                                 </div>
                                                 {stage.detail && <p className="text-muted-foreground mt-0.5">{stage.detail}</p>}
                                             </div>
                                         </div>
                                     ))}
                                 </div>
+                                {(artifactLoading || artifactError || artifactPreview) && (
+                                    <div className="mt-4 border-t border-border/30 pt-4">
+                                        {artifactLoading && (
+                                            <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                                                <Loader2 className="w-3 h-3 animate-spin" /> 正在读取阶段产物...
+                                            </div>
+                                        )}
+                                        {artifactError && (
+                                            <div className="text-xs text-red-400">{artifactError}</div>
+                                        )}
+                                        {artifactPreview && selectedArtifactStageId && (
+                                            <div className="space-y-3">
+                                                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                                                    <FileText className="w-3 h-3" />
+                                                    <span className="truncate">{artifactPreview.path}</span>
+                                                    {artifactPreview.size_bytes !== undefined && (
+                                                        <span className="font-mono">{(artifactPreview.size_bytes / 1024).toFixed(1)} KB</span>
+                                                    )}
+                                                </div>
+                                                <div className="rounded-lg bg-muted/20 px-3 py-2">
+                                                    <div className="text-xs font-medium text-foreground mb-1">作者可读摘要</div>
+                                                    <pre className="text-xs text-muted-foreground whitespace-pre-wrap break-words font-sans leading-relaxed">
+                                                        {summarizeArtifactPreview(artifactPreview)}
+                                                    </pre>
+                                                </div>
+                                                {artifactPreview.kind === 'directory' && artifactPreview.files.length > 0 && (
+                                                    <div className="max-h-36 overflow-y-auto space-y-1">
+                                                        {artifactPreview.files.slice(0, 20).map(file => (
+                                                            <div key={file.path} className="grid grid-cols-[1fr_5rem] gap-2 text-xs">
+                                                                <span className="truncate text-foreground">{file.name}</span>
+                                                                <span className="text-right font-mono text-muted-foreground">{(file.size_bytes / 1024).toFixed(1)} KB</span>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                )}
+                                                {artifactPreview.content && (
+                                                    <details className="rounded-lg border border-border/30">
+                                                        <summary className="px-3 py-2 text-xs cursor-pointer text-muted-foreground hover:text-foreground">
+                                                            展开原始产物{artifactPreview.truncated ? '（已截断）' : ''}
+                                                        </summary>
+                                                        <pre className="px-3 pb-3 text-xs text-muted-foreground whitespace-pre-wrap break-all max-h-80 overflow-y-auto font-mono leading-relaxed">
+                                                            {artifactPreview.content}
+                                                        </pre>
+                                                    </details>
+                                                )}
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
                             </div>
                         )}
 
@@ -1336,6 +1441,14 @@ export function Skills() {
 
                         {/* Cancel / Back */}
                         <div className="flex justify-center gap-3">
+                            {(isCancelled || isError) && (
+                                <button
+                                    onClick={handleResumeAnalysis}
+                                    className="flex items-center gap-2 px-4 py-2 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
+                                >
+                                    <RefreshCw className="w-4 h-4" /> 继续分析（使用阶段缓存）
+                                </button>
+                            )}
                             {!isDone && !isCancelled && !isError && (
                                 <button
                                     onClick={handleCancelAnalysis}

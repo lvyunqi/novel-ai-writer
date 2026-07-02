@@ -68,6 +68,7 @@ pub fn run() {
             commands::skill::start_skill_analysis,
             commands::skill::get_analysis_progress,
             commands::skill::cancel_skill_analysis,
+            commands::skill::preview_skill_analysis_artifact,
             commands::skill::list_skill_kb_entries,
             commands::skill::search_skill_kb,
             commands::skill::add_skill_kb_entry,

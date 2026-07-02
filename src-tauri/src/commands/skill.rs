@@ -234,6 +234,24 @@ pub struct AnalysisStageStatus {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AnalysisArtifactFile {
+    pub name: String,
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AnalysisArtifactPreview {
+    pub path: String,
+    pub kind: String,
+    pub exists: bool,
+    pub size_bytes: Option<u64>,
+    pub truncated: bool,
+    pub content: Option<String>,
+    pub files: Vec<AnalysisArtifactFile>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct WorkerStatus {
     pub id: usize,
     pub dimension: String,
@@ -351,6 +369,92 @@ fn get_skills_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 
 fn get_skill_dir(app: &tauri::AppHandle, skill_id: &str) -> Result<PathBuf, String> {
     Ok(get_skills_dir(app)?.join(skill_id))
+}
+
+fn canonicalize_existing_path(path: &Path, label: &str) -> Result<PathBuf, String> {
+    std::fs::canonicalize(path).map_err(|e| format!("{}不存在或无法访问: {}", label, e))
+}
+
+fn validate_skill_artifact_path(skill_dir: &Path, artifact_path: &str) -> Result<PathBuf, String> {
+    if artifact_path.trim().is_empty() {
+        return Err("产物路径为空".into());
+    }
+
+    let skill_root = canonicalize_existing_path(skill_dir, "技能目录")?;
+    let requested = PathBuf::from(artifact_path);
+    let resolved = if requested.is_absolute() {
+        requested
+    } else {
+        skill_root.join(requested)
+    };
+    let artifact = canonicalize_existing_path(&resolved, "阶段产物")?;
+
+    // 阶段产物预览只能读取当前技能目录下的缓存，避免前端传入任意路径造成文件泄漏。
+    if !artifact.starts_with(&skill_root) {
+        return Err("阶段产物路径不属于当前技能，已拒绝读取".into());
+    }
+    Ok(artifact)
+}
+
+fn preview_analysis_artifact_file(
+    path: &Path,
+    limit_chars: usize,
+) -> Result<AnalysisArtifactPreview, String> {
+    let metadata = std::fs::metadata(path).map_err(|e| format!("读取阶段产物元数据失败: {}", e))?;
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("读取阶段产物失败: {}", e))?;
+    let total_chars = raw.chars().count();
+    let truncated = total_chars > limit_chars;
+    let content = if truncated {
+        raw.chars().take(limit_chars).collect()
+    } else {
+        raw
+    };
+
+    Ok(AnalysisArtifactPreview {
+        path: path.to_string_lossy().to_string(),
+        kind: "file".into(),
+        exists: true,
+        size_bytes: Some(metadata.len()),
+        truncated,
+        content: Some(content),
+        files: Vec::new(),
+    })
+}
+
+fn preview_analysis_artifact_dir(
+    path: &Path,
+    limit_files: usize,
+) -> Result<AnalysisArtifactPreview, String> {
+    let metadata = std::fs::metadata(path).map_err(|e| format!("读取阶段产物目录失败: {}", e))?;
+    let mut files = Vec::new();
+    let entries = std::fs::read_dir(path).map_err(|e| format!("读取阶段产物目录失败: {}", e))?;
+
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let Ok(entry_meta) = entry.metadata() else {
+            continue;
+        };
+        files.push(AnalysisArtifactFile {
+            name: entry.file_name().to_string_lossy().to_string(),
+            path: entry_path.to_string_lossy().to_string(),
+            size_bytes: entry_meta.len(),
+        });
+        if files.len() >= limit_files {
+            break;
+        }
+    }
+
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+
+    Ok(AnalysisArtifactPreview {
+        path: path.to_string_lossy().to_string(),
+        kind: "directory".into(),
+        exists: true,
+        size_bytes: Some(metadata.len()),
+        truncated: false,
+        content: None,
+        files,
+    })
 }
 
 fn read_skill_meta(skill_dir: &Path) -> Result<SkillMeta, String> {
@@ -3953,6 +4057,29 @@ pub async fn cancel_skill_analysis(skill_id: String) -> Result<GenericResult, St
     }
 }
 
+#[tauri::command]
+pub async fn preview_skill_analysis_artifact(
+    app: tauri::AppHandle,
+    skill_id: String,
+    artifact_path: String,
+) -> Result<GenericResult, String> {
+    let skill_dir = get_skill_dir(&app, &skill_id)?;
+    let artifact = validate_skill_artifact_path(&skill_dir, &artifact_path)?;
+    let preview = if artifact.is_dir() {
+        preview_analysis_artifact_dir(&artifact, 80)?
+    } else {
+        preview_analysis_artifact_file(&artifact, 20_000)?
+    };
+    let data =
+        serde_json::to_string(&preview).map_err(|e| format!("序列化阶段产物预览失败: {}", e))?;
+
+    Ok(GenericResult {
+        success: true,
+        data: Some(data),
+        error: None,
+    })
+}
+
 // ============================================================
 // Phase 4: Skill KB CRUD & Search
 // ============================================================
@@ -4506,5 +4633,36 @@ mod tests {
         let score = score_skill_entry(&entry, "审问", &keywords);
 
         assert_eq!(score, Some(1));
+    }
+
+    #[test]
+    fn artifact_path_rejects_escape_from_skill_dir() {
+        let base = std::env::temp_dir().join(format!("skill-preview-{}", Uuid::new_v4()));
+        let skill_dir = base.join("skill-a");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("secret.yaml");
+        std::fs::write(&outside_file, "secret").unwrap();
+
+        let result = validate_skill_artifact_path(&skill_dir, outside_file.to_str().unwrap());
+
+        assert!(result.is_err());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn artifact_file_preview_truncates_long_content() {
+        let base = std::env::temp_dir().join(format!("skill-preview-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let artifact = base.join("stage.yaml");
+        std::fs::write(&artifact, "abcdef").unwrap();
+
+        let preview = preview_analysis_artifact_file(&artifact, 3).unwrap();
+
+        assert_eq!(preview.kind, "file");
+        assert!(preview.truncated);
+        assert_eq!(preview.content.as_deref(), Some("abc"));
+        let _ = std::fs::remove_dir_all(base);
     }
 }

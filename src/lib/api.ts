@@ -672,6 +672,22 @@ export interface AnalysisStageStatus {
     artifact_path: string;
 }
 
+export interface AnalysisArtifactFile {
+    name: string;
+    path: string;
+    size_bytes: number;
+}
+
+export interface AnalysisArtifactPreview {
+    path: string;
+    kind: 'file' | 'directory' | string;
+    exists: boolean;
+    size_bytes?: number;
+    truncated: boolean;
+    content?: string;
+    files: AnalysisArtifactFile[];
+}
+
 /** 列出所有技能 */
 export async function listSkills(): Promise<SkillMeta[]> {
     try {
@@ -806,6 +822,18 @@ export async function cancelSkillAnalysis(skillId: string): Promise<GenericResul
         return await invoke<GenericResult>('cancel_skill_analysis', { skillId });
     } catch (error) {
         return { success: false, error: String(error) };
+    }
+}
+
+/** 预览技能分析阶段产物 */
+export async function previewSkillAnalysisArtifact(skillId: string, artifactPath: string): Promise<AnalysisArtifactPreview | null> {
+    try {
+        const result = await invoke<GenericResult>('preview_skill_analysis_artifact', { skillId, artifactPath });
+        if (!result.success || !result.data) return null;
+        return JSON.parse(result.data) as AnalysisArtifactPreview;
+    } catch (error) {
+        console.error('Preview skill artifact error:', error);
+        return null;
     }
 }
 
