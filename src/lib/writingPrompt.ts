@@ -6,8 +6,10 @@ interface ChapterPromptInput {
     volumeTitle: string;
     chapterTitle: string;
     chapterSummary: string;
+    volumeChapterIndex: number;
     chapterIndex: number;
     totalChaptersInVolume: number;
+    totalChaptersInBook?: number;
     keyEventsText: string;
     involvedCharacters: string[];
     customRequirements: string;
@@ -40,8 +42,10 @@ export function buildWritingUserPrompt(input: ChapterPromptInput) {
         volumeTitle,
         chapterTitle,
         chapterSummary,
+        volumeChapterIndex,
         chapterIndex,
         totalChaptersInVolume,
+        totalChaptersInBook,
         keyEventsText,
         involvedCharacters,
         customRequirements,
@@ -51,7 +55,7 @@ export function buildWritingUserPrompt(input: ChapterPromptInput) {
     return `请撰写本章小说正文。
 
 ## 当前章节定位
-你正在写的是：「${volumeTitle}」的 **第${chapterIndex}章（共${totalChaptersInVolume}章）**
+你正在写的是：**全书第${chapterIndex}章** / 「${volumeTitle}」第${volumeChapterIndex}章（本卷共${totalChaptersInVolume}章${totalChaptersInBook ? `，全书共${totalChaptersInBook}章` : ''}）
 章节标题：${chapterTitle}
 章节核心概要：${chapterSummary}
 关键事件：${keyEventsText.trim() ? keyEventsText.replace(/\n/g, '，') : '无特定限制'}
@@ -75,7 +79,7 @@ ${customRequirements.trim() ? `## 本章特别要求（最高优先级，必须�
 ## 最终输出格式
 1. 必须将小说正文内容用 <story> 和 </story> 标签包裹。
 2. <story> 标签内只能写小说正文，不得写报告、分析、提纲、读者说明或工具痕迹。
-3. 直接输出正文，无需输出章节号。保证这是第${chapterIndex}章（全卷共${totalChaptersInVolume}章）应有的节奏。${chapterIndex === 1 ? '注意本卷开篇氛围。' : ''}${chapterIndex === totalChaptersInVolume ? '作为本卷末章，推向高潮并收束。' : ''}`;
+3. 直接输出正文，无需输出章节号。保证这是全书第${chapterIndex}章、「${volumeTitle}」第${volumeChapterIndex}章应有的节奏。${volumeChapterIndex === 1 ? '注意本卷开篇氛围。' : ''}${volumeChapterIndex === totalChaptersInVolume ? '作为本卷末章，推向高潮并收束。' : ''}`;
 }
 
 /**

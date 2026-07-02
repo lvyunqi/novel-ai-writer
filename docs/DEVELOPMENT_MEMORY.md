@@ -9,6 +9,7 @@
 - P4 state update modernization has a guarded candidate-delta loop: preview, deterministic/knowledge-aware validation, user selection, backend revalidation, confirmed write-in to knowledge entries, plot-thread history, main timeline events, character state snapshots, deterministic chapter status summaries, state-write error surfacing, chapter-level generation locks, and rollback/resync when chapter text diverges.
 - Project initialization wizard now prefers compact JSON-only generation and can recover a confirmation draft from Markdown prose when a model omits/truncates JSON.
 - Outline generation now uses a project-bible context pack across volume deepening, chapter outline batches, and chapter naming, with initialization metadata persisted into outline node constraints.
+- Outline and writing chapter numbering now uses full-book continuous chapter numbers in the UI/model prompts, while backend context lookup still receives volume-local chapter indexes.
 - Project initialization JSON parsing now preserves Chinese smart quotes inside valid JSON strings and only normalizes them after the raw parse fails, preventing legal model JSON from being corrupted.
 - Long context mode is available in Settings: it recommends official 1M-capable models and expands writing context packs without sending non-standard API parameters.
 - Model max output tokens are configurable in Settings, defaulting to 32000, and are shared by chat, initialization, writing, summaries, knowledge extraction, and skill analysis calls.
@@ -30,6 +31,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Fixed multi-volume chapter numbering: Outline Editor now displays/generates/names chapters with continuous full-book chapter numbers, Write shows continuous chapter numbers in the sidebar and prompt, and backend context preview/write calls keep the existing volume-local index contract.
 - Fixed initialization JSON parsing for valid fenced JSON that contains Chinese smart quotes inside string values; verified the reported `双姝临朝` output parses as 4 volumes, 5 main characters, and 4 locations.
 - Added outline continuity generation: initialization now asks for themes, ending direction, protagonist arc, forbidden moves, volume roles, handoffs, chapter functions, hooks, and continuity notes; the backend persists those into outline constraints; Outline Editor loads the project bible and knowledge base into a shared context pack for volume deepening, chapter batch generation, and naming.
 - Added P7 writing-page ergonomics: the right panel now separates draft preparation, context/quality review, and long-term memory confirmation into focused tabs, with automatic tab switching when context, quality, or StateDelta workflows need attention.
@@ -50,9 +52,11 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Smoke test project initialization in the restarted release app with the `双姝临朝` output, then continue into volume deepen and batch chapter outline generation.
+- Smoke test outline batch summary/title generation across multiple volumes in the release app and confirm Volume 2 starts after the final chapter of Volume 1.
 
 ## Verification Baseline
+- `npm run build` passed for continuous full-book chapter numbering with the existing large Vite chunk warning.
+- `git diff --check -- src/pages/OutlineEditor.tsx src/pages/Write.tsx src/lib/writingPrompt.ts docs/DEVELOPMENT_MEMORY.md` passed for continuous chapter numbering.
 - `npm run build` passed for the smart-quote parser fix with the existing large Vite chunk warning.
 - Reported `双姝临朝` fenced JSON attachment parsed locally with title, 4 volumes, 5 main characters, and 4 locations.
 - `cargo build --release --manifest-path src-tauri/Cargo.toml` completed and the release exe was restarted at `src-tauri/target/release/tauri-app.exe`.

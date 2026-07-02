@@ -115,6 +115,32 @@ type IndexedChapter = {
     index: number;
 };
 
+function countVolumeChapters(volume?: OutlineNode): number {
+    return volume?.children?.filter(child => child.level === 2).length || 0;
+}
+
+function getVolumeChapterOffset(outline: OutlineNode[], volumeId?: string): number {
+    let offset = 0;
+    for (const volume of outline) {
+        if (volume.id === volumeId) return offset;
+        offset += countVolumeChapters(volume);
+    }
+    return offset;
+}
+
+function getGlobalChapterIndex(outline: OutlineNode[], chapterId?: string): number {
+    if (!chapterId) return 0;
+    let index = 1;
+    for (const volume of outline) {
+        const chapters = volume.children?.filter(child => child.level === 2) || [];
+        for (const chapter of chapters) {
+            if (chapter.id === chapterId) return index;
+            index += 1;
+        }
+    }
+    return 0;
+}
+
 const OUTLINE_KNOWLEDGE_CATEGORIES = [
     'character',
     'relationship',
@@ -191,26 +217,28 @@ function formatVolumeRoadmap(volumes: OutlineNode[]): string {
     }).join('\n');
 }
 
-function formatChapterAnchors(chapters: OutlineNode[], startIndex?: number, endIndex?: number): string {
+function formatChapterAnchors(chapters: OutlineNode[], startIndex?: number, endIndex?: number, chapterOffset = 0): string {
     if (chapters.length === 0) return '（暂无章节锚点）';
     const hasRange = startIndex !== undefined && endIndex !== undefined;
-    const minIndex = hasRange ? Math.max(1, (startIndex || 1) - 4) : 1;
-    const maxIndex = hasRange ? Math.min(chapters.length, (endIndex || chapters.length) + 4) : Math.min(chapters.length, 12);
+    const startLocalIndex = hasRange ? Math.max(1, (startIndex || 1) - chapterOffset) : 1;
+    const endLocalIndex = hasRange ? Math.max(1, (endIndex || chapterOffset + chapters.length) - chapterOffset) : chapters.length;
+    const minIndex = hasRange ? Math.max(1, startLocalIndex - 4) : 1;
+    const maxIndex = hasRange ? Math.min(chapters.length, endLocalIndex + 4) : Math.min(chapters.length, 12);
     return chapters
-        .map((chapter, idx) => ({ chapter, index: idx + 1 }))
-        .filter(({ index, chapter }) => {
-            if (index >= minIndex && index <= maxIndex) return true;
-            if (!hasRange) return index > chapters.length - 4;
-            return Boolean(chapter.summary?.trim()) && (index <= 3 || index > chapters.length - 3);
+        .map((chapter, idx) => ({ chapter, localIndex: idx + 1, globalIndex: chapterOffset + idx + 1 }))
+        .filter(({ localIndex, chapter }) => {
+            if (localIndex >= minIndex && localIndex <= maxIndex) return true;
+            if (!hasRange) return localIndex > chapters.length - 4;
+            return Boolean(chapter.summary?.trim()) && (localIndex <= 3 || localIndex > chapters.length - 3);
         })
-        .map(({ chapter, index }) => {
-            const marker = hasRange && index >= (startIndex || 0) && index <= (endIndex || 0)
+        .map(({ chapter, globalIndex }) => {
+            const marker = hasRange && globalIndex >= (startIndex || 0) && globalIndex <= (endIndex || 0)
                 ? '目标'
                 : chapter.summary?.trim()
                     ? '锚点'
                     : '待补齐';
             const body = chapter.summary?.trim() || chapter.custom_requirements || '待补齐';
-            return `第${index}章【${marker}】${chapter.title}: ${compactText(body, 180)}`;
+            return `第${globalIndex}章【${marker}】${chapter.title}: ${compactText(body, 180)}`;
         })
         .join('\n');
 }
@@ -253,11 +281,13 @@ function buildOutlineContextPack(args: {
     const previousVolume = volumeIndex > 0 ? args.outline[volumeIndex - 1] : null;
     const nextVolume = volumeIndex >= 0 && volumeIndex < args.outline.length - 1 ? args.outline[volumeIndex + 1] : null;
     const chapters = volume.children || [];
-    const chapterIndex = args.selectedNode.level === 2
+    const chapterOffset = getVolumeChapterOffset(args.outline, volume.id);
+    const localChapterIndex = args.selectedNode.level === 2
         ? chapters.findIndex(chapter => chapter.id === args.selectedNode.id) + 1
         : 0;
-    const previousChapter = chapterIndex > 1 ? chapters[chapterIndex - 2] : null;
-    const nextChapter = chapterIndex > 0 && chapterIndex < chapters.length ? chapters[chapterIndex] : null;
+    const chapterIndex = localChapterIndex > 0 ? chapterOffset + localChapterIndex : 0;
+    const previousChapter = localChapterIndex > 1 ? chapters[localChapterIndex - 2] : null;
+    const nextChapter = localChapterIndex > 0 && localChapterIndex < chapters.length ? chapters[localChapterIndex] : null;
 
     return [
         '【项目圣经】',
@@ -283,7 +313,7 @@ function buildOutlineContextPack(args: {
         `下一卷：${nextVolume ? `${nextVolume.title} - ${compactText(nextVolume.summary, 260)}` : '无'}`,
         '',
         '【章节连续锚点】',
-        formatChapterAnchors(chapters, args.targetRange?.start, args.targetRange?.end),
+        formatChapterAnchors(chapters, args.targetRange?.start, args.targetRange?.end, chapterOffset),
         args.selectedNode.level === 2 ? [
             '',
             '【当前章节邻接】',
@@ -659,8 +689,9 @@ ${contextPack}
 
         setIsBatchGenerating(true);
         const allChildren = selectedNode.children;
+        const chapterOffset = getVolumeChapterOffset(outline, selectedNode.id);
         const targetChapters: IndexedChapter[] = allChildren
-            .map((child, index) => ({ child, index: index + 1 }))
+            .map((child, index) => ({ child, index: chapterOffset + index + 1 }))
             .filter(({ child }) => !skipExistingSummaries || !child.summary?.trim());
         if (targetChapters.length === 0) {
             alert('所有章节已有摘要，无需生成');
@@ -673,7 +704,7 @@ ${contextPack}
         try {
             const knowledgeEntries = await loadOutlineKnowledgeContext();
             const runningChapters = allChildren.map((child, index) => ({
-                index: index + 1,
+                index: chapterOffset + index + 1,
                 title: child.title,
                 summary: child.summary || '',
                 custom_requirements: child.custom_requirements || '',
@@ -767,7 +798,7 @@ ${targetList}
                             });
 
                             nodeUpdates.forEach((update, localIdx) => {
-                                const chapter = runningChapters[batchTargets[localIdx].index - 1];
+                                const chapter = runningChapters[batchTargets[localIdx].index - chapterOffset - 1];
                                 if (chapter) {
                                     chapter.summary = update.summary;
                                     chapter.custom_requirements = update.custom_requirements;
@@ -829,6 +860,7 @@ ${targetList}
 
         const children = selectedNode.children;
         const totalChapters = children.length;
+        const chapterOffset = getVolumeChapterOffset(outline, selectedNode.id);
 
         // 检查是否有摘要
         const hasSummaries = children.some(c => c.summary && c.summary.trim());
@@ -847,8 +879,8 @@ ${targetList}
 
             for (let i = 0; i < totalChapters; i += BATCH_SIZE) {
                 const batchChildren = children.slice(i, i + BATCH_SIZE);
-                const startIndex = i + 1;
-                const endIndex = i + batchChildren.length;
+                const startIndex = chapterOffset + i + 1;
+                const endIndex = chapterOffset + i + batchChildren.length;
                 const contextPack = buildOutlineContextPack({
                     theme: projectTheme,
                     outlineTitle: outlineMeta.title,
@@ -894,7 +926,7 @@ ${chapterList}
                             const updates = robustParseJsonArray(fullText);
 
                             const titleUpdates = batchChildren.map((child, localIdx) => {
-                                const absoluteIdx = i + localIdx + 1;
+                                const absoluteIdx = chapterOffset + i + localIdx + 1;
                                 const generated = updates.find((u: any) => u.chapter_index === absoluteIdx) || updates[localIdx];
                                 usedTitles.delete(child.title?.trim());
                                 const title = ensureUniqueChapterTitle(generated?.title, usedTitles, absoluteIdx, child.title);
@@ -1105,9 +1137,9 @@ ${chapterList}
     };
 
     // 递归渲染的大纲树组件
-    const renderTree = (nodes: OutlineNode[], parentChildren?: OutlineNode[]) => {
+    const renderTree = (nodes: OutlineNode[]) => {
         return nodes.map((node) => {
-            const chapNumber = node.level === 2 && parentChildren ? parentChildren.filter(c => c.level === 2).indexOf(node) + 1 : 0;
+            const chapNumber = node.level === 2 ? getGlobalChapterIndex(outline, node.id) : 0;
             const displayTitle = node.level === 2 && chapNumber > 0 ? `第${chapNumber}章 ${node.title}` : node.title;
             return (
                 <div key={node.id} className="w-full">
@@ -1165,7 +1197,7 @@ ${chapterList}
                             animate={{ opacity: 1, height: 'auto' }}
                             className="ml-6 pl-2 border-l border-border/60 mt-1 space-y-1"
                         >
-                            {renderTree(node.children, node.children)}
+                            {renderTree(node.children)}
                         </motion.div>
                     )}
                 </div>

@@ -130,11 +130,43 @@ export function Write() {
 
     const getSelectedChapterIndex = useCallback(() => {
         if (!selectedChapter) return undefined;
+        let index = 1;
+        for (const volume of outline) {
+            const chapters = volume.children?.filter(c => c.level === 2) || [];
+            for (const chapter of chapters) {
+                if (chapter.id === selectedChapter.chapId) return index;
+                index += 1;
+            }
+        }
+        return undefined;
+    }, [outline, selectedChapter]);
+
+    const getSelectedVolumeChapterIndex = useCallback(() => {
+        if (!selectedChapter) return undefined;
         const currentVol = outline.find(v => v.id === selectedChapter.volId);
         const chaptersInVol = currentVol?.children?.filter(c => c.level === 2) || [];
         const index = chaptersInVol.findIndex(c => c.id === selectedChapter.chapId) + 1;
         return index > 0 ? index : undefined;
     }, [outline, selectedChapter]);
+
+    const getChapterGlobalIndex = useCallback((chapterId?: string) => {
+        if (!chapterId) return undefined;
+        let index = 1;
+        for (const volume of outline) {
+            const chapters = volume.children?.filter(c => c.level === 2) || [];
+            for (const chapter of chapters) {
+                if (chapter.id === chapterId) return index;
+                index += 1;
+            }
+        }
+        return undefined;
+    }, [outline]);
+
+    const getTotalChaptersInBook = useCallback(() => {
+        return outline.reduce((total, volume) => {
+            return total + (volume.children?.filter(c => c.level === 2).length || 0);
+        }, 0);
+    }, [outline]);
 
     const getQualityTargetWords = useCallback(() => {
         const draftTarget = Number(contractDraft.targetWords);
@@ -728,7 +760,7 @@ export function Write() {
 
     const handlePreviewContext = useCallback(async () => {
         if (!projectPath || !selectedChapter) return;
-        const chapIndex = getSelectedChapterIndex();
+        const chapIndex = getSelectedVolumeChapterIndex();
         setIsLoadingContextPreview(true);
         setContextPreviewError('');
         try {
@@ -758,7 +790,7 @@ export function Write() {
         } finally {
             setIsLoadingContextPreview(false);
         }
-    }, [projectPath, selectedChapter, getSelectedChapterIndex, llmLongContextEnabled, resetContractDraftFromPreview]);
+    }, [projectPath, selectedChapter, getSelectedVolumeChapterIndex, llmLongContextEnabled, resetContractDraftFromPreview]);
 
     const handleGenerateArcSummary = async () => {
         if (!selectedChapter || !projectPath) return;
@@ -835,7 +867,7 @@ export function Write() {
             return;
         }
 
-        const previewChapIndex = getSelectedChapterIndex();
+        const previewChapIndex = getSelectedVolumeChapterIndex();
         const freshPreview = await previewChapterContext(
             projectPath,
             selectedChapter.volTitle,
@@ -874,11 +906,13 @@ export function Write() {
         await updateChapterStatus(selectedChapter.node, 'in_progress');
 
         try {
-            // 计算当前章节在卷中的位置
+            // 展示给模型使用全书连续章号；后端上下文定位仍使用卷内章号。
             const currentVol = outline.find(v => v.id === selectedChapter.volId);
             const chaptersInVol = currentVol?.children?.filter(c => c.level === 2) || [];
-            const chapIndex = chaptersInVol.findIndex(c => c.id === selectedChapter.chapId) + 1;
+            const globalChapIndex = getSelectedChapterIndex() || 1;
+            const volumeChapIndex = getSelectedVolumeChapterIndex() || 1;
             const totalChapsInVol = chaptersInVol.length;
+            const totalChapsInBook = getTotalChaptersInBook();
 
             // 构建版本化 prompt：章节元信息在前端组装，事实契约由确认后的上下文包提供。
             const involvedChars = selectedChapter.node.characters_involved || [];
@@ -888,8 +922,10 @@ export function Write() {
                 volumeTitle: selectedChapter.volTitle,
                 chapterTitle: selectedChapter.node.title,
                 chapterSummary: selectedChapter.node.summary,
-                chapterIndex: chapIndex,
+                volumeChapterIndex: volumeChapIndex,
+                chapterIndex: globalChapIndex,
                 totalChaptersInVolume: totalChapsInVol,
+                totalChaptersInBook: totalChapsInBook || undefined,
                 keyEventsText: localKeyEvents,
                 involvedCharacters: involvedChars,
                 customRequirements: localCustomReqs,
@@ -981,7 +1017,7 @@ export function Write() {
                 chapterTitle: selectedChapter.node.title,
                 chapterId: selectedChapter.chapId,
                 chapterFilename: chapterFilename(selectedChapter.node.title),
-                chapterIndex: chapIndex,
+                chapterIndex: volumeChapIndex,
                 involvedCharacters: involvedChars,
                 confirmedContextPack: confirmedContextPack ? JSON.stringify(confirmedContextPack) : null,
                 systemPrompt,
@@ -1072,7 +1108,7 @@ export function Write() {
                                                             onClick={() => handleSelectChapter(vol, chap)}
                                                             className={`px-2 py-1.5 rounded-md text-xs cursor-pointer transition-colors flex items-center justify-between ${selectedChapter?.chapId === chap.id ? 'bg-primary/10 text-primary font-medium' : 'hover:bg-muted text-muted-foreground hover:text-foreground'}`}
                                                         >
-                                                            <span className="truncate">第{chapIdx + 1}章 {chap.title}</span>
+                                                            <span className="truncate">第{getChapterGlobalIndex(chap.id) || chapIdx + 1}章 {chap.title}</span>
                                                             {chap.status === 'completed' && (
                                                                 <span className="px-1 py-0.5 bg-green-500/15 text-green-500 text-[9px] font-bold rounded shrink-0 ml-1">✓</span>
                                                             )}
