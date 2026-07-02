@@ -95,6 +95,68 @@ const splitRequiredBeatLines = (text: string) => {
     return beats.filter(Boolean);
 };
 
+const getQualityStatusFromIssues = (issues: QualityReport['issues']): QualityReport['status'] => {
+    if (issues.some(issue => issue.severity === 'blocked')) return 'blocked';
+    if (issues.length > 0) return 'warning';
+    return 'pass';
+};
+
+const applyAiRequiredBeatReviewToLocalReport = (
+    localReport: QualityReport,
+    aiReport: AiQualityReviewReport,
+): QualityReport => {
+    const review = aiReport.required_beat_review;
+    if (!review || review.total <= 0 || localReport.metrics.required_beats_total <= 0) {
+        return localReport;
+    }
+    if (review.total < localReport.metrics.required_beats_total && (review.coverage?.length || 0) < localReport.metrics.required_beats_total) {
+        return localReport;
+    }
+
+    const explicitMissing = (review.missing || []).map(item => item.trim()).filter(Boolean);
+    const coverageMissing = (review.coverage || [])
+        .filter(item => !item.covered)
+        .map(item => item.beat.trim())
+        .filter(Boolean);
+    const effectiveMissing = explicitMissing.length > 0 ? explicitMissing : coverageMissing;
+    const inferredMissingCount = Math.max(0, review.total - review.covered);
+    const nextMissingCount = Math.min(
+        localReport.metrics.required_beats_total,
+        effectiveMissing.length || inferredMissingCount,
+    );
+
+    if (nextMissingCount >= localReport.metrics.required_beats_missing) {
+        return localReport;
+    }
+
+    const baseIssues = localReport.issues.filter(issue => issue.code !== 'required_beats_missing');
+    const issues: QualityReport['issues'] = nextMissingCount > 0
+        ? [
+            ...baseIssues,
+            {
+                code: 'required_beats_missing',
+                severity: 'warning',
+                message: 'AI 复核后仍有必写剧情点可能未形成有效场景。',
+                evidence: effectiveMissing.slice(0, 6).join('；'),
+                suggested_action: '按 AI 复检缺失项补写后重新质检。',
+            },
+        ]
+        : baseIssues;
+
+    return {
+        ...localReport,
+        status: getQualityStatusFromIssues(issues),
+        issues,
+        metrics: {
+            ...localReport.metrics,
+            required_beats_missing: nextMissingCount,
+        },
+        suggested_actions: nextMissingCount > 0
+            ? localReport.suggested_actions
+            : localReport.suggested_actions.filter(action => !action.includes('缺失剧情点') && !action.includes('必写')),
+    };
+};
+
 const chapterFilename = (title: string) => `${title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
 
 const splitConfigLines = (text: string) => text
@@ -569,10 +631,22 @@ export function Write() {
                 setAiQualityError('AI 复检失败，请查看模型调试日志或稍后重试');
                 return;
             }
+            const syncedLocalReport = applyAiRequiredBeatReviewToLocalReport(latestLocalReport, report);
+            const aiAdjustedRequiredBeats = syncedLocalReport.metrics.required_beats_missing < latestLocalReport.metrics.required_beats_missing;
+            if (aiAdjustedRequiredBeats) {
+                setQualityReport(syncedLocalReport);
+                setIsQualityStale(false);
+                setQualityCheckedAt(new Date().toLocaleTimeString());
+            }
             setAiQualityReport(report);
             setIsAiQualityStale(false);
             setAiQualityCheckedAt(new Date().toLocaleTimeString());
-            showToast(report.status === 'pass' ? 'AI 复检通过' : 'AI 复检发现可优化项', report.status === 'pass' ? 'success' : 'warning');
+            showToast(
+                aiAdjustedRequiredBeats
+                    ? 'AI 复检完成，已同步必写点语义覆盖结果'
+                    : report.status === 'pass' ? 'AI 复检通过' : 'AI 复检发现可优化项',
+                report.status === 'pass' && !aiAdjustedRequiredBeats ? 'success' : 'warning',
+            );
         } catch (error) {
             setAiQualityError(String(error));
         } finally {
@@ -1391,6 +1465,8 @@ export function Write() {
     const qualityRequiredBeatsTotal = qualityReport?.metrics.required_beats_total || 0;
     const qualityRequiredBeatsMissing = qualityReport?.metrics.required_beats_missing || 0;
     const qualityRequiredBeatsCovered = Math.max(0, qualityRequiredBeatsTotal - qualityRequiredBeatsMissing);
+    const aiRequiredBeatReview = aiQualityReport?.required_beat_review;
+    const aiRequiredBeatReviewed = Boolean(aiRequiredBeatReview && aiRequiredBeatReview.total > 0 && !isAiQualityStale);
     const qualityStoryTagText = qualityReport?.metrics.story_tag_state === 'not_expected'
         ? '正文模式'
         : qualityReport?.metrics.story_tag_state === 'closed'
@@ -1952,6 +2028,11 @@ export function Write() {
                                                                 <span className="ml-1 text-amber-500">缺 {qualityRequiredBeatsMissing}</span>
                                                             )}
                                                         </div>
+                                                        {aiRequiredBeatReviewed && (
+                                                            <div className="mt-0.5 text-[10px] opacity-80">
+                                                                AI复核 {aiRequiredBeatReview?.covered}/{aiRequiredBeatReview?.total}
+                                                            </div>
+                                                        )}
                                                     </div>
                                                     <div>
                                                         <div className="opacity-70">状态/伏笔/时间线</div>

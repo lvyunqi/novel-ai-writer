@@ -161,6 +161,20 @@ export interface AiQualityReviewIssue {
     suggested_action?: string;
 }
 
+export interface AiRequiredBeatCoverage {
+    beat: string;
+    covered: boolean;
+    evidence?: string;
+    comment?: string;
+}
+
+export interface AiRequiredBeatReview {
+    total: number;
+    covered: number;
+    missing: string[];
+    coverage: AiRequiredBeatCoverage[];
+}
+
 export interface AiQualityReviewReport {
     version: number;
     status: QualityStatus;
@@ -169,6 +183,7 @@ export interface AiQualityReviewReport {
     issues: AiQualityReviewIssue[];
     strengths: string[];
     suggested_actions: string[];
+    required_beat_review: AiRequiredBeatReview;
 }
 
 export interface QualityContext {

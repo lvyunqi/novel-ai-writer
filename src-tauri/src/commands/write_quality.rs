@@ -83,6 +83,28 @@ pub struct AiReviewIssue {
     pub suggested_action: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AiRequiredBeatCoverage {
+    #[serde(default)]
+    pub beat: String,
+    #[serde(default)]
+    pub covered: bool,
+    pub evidence: Option<String>,
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AiRequiredBeatReview {
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub covered: usize,
+    #[serde(default)]
+    pub missing: Vec<String>,
+    #[serde(default)]
+    pub coverage: Vec<AiRequiredBeatCoverage>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiReviewReport {
     pub version: u32,
@@ -92,6 +114,8 @@ pub struct AiReviewReport {
     pub issues: Vec<AiReviewIssue>,
     pub strengths: Vec<String>,
     pub suggested_actions: Vec<String>,
+    #[serde(default)]
+    pub required_beat_review: AiRequiredBeatReview,
 }
 
 #[derive(Debug, Clone)]
@@ -1203,7 +1227,20 @@ fn ai_review_json_schema_hint() -> &'static str {
     }
   ],
   "strengths": ["本章已经做得好的点"],
-  "suggested_actions": ["按优先级排列的修订动作"]
+  "suggested_actions": ["按优先级排列的修订动作"],
+  "required_beat_review": {
+    "total": 0,
+    "covered": 0,
+    "missing": ["语义上仍未写成有效场景的必写点"],
+    "coverage": [
+      {
+        "beat": "必写点原文",
+        "covered": true,
+        "evidence": "正文中的语义证据",
+        "comment": "简短判断"
+      }
+    ]
+  }
 }"#
 }
 
@@ -1234,6 +1271,9 @@ fn build_ai_review_prompt(
 1. 剧情连贯性：是否承接前文、是否跳场、是否自相矛盾。
 2. 人物动机：角色选择是否符合已知状态和关系。
 3. 必写点质量：不是只检查关键词，而是判断 required_beats 是否被写成有效场景。
+   - 必须逐条填写 required_beat_review.coverage。
+   - covered=true 代表正文中已经用同义表达或完整场景完成该必写点。
+   - missing 只放语义上确实未覆盖、只提到但没有成场景、或会造成剧情断裂的必写点。
 4. 文风与节奏：是否像长篇连续章节，是否有明显 AI 味、总结腔、列表腔、情绪空泛。
 5. 爽点/冲突/章尾：本章是否有推进、张力和自然收束。
 6. 长篇安全：发现疑似幻觉、忘记上下文、设定硬改、状态倒退时标为 warning；如果会污染长期记忆或导致后续剧情崩坏，标为 blocked。
@@ -1297,7 +1337,8 @@ fn extract_json_object(input: &str) -> Option<&str> {
 }
 
 fn parse_ai_review_report(raw: &str) -> Result<AiReviewReport, String> {
-    let json_text = extract_json_object(raw).ok_or_else(|| "AI 复检输出中没有 JSON 对象".to_string())?;
+    let json_text =
+        extract_json_object(raw).ok_or_else(|| "AI 复检输出中没有 JSON 对象".to_string())?;
     let mut value: serde_json::Value =
         serde_json::from_str(json_text).map_err(|e| format!("AI 复检 JSON 解析失败: {}", e))?;
     if value.get("version").is_none() {
@@ -1321,6 +1362,13 @@ fn parse_ai_review_report(raw: &str) -> Result<AiReviewReport, String> {
     if value.get("suggested_actions").is_none() {
         value["suggested_actions"] = serde_json::json!([]);
     }
+    if !value
+        .get("required_beat_review")
+        .map(|item| item.is_object())
+        .unwrap_or(false)
+    {
+        value["required_beat_review"] = serde_json::json!({});
+    }
     let status = value
         .get("status")
         .and_then(|item| item.as_str())
@@ -1334,7 +1382,10 @@ fn parse_ai_review_report(raw: &str) -> Result<AiReviewReport, String> {
         .and_then(|item| {
             item.as_u64()
                 .or_else(|| item.as_f64().map(|num| num.round().max(0.0) as u64))
-                .or_else(|| item.as_str().and_then(|text| text.trim().parse::<u64>().ok()))
+                .or_else(|| {
+                    item.as_str()
+                        .and_then(|text| text.trim().parse::<u64>().ok())
+                })
         })
         .unwrap_or(70)
         .min(100);
@@ -1358,14 +1409,134 @@ fn parse_ai_review_report(raw: &str) -> Result<AiReviewReport, String> {
         }
     }
 
+    if let Some(review) = value
+        .get_mut("required_beat_review")
+        .and_then(|item| item.as_object_mut())
+    {
+        if review.get("coverage").is_none() {
+            review.insert("coverage".to_string(), serde_json::json!([]));
+        }
+        if review.get("missing").is_none() {
+            review.insert("missing".to_string(), serde_json::json!([]));
+        }
+        if let Some(missing) = review
+            .get_mut("missing")
+            .and_then(|item| item.as_array_mut())
+        {
+            missing.retain(|item| {
+                item.as_str()
+                    .map(|text| !text.trim().is_empty())
+                    .unwrap_or(false)
+            });
+        } else {
+            review.insert("missing".to_string(), serde_json::json!([]));
+        }
+        if let Some(coverage) = review
+            .get_mut("coverage")
+            .and_then(|item| item.as_array_mut())
+        {
+            for item in coverage {
+                if !item.is_object() {
+                    *item = serde_json::json!({});
+                }
+                if item.get("beat").is_none() {
+                    item["beat"] = serde_json::json!("");
+                }
+                if item.get("covered").is_none() {
+                    item["covered"] = serde_json::json!(false);
+                }
+            }
+        }
+        let coverage_total = review
+            .get("coverage")
+            .and_then(|item| item.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| {
+                        item.get("beat")
+                            .and_then(|beat| beat.as_str())
+                            .map(|beat| !beat.trim().is_empty())
+                            .unwrap_or(false)
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        let coverage_covered = review
+            .get("coverage")
+            .and_then(|item| item.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| {
+                        item.get("covered")
+                            .and_then(|covered| covered.as_bool())
+                            .unwrap_or(false)
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        let total = review
+            .get("total")
+            .and_then(|item| item.as_u64())
+            .map(|item| item as usize)
+            .filter(|item| *item > 0)
+            .unwrap_or(coverage_total);
+        let covered = review
+            .get("covered")
+            .and_then(|item| item.as_u64())
+            .map(|item| item as usize)
+            .unwrap_or(coverage_covered)
+            .min(total);
+        review.insert("total".to_string(), serde_json::json!(total));
+        review.insert("covered".to_string(), serde_json::json!(covered));
+    }
+
     let mut report: AiReviewReport =
         serde_json::from_value(value).map_err(|e| format!("AI 复检报告结构无效: {}", e))?;
     report.version = 1;
     report.score = report.score.min(100);
+    report.required_beat_review.total = report
+        .required_beat_review
+        .total
+        .max(report.required_beat_review.coverage.len());
+    let coverage_covered = report
+        .required_beat_review
+        .coverage
+        .iter()
+        .filter(|item| item.covered)
+        .count();
+    report.required_beat_review.covered = report
+        .required_beat_review
+        .covered
+        .max(coverage_covered)
+        .min(report.required_beat_review.total);
+    if report.required_beat_review.missing.is_empty()
+        && !report.required_beat_review.coverage.is_empty()
+    {
+        report.required_beat_review.missing = report
+            .required_beat_review
+            .coverage
+            .iter()
+            .filter(|item| !item.covered)
+            .map(|item| item.beat.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect();
+    }
     if report.score < 60 && report.status == QualityStatus::Pass {
         report.status = QualityStatus::Warning;
     }
-    if report.issues.iter().any(|issue| issue.severity == QualitySeverity::Blocked) {
+    if (!report.required_beat_review.missing.is_empty()
+        || report.required_beat_review.covered < report.required_beat_review.total)
+        && report.status == QualityStatus::Pass
+    {
+        report.status = QualityStatus::Warning;
+    }
+    if report
+        .issues
+        .iter()
+        .any(|issue| issue.severity == QualitySeverity::Blocked)
+    {
         report.status = QualityStatus::Blocked;
     } else if !report.issues.is_empty() && report.status == QualityStatus::Pass {
         report.status = QualityStatus::Warning;
@@ -1418,7 +1589,9 @@ pub async fn ai_review_write_quality(
             { "role": "user", "content": prompt }
         ]),
         0.2,
-        max_tokens.unwrap_or(DEFAULT_LLM_MAX_TOKENS).clamp(1024, DEFAULT_LLM_MAX_TOKENS),
+        max_tokens
+            .unwrap_or(DEFAULT_LLM_MAX_TOKENS)
+            .clamp(1024, DEFAULT_LLM_MAX_TOKENS),
         false,
         None,
         capabilities,
@@ -1549,10 +1722,13 @@ pub async fn ai_review_write_quality(
         }
     };
 
-    let _ = app.emit("ai-quality-review-complete", serde_json::json!({
-        "status": report.status,
-        "score": report.score,
-    }));
+    let _ = app.emit(
+        "ai-quality-review-complete",
+        serde_json::json!({
+            "status": report.status,
+            "score": report.score,
+        }),
+    );
 
     Ok(GenericResult {
         success: true,
@@ -1952,13 +2128,68 @@ mod tests {
   "summary": "整体连贯。",
   "issues": [],
   "strengths": ["开篇承接自然"],
-  "suggested_actions": ["保留现有节奏"]
+  "suggested_actions": ["保留现有节奏"],
+  "required_beat_review": {
+    "total": 2,
+    "covered": 2,
+    "missing": [],
+    "coverage": [
+      {
+        "beat": "林照交出铜符",
+        "covered": true,
+        "evidence": "林照把铜符推到桌上",
+        "comment": "同义完成"
+      },
+      {
+        "beat": "沈砚发现城北水闸已经换防",
+        "covered": true,
+        "evidence": "沈砚说城北水闸已经换了守卫",
+        "comment": "明确完成"
+      }
+    ]
+  }
 }
 ```"#;
         let report = parse_ai_review_report(raw).expect("AI review JSON should parse");
         assert_eq!(report.status, QualityStatus::Pass);
         assert_eq!(report.score, 92);
         assert_eq!(report.strengths.len(), 1);
+        assert_eq!(report.required_beat_review.total, 2);
+        assert_eq!(report.required_beat_review.covered, 2);
+        assert!(report.required_beat_review.missing.is_empty());
+    }
+
+    #[test]
+    fn ai_review_required_beat_review_infers_missing_from_coverage() {
+        let raw = r#"{
+  "status": "pass",
+  "score": 82,
+  "summary": "整体可用，但有必写点缺失。",
+  "issues": [],
+  "strengths": [],
+  "suggested_actions": [],
+  "required_beat_review": {
+    "coverage": [
+      {
+        "beat": "林照交出铜符",
+        "covered": true,
+        "evidence": "林照把铜符推到桌上"
+      },
+      {
+        "beat": "沈砚发现城北水闸已经换防",
+        "covered": false,
+        "comment": "正文没有让沈砚完成发现动作"
+      }
+    ]
+  }
+}"#;
+        let report = parse_ai_review_report(raw).expect("AI review JSON should parse");
+        assert_eq!(report.required_beat_review.total, 2);
+        assert_eq!(report.required_beat_review.covered, 1);
+        assert_eq!(
+            report.required_beat_review.missing,
+            vec!["沈砚发现城北水闸已经换防".to_string()]
+        );
     }
 
     #[test]

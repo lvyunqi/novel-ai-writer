@@ -36,6 +36,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Fixed AI quality review synchronization for required beats: AI review now returns structured per-beat semantic coverage, normalizes model output defensively, downgrades impossible pass states, and the Write page syncs full AI-covered required beats back into the local quality summary instead of leaving stale `0/N missing` keyword false positives.
 - Added prioritized writing skill controls and self-evolving project style skill: Write can toggle skill injection, reorder selected skills by priority, create/select a project style skill as P1, and optionally append saved non-blocked chapters as style samples for future generation.
 - Added optional AI quality review for chapter writing: backend `ai_review_write_quality` calls the configured OpenAI-compatible model with proxy/debug support and structured JSON output, while Write shows AI score, strengths, issues, suggestions, stale state, copy, and debug-log actions beside the local Quality Gate.
 - Added a quality-driven repair flow for chapter writing: `buildQualityRevisionUserPrompt` marks the old text as a draft rather than fact source, the writing page reuses the existing `agent_write` tool/context/debug pipeline, and the quality panel has a “按质检修复” action that carries current text plus latest quality issues.
@@ -63,9 +64,12 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Smoke test prioritized skill injection in the release app: enable project style skill, save a non-blocked chapter to append a style sample, refresh context preview, and confirm P1 skill priority appears in the writing prompt/debug log.
+- Smoke test AI quality review in the release app: run local quality, run AI review on a chapter with semantically covered required beats, and confirm the required-beat summary changes from keyword false-positive missing to AI-reviewed coverage.
 
 ## Verification Baseline
+- `cargo test --manifest-path src-tauri/Cargo.toml write_quality -- --nocapture` passed for AI required-beat semantic review sync: 18 tests.
+- `npm run build` passed for the Write page quality-review sync UI with the existing large Vite chunk warning.
+- `git diff --check -- src-tauri/src/commands/write_quality.rs src/lib/api.ts src/pages/Write.tsx` passed with only Windows LF-to-CRLF warnings.
 - `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for project style skill helpers and existing skill behavior: 13 tests.
 - `npm run build` passed for prioritized writing skill controls with the existing large Vite chunk warning.
 - `git diff --check -- src-tauri/src/commands/skill.rs src-tauri/src/lib.rs src/lib/api.ts src/lib/writingPrompt.ts src/pages/Write.tsx src/store/index.ts` passed for skill controls with only Windows LF-to-CRLF warnings.
