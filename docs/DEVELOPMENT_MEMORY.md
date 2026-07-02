@@ -14,7 +14,7 @@
 - Long context mode is available in Settings: it recommends official 1M-capable models and expands writing context packs without sending non-standard API parameters.
 - Model max output tokens are configurable in Settings, defaulting to 32000, and are shared by chat, initialization, writing, summaries, knowledge extraction, and skill analysis calls.
 - Model debug mode is implemented for common LLM request paths, with in-memory frontend logs and backend request/response/error/stream-complete events that omit API keys and include stream finish reasons.
-- DeepSeek thinking-mode tool calls omit `tool_choice` and preserve `reasoning_content` only on DeepSeek tool-history messages.
+- Provider tool compatibility now uses a conservative capability matrix for OpenAI, DeepSeek, Qwen, MiniMax, Kimi, xAI/Grok, and generic OpenAI-compatible endpoints.
 - P6 knowledge identity normalization is implemented: character entries persist `aliases`/`canonical_key`, upserts can merge by unique alias, relationship entries persist `relationship_key` by participant pair/direction, and knowledge-base cards show aliases.
 - P6 plot/timeline governance is implemented: plot threads normalize to a six-state state machine with clue/status history, and timeline events carry `event_order`, `story_time`, `chapter_order`, and stable sort keys.
 - P6 character identity conflict handling is implemented: same-name/alias character collisions are marked `conflicted` for review instead of being auto-merged by normalized name.
@@ -32,6 +32,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added a multi-provider tool compatibility matrix: Qwen/Kimi use `tool_choice: auto` without forced named tools and preserve reasoning history when needed, MiniMax/generic compatible endpoints omit `tool_choice`, xAI/Grok keeps named tool choice, and OpenAI official remains strict/named-tool capable.
 - Fixed DeepSeek thinking-mode tool compatibility: DeepSeek/OpenAI-compatible tools no longer send unsupported `tool_choice`, OpenAI still keeps named tool choice, and DeepSeek tool-call history preserves `reasoning_content` for follow-up tool rounds.
 - Fixed multi-volume chapter numbering: Outline Editor now displays/generates/names chapters with continuous full-book chapter numbers, Write shows continuous chapter numbers in the sidebar and prompt, and backend context preview/write calls keep the existing volume-local index contract.
 - Fixed initialization JSON parsing for valid fenced JSON that contains Chinese smart quotes inside string values; verified the reported `双姝临朝` output parses as 4 volumes, 5 main characters, and 4 locations.
@@ -54,9 +55,12 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Smoke test a writing generation in the release app with a DeepSeek thinking model and confirm the tool phase no longer fails with `tool_choice`.
+- Smoke test writing generation in the release app with DeepSeek, Qwen/Kimi, and one generic OpenAI-compatible endpoint to confirm tool phases follow the provider capability matrix.
 
 ## Verification Baseline
+- `cargo test --manifest-path src-tauri/Cargo.toml llm_shared::tests -- --nocapture` passed for the multi-provider tool capability matrix: 16 tests.
+- `cargo check --manifest-path src-tauri/Cargo.toml` passed for the multi-provider tool matrix with only the existing `UnifiedBatchResult` dead_code warning.
+- `git diff --check -- src-tauri/src/commands/llm_shared.rs src-tauri/src/commands/agent.rs src-tauri/src/commands/inspiration.rs` passed for the multi-provider tool matrix with only Windows LF-to-CRLF warnings.
 - `cargo test --manifest-path src-tauri/Cargo.toml llm_shared::tests -- --nocapture` passed for DeepSeek/OpenAI tool-choice compatibility: 12 tests.
 - `cargo check --manifest-path src-tauri/Cargo.toml` passed for DeepSeek tool compatibility with only the existing `UnifiedBatchResult` dead_code warning.
 - `git diff --check -- src-tauri/src/commands/llm_shared.rs src-tauri/src/commands/agent.rs src-tauri/src/commands/inspiration.rs` passed for DeepSeek tool compatibility with only Windows LF-to-CRLF warnings.

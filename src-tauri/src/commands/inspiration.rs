@@ -6,8 +6,7 @@ use super::llm_shared::{
     build_assistant_tool_message, build_chat_completion_body_with_capabilities,
     build_standard_tools, build_streaming_client, build_tool_result_message, execute_tool,
     normalize_chat_url, send_streaming_request_with_options, LlmDebugConfig,
-    LlmProviderCapabilities, LlmProviderFlavor, LlmProxyConfig, StreamEmitOptions,
-    DEFAULT_LLM_MAX_TOKENS,
+    LlmProviderCapabilities, LlmProxyConfig, StreamEmitOptions, DEFAULT_LLM_MAX_TOKENS,
 };
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -145,7 +144,7 @@ pub async fn agent_chat(
             &result.content,
             &result.reasoning_content,
             &result.tool_calls,
-            capabilities.flavor == LlmProviderFlavor::DeepSeek,
+            capabilities.preserve_reasoning_content,
         ));
 
         for t in &result.tool_calls {

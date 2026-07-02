@@ -53,6 +53,10 @@ impl LlmProxyConfig {
 pub enum LlmProviderFlavor {
     OpenAi,
     DeepSeek,
+    Qwen,
+    MiniMax,
+    Kimi,
+    XAi,
     OpenAiCompatible,
 }
 
@@ -67,6 +71,7 @@ pub struct LlmProviderCapabilities {
     pub supports_parallel_tool_calls: bool,
     pub omit_temperature: bool,
     pub uses_max_completion_tokens: bool,
+    pub preserve_reasoning_content: bool,
 }
 
 impl LlmProviderCapabilities {
@@ -77,6 +82,22 @@ impl LlmProviderCapabilities {
         let is_deepseek = endpoint_lower.contains("deepseek") || model_lower.contains("deepseek");
         let is_deepseek_beta = endpoint_lower.contains("api.deepseek.com/beta")
             || endpoint_lower.contains("deepseek.com/beta");
+        let is_qwen = endpoint_lower.contains("dashscope")
+            || endpoint_lower.contains("aliyuncs.com")
+            || endpoint_lower.contains("alibabacloud")
+            || model_lower.contains("qwen")
+            || model_lower.starts_with("qwq");
+        let is_minimax = endpoint_lower.contains("minimax")
+            || endpoint_lower.contains("minimaxi")
+            || model_lower.contains("minimax");
+        let is_kimi = endpoint_lower.contains("moonshot")
+            || endpoint_lower.contains("kimi.ai")
+            || model_lower.contains("moonshot")
+            || model_lower.contains("kimi");
+        let is_xai = endpoint_lower.contains("api.x.ai")
+            || endpoint_lower.contains("x.ai")
+            || endpoint_lower.contains("xai")
+            || model_lower.starts_with("grok");
         let is_openai_endpoint = endpoint_lower.contains("openai.com");
         let is_openai_reasoning_model = model_lower.starts_with("o1")
             || model_lower.starts_with("o3")
@@ -98,6 +119,7 @@ impl LlmProviderCapabilities {
                 supports_parallel_tool_calls: false,
                 omit_temperature: true,
                 uses_max_completion_tokens: false,
+                preserve_reasoning_content: false,
             };
         }
 
@@ -111,6 +133,63 @@ impl LlmProviderCapabilities {
                 supports_parallel_tool_calls: false,
                 omit_temperature: false,
                 uses_max_completion_tokens: false,
+                preserve_reasoning_content: false,
+            };
+        }
+
+        if is_qwen {
+            return Self {
+                flavor: LlmProviderFlavor::Qwen,
+                supports_tools: true,
+                strict_tools: false,
+                supports_tool_choice: true,
+                supports_named_tool_choice: false,
+                supports_parallel_tool_calls: true,
+                omit_temperature: false,
+                uses_max_completion_tokens: false,
+                preserve_reasoning_content: true,
+            };
+        }
+
+        if is_minimax {
+            return Self {
+                flavor: LlmProviderFlavor::MiniMax,
+                supports_tools: true,
+                strict_tools: false,
+                supports_tool_choice: false,
+                supports_named_tool_choice: false,
+                supports_parallel_tool_calls: false,
+                omit_temperature: false,
+                uses_max_completion_tokens: false,
+                preserve_reasoning_content: true,
+            };
+        }
+
+        if is_kimi {
+            return Self {
+                flavor: LlmProviderFlavor::Kimi,
+                supports_tools: true,
+                strict_tools: false,
+                supports_tool_choice: true,
+                supports_named_tool_choice: false,
+                supports_parallel_tool_calls: false,
+                omit_temperature: false,
+                uses_max_completion_tokens: false,
+                preserve_reasoning_content: true,
+            };
+        }
+
+        if is_xai {
+            return Self {
+                flavor: LlmProviderFlavor::XAi,
+                supports_tools: true,
+                strict_tools: false,
+                supports_tool_choice: true,
+                supports_named_tool_choice: true,
+                supports_parallel_tool_calls: true,
+                omit_temperature: false,
+                uses_max_completion_tokens: false,
+                preserve_reasoning_content: false,
             };
         }
 
@@ -124,6 +203,7 @@ impl LlmProviderCapabilities {
                 supports_parallel_tool_calls: true,
                 omit_temperature: is_openai_reasoning_model,
                 uses_max_completion_tokens: is_openai_reasoning_model,
+                preserve_reasoning_content: false,
             };
         }
 
@@ -136,6 +216,7 @@ impl LlmProviderCapabilities {
             supports_parallel_tool_calls: false,
             omit_temperature: false,
             uses_max_completion_tokens: false,
+            preserve_reasoning_content: false,
         }
     }
 }
@@ -1352,6 +1433,127 @@ mod tests {
 
         assert!(body.get("tools").is_some());
         assert!(body.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn qwen_tool_body_uses_auto_tool_choice_only() {
+        let capabilities = LlmProviderCapabilities::detect(
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "qwen-max",
+        );
+        let mut body = build_chat_completion_body_with_capabilities(
+            "qwen-max".to_string(),
+            serde_json::json!([]),
+            0.7,
+            1024,
+            true,
+            None,
+            capabilities,
+        );
+        let tools = build_standard_tools("think", capabilities.strict_tools, true);
+
+        attach_tools_to_body(
+            &mut body,
+            tools,
+            capabilities,
+            Some("prepare_chapter_context"),
+        );
+
+        assert_eq!(capabilities.flavor, LlmProviderFlavor::Qwen);
+        assert!(capabilities.supports_tool_choice);
+        assert!(!capabilities.supports_named_tool_choice);
+        assert!(capabilities.preserve_reasoning_content);
+        assert_eq!(body["tool_choice"], serde_json::json!("auto"));
+        assert_eq!(body["parallel_tool_calls"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn minimax_tool_body_omits_tool_choice() {
+        let capabilities =
+            LlmProviderCapabilities::detect("https://api.minimax.chat/v1", "MiniMax-M1");
+        let mut body = build_chat_completion_body_with_capabilities(
+            "MiniMax-M1".to_string(),
+            serde_json::json!([]),
+            0.7,
+            1024,
+            true,
+            None,
+            capabilities,
+        );
+        let tools = build_standard_tools("think", capabilities.strict_tools, true);
+
+        attach_tools_to_body(
+            &mut body,
+            tools,
+            capabilities,
+            Some("prepare_chapter_context"),
+        );
+
+        assert_eq!(capabilities.flavor, LlmProviderFlavor::MiniMax);
+        assert!(body.get("tools").is_some());
+        assert!(body.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn kimi_tool_body_uses_auto_tool_choice_without_named_choice() {
+        let capabilities =
+            LlmProviderCapabilities::detect("https://api.moonshot.cn/v1", "kimi-k2-0711-preview");
+        let mut body = build_chat_completion_body_with_capabilities(
+            "kimi-k2-0711-preview".to_string(),
+            serde_json::json!([]),
+            0.7,
+            1024,
+            true,
+            None,
+            capabilities,
+        );
+        let tools = build_standard_tools("think", capabilities.strict_tools, true);
+
+        attach_tools_to_body(
+            &mut body,
+            tools,
+            capabilities,
+            Some("prepare_chapter_context"),
+        );
+
+        assert_eq!(capabilities.flavor, LlmProviderFlavor::Kimi);
+        assert!(capabilities.supports_tool_choice);
+        assert!(!capabilities.supports_named_tool_choice);
+        assert!(capabilities.preserve_reasoning_content);
+        assert_eq!(body["tool_choice"], serde_json::json!("auto"));
+    }
+
+    #[test]
+    fn xai_tool_body_keeps_named_tool_choice() {
+        let capabilities = LlmProviderCapabilities::detect("https://api.x.ai/v1", "grok-4");
+        let mut body = build_chat_completion_body_with_capabilities(
+            "grok-4".to_string(),
+            serde_json::json!([]),
+            0.7,
+            1024,
+            true,
+            None,
+            capabilities,
+        );
+        let tools = build_standard_tools("think", capabilities.strict_tools, true);
+
+        attach_tools_to_body(
+            &mut body,
+            tools,
+            capabilities,
+            Some("prepare_chapter_context"),
+        );
+
+        assert_eq!(capabilities.flavor, LlmProviderFlavor::XAi);
+        assert!(capabilities.supports_named_tool_choice);
+        assert_eq!(
+            body["tool_choice"],
+            serde_json::json!({
+                "type": "function",
+                "function": { "name": "prepare_chapter_context" }
+            })
+        );
+        assert_eq!(body["parallel_tool_calls"], serde_json::json!(false));
     }
 
     #[test]
