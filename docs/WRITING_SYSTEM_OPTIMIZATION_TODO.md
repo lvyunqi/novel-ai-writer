@@ -165,30 +165,30 @@
 
 ### TODO
 
-- [ ] 将写作提示词从 `Write.tsx` 中的大段字符串逐步迁移到可版本化模板。
-- [ ] 新增 `WritingPromptVersion`，生成时记录使用的 prompt 版本。
-- [ ] 系统提示改为硬性规则：
-  - [ ] 上下文包是最高事实源。
-  - [ ] 未知信息写成缺口，不补设定。
-  - [ ] 正文不得输出分析、提纲、读者说明、工具痕迹。
-  - [ ] 必须兑现 `required_beats`。
-  - [ ] 必须从 `opening_bridge` 自然承接。
-  - [ ] 必须遵守 `forbidden_moves`。
-- [ ] skill 提示改为“给本章执行指令”，不再只查泛泛技巧。
-- [ ] 非工具模型路径使用同一份最终写作 prompt。
+- [x] 将写作提示词从 `Write.tsx` 中的大段字符串逐步迁移到可版本化模板。
+- [x] 新增 `WritingPromptVersion`，生成时记录使用的 prompt 版本。
+- [x] 系统提示改为硬性规则：
+  - [x] 上下文包是最高事实源。
+  - [x] 未知信息写成缺口，不补设定。
+  - [x] 正文不得输出分析、提纲、读者说明、工具痕迹。
+  - [x] 必须兑现 `required_beats`。
+  - [x] 必须从 `opening_bridge` 自然承接。
+  - [x] 必须遵守 `forbidden_moves`。
+- [x] skill 提示改为“给本章执行指令”，不再只查泛泛技巧。
+- [x] 非工具模型路径使用同一份最终写作 prompt。
 
 ### 易遗漏缺陷
 
-- [ ] 过强的规则可能让模型输出僵硬，需要分清“事实约束”和“风格建议”。
-- [ ] `<story>` 标签要求仍需要保留，但不能让模型把标签内写成报告。
-- [ ] 某些 OpenAI reasoning 模型不支持 temperature 或使用 `max_completion_tokens`，继续走 provider capabilities。
-- [ ] DeepSeek reasoner 不支持 tools 时，不能在 prompt 中要求它“调用工具”。
+- [x] 过强的规则可能让模型输出僵硬，需要分清“事实约束”和“风格建议”。
+- [x] `<story>` 标签要求仍需要保留，但不能让模型把标签内写成报告。
+- [x] 某些 OpenAI reasoning 模型不支持 temperature 或使用 `max_completion_tokens`，继续走 provider capabilities。
+- [x] DeepSeek reasoner 不支持 tools 时，不能在 prompt 中要求它“调用工具”。
 
 ### 验收
 
-- [ ] prompt 模板有单元快照或字符串测试，避免误删关键约束。
-- [ ] 工具模型和非工具模型都能进入最终正文阶段。
-- [ ] debug 模式能显示 prompt version 和 context pack version。
+- [x] prompt 模板有单元快照或字符串测试，避免误删关键约束。
+- [x] 工具模型和非工具模型都能进入最终正文阶段。
+- [x] debug 模式能显示 prompt version 和 context pack version。
 
 ## P3. 确定性质检 Quality Gate
 

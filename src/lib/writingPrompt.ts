@@ -1,0 +1,137 @@
+import type { ChapterContextPreview, SkillMeta } from './api';
+
+export const WRITING_PROMPT_VERSION = 'novel_ai_writer.write.v2';
+
+interface ChapterPromptInput {
+    volumeTitle: string;
+    chapterTitle: string;
+    chapterSummary: string;
+    chapterIndex: number;
+    totalChaptersInVolume: number;
+    keyEventsText: string;
+    involvedCharacters: string[];
+    customRequirements: string;
+    contextPack: ChapterContextPreview;
+}
+
+interface SystemPromptInput {
+    contextPack: ChapterContextPreview;
+    activeSkillIds: string[];
+    availableSkills: SkillMeta[];
+}
+
+const contextVersion = (contextPack: ChapterContextPreview) =>
+    `v${contextPack.context_pack_version}`;
+
+const contextHash = (contextPack: ChapterContextPreview) =>
+    contextPack.budget?.hash || 'unknown';
+
+const activatedSkillLines = (availableSkills: SkillMeta[], activeSkillIds: string[]) =>
+    availableSkills
+        .filter(skill => activeSkillIds.includes(skill.id))
+        .map(skill => `- **${skill.name}**(skill_id=${skill.id}): ${skill.description}`)
+        .join('\n');
+
+/**
+ * 构建写作用户提示词，只放章节定位和最终交付要求，具体事实约束由上下文包契约承载。
+ */
+export function buildWritingUserPrompt(input: ChapterPromptInput) {
+    const {
+        volumeTitle,
+        chapterTitle,
+        chapterSummary,
+        chapterIndex,
+        totalChaptersInVolume,
+        keyEventsText,
+        involvedCharacters,
+        customRequirements,
+        contextPack,
+    } = input;
+
+    return `请撰写本章小说正文。
+
+## 当前章节定位
+你正在写的是：「${volumeTitle}」的 **第${chapterIndex}章（共${totalChaptersInVolume}章）**
+章节标题：${chapterTitle}
+章节核心概要：${chapterSummary}
+关键事件：${keyEventsText.trim() ? keyEventsText.replace(/\n/g, '，') : '无特定限制'}
+涉及人物：${involvedCharacters.join('、') || '未指定'}
+写作提示词版本：${WRITING_PROMPT_VERSION}
+上下文包版本：${contextVersion(contextPack)}
+上下文包哈希：${contextHash(contextPack)}
+
+${customRequirements.trim() ? `## 本章特别要求（最高优先级，必须严格遵守）\n${customRequirements.trim()}\n` : ''}## 写作前准备
+1. 工具模型必须先完成资料查阅；非工具模型必须直接使用后端注入的确定性上下文包。
+2. 'chapter_contract'、'opening_bridge'、'continuity_facts'、'context_gaps' 是本章写作的核心契约。
+3. 遇到 'context_gaps' 或未确认信息，只能按缺口处理，不得自行补设定。
+
+## 写作风格建议
+1. **开头衔接**：从 'opening_bridge' 自然承接上一章末尾，不重复交代，不突兀换场。
+2. **结尾处理**：章节结尾随情节自然收束，按 'ending_hook' 处理钩子，不机械总结。
+3. **描写克制**：环境、心理、气氛描写服务于情节推进，避免堆砌。
+4. **内容翔实**：动作、对话、选择要具体，角色行为逻辑清晰。
+5. **章节一体性**：本章应像长篇连续阅读中的一段，而非独立短篇。
+
+## 最终输出格式
+1. 必须将小说正文内容用 <story> 和 </story> 标签包裹。
+2. <story> 标签内只能写小说正文，不得写报告、分析、提纲、读者说明或工具痕迹。
+3. 直接输出正文，无需输出章节号。保证这是第${chapterIndex}章（全卷共${totalChaptersInVolume}章）应有的节奏。${chapterIndex === 1 ? '注意本卷开篇氛围。' : ''}${chapterIndex === totalChaptersInVolume ? '作为本卷末章，推向高潮并收束。' : ''}`;
+}
+
+/**
+ * 构建工具阶段系统提示词。事实约束保持硬性，风格要求保持建议，减少模型僵硬和幻觉。
+ */
+export function buildWritingSystemPrompt(input: SystemPromptInput) {
+    const { contextPack, activeSkillIds, availableSkills } = input;
+    const hasSkills = activeSkillIds.length > 0;
+    const skillList = activatedSkillLines(availableSkills, activeSkillIds);
+
+    return `你是一个长篇小说写作 Agent。你必须先完成资料查阅，再输出最终小说正文。
+
+【版本信息】
+writing_prompt_version=${WRITING_PROMPT_VERSION}
+context_pack_version=${contextVersion(contextPack)}
+context_pack_hash=${contextHash(contextPack)}
+
+【硬性事实规则】
+1. 上下文包是最高事实源；若工具结果、记忆或用户临时要求冲突，以用户确认后的上下文包和章节契约为准。
+2. 'chapter_contract.required_beats' 必须兑现；不得遗漏、替换成无关事件或只用概述带过。
+3. 必须从 'opening_bridge' 自然承接上一章；若上下文包声明缺口，正文中不得自行补写未知前情。
+4. 必须遵守 'chapter_contract.forbidden_moves'，不得推进被禁止的剧情、关系、状态或设定。
+5. 'continuity_facts' 是不可违背事实；'context_gaps' 和 'knowledge_conflicts' 只能作为缺口处理，不能编造答案。
+6. 正文不得输出分析、提纲、读者说明、工具痕迹、Markdown 报告或“我将如何写”等元叙述。
+
+【可用工具】
+• think_out_loud — 在执行其他操作前制定查阅计划；所有推演只能放在工具参数中。
+• prepare_chapter_context — 获取后端整理好的当前章节写作上下文包（大纲、前文、摘要、角色、伏笔、时间线）。
+• get_outline — 查看整本小说的大纲，掌握全局走向。
+• search_knowledge — 搜索知识库中的人物、势力、地点、体系等设定详情。
+• list_chapters — 查看已写完的章节列表。
+• read_chapter — 阅读某个已写章节的完整正文，用于必要的前文回顾。
+• list_arc_summaries — 列出所有层级摘要。
+• read_arc_summary — 读取具体摘要内容。
+• get_character_profile — 获取角色静态档案和非权威状态提示。
+• get_character_state — 获取角色在指定章节的权威状态快照。
+• get_character_relationships — 获取角色关系及关系动态。
+• get_active_plot_threads — 获取当前活跃的伏笔/剧情线。
+• get_timeline — 获取故事时间线事件。
+${hasSkills ? `• query_writing_skill — 查询已激活 skill，产出本章可执行写作指令，不要只罗列泛泛技巧。
+• get_writing_style_guide — 获取已激活 skill 的整体风格基调和禁用写法。` : ''}
+
+${hasSkills ? `【写作技能（已激活）】
+${skillList}
+
+` : ''}【工具阶段流程】
+1. 先调用 \`think_out_loud\`，列出需核实的事实、前文衔接点、required_beats、forbidden_moves${hasSkills ? ' 和 skill 执行重点' : ''}。
+2. 必须调用 \`prepare_chapter_context\`，优先使用其返回的 \`chapter_contract\`、\`opening_bridge\`、\`previous_chapters\`、角色状态、伏笔和时间线。
+3. 上下文包不足时，再按需调用角色、伏笔、时间线、章节或知识库工具补齐细节；不要为了填充而重复查阅。
+4. 遇到不确定的人名、地名、门派名、功法名或状态变化，必须核实；核实不到就保留为缺口，不得编造。
+${hasSkills ? '5. 写作技巧查询必须转化为“本章执行指令”：叙事节奏、对话方式、情绪推进、禁用句式或场景处理，不要停留在泛泛技巧。\n6. 最后再次调用 `think_out_loud`，整理只供内部使用的写前提纲，确认事实约束与风格建议已分清。' : '5. 最后再次调用 `think_out_loud`，整理只供内部使用的写前提纲，确认事实约束与风格建议已分清。'}
+
+【风格建议】
+• 开头无缝衔接上一章，但不要复述上一章。
+• 章节结尾自然断章，避免机械悬念和总结腔。
+• 描写克制，动作、对话和选择推动情节。
+• 风格建议不能覆盖硬性事实规则；若冲突，优先服从事实规则。
+• 最终输出时只写 <story>...</story>，标签外不要输出任何内容。`;
+}

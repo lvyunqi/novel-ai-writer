@@ -7,6 +7,7 @@ import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
 import { applyStateDelta, checkStateDeltaSync, checkWriteQuality, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, type ChapterContextPreview, type QualityContext, type QualityReport, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
+import { buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION } from '../lib/writingPrompt';
 
 // 借用大纲页面的类型定义，也可将其抽取为公共类型
 interface OutlineNode {
@@ -27,8 +28,6 @@ interface OutlineData {
     total_target_chapters: number;
     volumes: OutlineNode[];
 }
-
-const WRITING_PROMPT_VERSION = 'novel_ai_writer.write.v2';
 
 const splitDraftLines = (text: string) => text
     .split(/\r?\n/)
@@ -851,42 +850,26 @@ export function Write() {
             const chapIndex = chaptersInVol.findIndex(c => c.id === selectedChapter.chapId) + 1;
             const totalChapsInVol = chaptersInVol.length;
 
-            // 构建 prompt — 只提供章节元信息，让 Agent 自主通过工具获取角色/伏笔/前文等详情
+            // 构建版本化 prompt：章节元信息在前端组装，事实契约由确认后的上下文包提供。
             const involvedChars = selectedChapter.node.characters_involved || [];
             const confirmedContextPack = buildConfirmedContextPack();
-
-            const prompt = `请撰写本章小说正文。
-
-## 当前章节定位
-你正在写的是：「${selectedChapter.volTitle}」的 **第${chapIndex}章（共${totalChapsInVol}章）**
-章节标题：${selectedChapter.node.title}
-章节核心概要：${selectedChapter.node.summary}
-关键事件：${localKeyEvents.trim() ? localKeyEvents.replace(/\n/g, '，') : '无特定限制'}
-涉及人物：${involvedChars.join('、') || '未指定'}
-写作提示词版本：${WRITING_PROMPT_VERSION}
-上下文包版本：v${confirmedContextPack?.context_pack_version || contextPreview.context_pack_version}
-上下文包哈希：${confirmedContextPack?.budget?.hash || contextPreview.budget?.hash || 'unknown'}
-
-${localCustomReqs.trim() ? `## ⚠️ 本章特别要求（最高优先级，必须严格遵守）\n${localCustomReqs.trim()}\n` : ''}## 写作前准备（必须执行，不可省略任何步骤）
-你**必须**在动笔前通过工具全面查阅资料，**禁止凭空编写**。请严格按以下流程操作：
-1. 先调用 \`think_out_loud\` 制定详细查阅计划
-2. 调用 \`prepare_chapter_context\` 获取后端整理好的写作上下文包，其中包含大纲定位、上一章末尾、摘要、角色状态、伏笔和时间线
-3. 如上下文包仍缺少细节，再调用 \`get_character_profile\`、\`get_character_relationships\`、\`get_active_plot_threads\`、\`read_chapter\` 或 \`search_knowledge\` 精准补查
-4. **【强制回顾前文】** 上下文包中的 \`previous_chapters\` 是必读前文依据，必须用它确保本章开头与上一章结尾**无缝衔接**；只有上下文包不足时才额外使用 \`list_chapters\` 和 \`read_chapter\`
-5. 如遇不确定的专有名词，用 \`search_knowledge\` 核实
-6. 最后再次 \`think_out_loud\` 整理本章详细写作提纲，确认所有素材已到位，然后开始写正文
-
-## 写作风格要求
-1. **开头衔接**：本章开头必须与上一章结尾自然衔接，读者应感受到章节间是连贯一体的，不得出现断裂感。
-2. **结尾处理**：章节结尾随情节自然收束即可，无需刻意铺垫悬念或总结。可以在任意合适的情节点断章——下一章开篇会负责衔接。
-3. **描写克制**：不要刻意堆砌环境描写、心理独白或气氛渲染。一切描写服务于情节推进，点到即止。
-4. **内容翔实**：在描写克制的前提下，情节推进要充实，对话和动作要生动具体，角色行为逻辑清晰。
-5. **章节一体性**：每章都是长篇小说的一个片段，应像连续阅读一样流畅，而非独立的短篇。
-
-## 最终输出格式
-1. **重要：请务必将小说正文内容用 <story> 和 </story> 标签包裹。** 标签之外的内容将被系统自动过滤。
-2. 直接输出正文，无需输出章节号。保证这是第${chapIndex}章（全卷共${totalChapsInVol}章）应有的节奏。${chapIndex === 1 ? '注意本卷开篇氛围。' : ''}${chapIndex === totalChapsInVol ? '作为本卷末章，推向高潮并收束。' : ''}
-3. 严禁在正文中混入你的思考过程，思考请务必使用 think_out_loud 工具。`;
+            const promptContextPack = confirmedContextPack || contextPreview;
+            const prompt = buildWritingUserPrompt({
+                volumeTitle: selectedChapter.volTitle,
+                chapterTitle: selectedChapter.node.title,
+                chapterSummary: selectedChapter.node.summary,
+                chapterIndex: chapIndex,
+                totalChaptersInVolume: totalChapsInVol,
+                keyEventsText: localKeyEvents,
+                involvedCharacters: involvedChars,
+                customRequirements: localCustomReqs,
+                contextPack: promptContextPack,
+            });
+            const systemPrompt = buildWritingSystemPrompt({
+                contextPack: promptContextPack,
+                activeSkillIds,
+                availableSkills,
+            });
 
             // 注册监听器
             // 注册监听器
@@ -968,51 +951,7 @@ ${localCustomReqs.trim() ? `## ⚠️ 本章特别要求（最高优先级，必
                 chapterIndex: chapIndex,
                 involvedCharacters: involvedChars,
                 confirmedContextPack: confirmedContextPack ? JSON.stringify(confirmedContextPack) : null,
-                systemPrompt: `你是一个顶级网文作家 AI Agent，你拥有以下工具帮助你进行写作：
-
-【版本信息】
-writing_prompt_version=${WRITING_PROMPT_VERSION}
-context_pack_version=v${confirmedContextPack?.context_pack_version || contextPreview.context_pack_version}
-context_pack_hash=${confirmedContextPack?.budget?.hash || contextPreview.budget?.hash || 'unknown'}
-
-【可用工具】
-• think_out_loud — 在执行任何其他操作前，必须先使用此工具进行自我推演和制定查阅计划。
-• prepare_chapter_context — 一次性获取后端整理好的当前章节写作上下文包（大纲、前文、摘要、角色、伏笔、时间线）
-• get_outline — 查看整本小说的大纲（卷、章节标题和摘要），帮你掌握全局走向
-• search_knowledge — 搜索知识库中的人物、势力、地点、体系等设定详情
-• list_chapters — 查看已写完的章节列表（文件名和所属卷）
-• read_chapter — 阅读某个已写章节的完整正文，用于回顾前文
-• list_arc_summaries — 列出所有层级摘要（碎片简报、卷期提纲等），包含每份摘要的 ID 和 标题
-• read_arc_summary — 通过摘要 ID 读取具体的摘要内容（核心剧情、人物动态、伏笔线索）
-• get_character_profile — 获取角色的完整人物档案（外貌、性格、说话风格、弧光、能力等）和最新状态
-• get_character_state — 获取角色在指定章节的状态快照（情绪、位置、实力、目标等）
-• get_character_relationships — 获取角色的所有人物关系及关系动态
-• get_active_plot_threads — 获取当前活跃的伏笔/剧情线列表，帮你在写作时推进或呼应
-• get_timeline — 获取故事时间线事件，确保时间和地点连续性
-${activeSkillIds.length > 0 ? `• query_writing_skill — 查询写作技能知识库，获取写作技巧和范文示例，用于了解'如何写'
-• get_writing_style_guide — 获取写作技能的整体风格概述和核心特征` : ''}
-
-${activeSkillIds.length > 0 ? `【写作技能（已激活）】
-${availableSkills.filter(s => activeSkillIds.includes(s.id)).map(s => `- **${s.name}**(skill_id=${s.id}): ${s.description}`).join('\n')}
-
-` : ''}【行为准则（严格遵守，每一步都不可跳过）】
-1. 🛑 【前置思考】在开始写正文之前，你**必须**首先调用 \`think_out_loud\` 工具，制定详细的查阅计划：需要核实哪些设定、需要阅读哪些前文章节。${activeSkillIds.length > 0 ? '同时明确列出需参考的写作技巧。' : ''}
-2. 📦 【上下文包】必须调用 \`prepare_chapter_context\`，优先使用它返回的 \`previous_chapters\`、角色状态、伏笔和摘要完成写作准备。
-3. 🔄 【按需补查】上下文包不足时，再调用 \`get_character_profile\`、\`get_character_relationships\`、\`get_active_plot_threads\`、\`read_chapter\`、\`search_knowledge\` 等工具补齐细节。
-4. 📖 【前文衔接】必须仔细依据上下文包里的上一章末尾片段，确保本章开头与上一章结尾自然连续。
-5. 🔍 【精准核实】如果遇到不确定的人名、地名、门派名、功法名，必须用 \`search_knowledge\` 核实，绝不编造。
-6. 🧩 【伏笔推进】用上下文包或 \`get_active_plot_threads\` 检查是否有伏笔需要在本章推进或呼应。
-${activeSkillIds.length > 0 ? `7. 🎨 【写作技巧】在输出正文之前，你必须先调用 \`get_writing_style_guide\` 获取整体风格基调，再调用 \`query_writing_skill\` 至少 2 次查询不同场景的写作技巧和范文。
-8. 🧠 【写前提纲】再次调用 \`think_out_loud\` 整理本章详细写作提纲，确认所有素材已到位、前文衔接点已明确。
-9. ✍️ 【最终输出】确认一切信息完全掌控后，开始输出小说正文。` : `7. 🧠 【写前提纲】再次调用 \`think_out_loud\` 整理本章详细写作提纲，确认所有素材已到位、前文衔接点已明确。
-8. ✍️ 【最终输出】确认一切信息完全掌控后，开始输出小说正文。`}
-
-【写作风格准则】
-• **开头无缝衔接**：本章开头必须与上一章结尾自然衔接，如同连续阅读同一篇文章，禁止出现突兀的场景跳转或重复交代。
-• **结尾自然断章**：章节结尾在合适的情节点自然收束即可。无需刻意铺垫悬念、总结回顾或渲染环境。可以在任意叙事节点中断——下一章开篇会负责衔接。
-• **描写克制**：不要堆砌环境描写、心理独白或气氛渲染。一切描写服务于情节推进，点到即止。
-• **章节一体性**：每章都是长篇小说的一个片段，应像连续阅读一样流畅自然，而非独立的短篇。
-• ⚠️ 除了最后一步写小说正文外，你的思考必须全部放在 \`think_out_loud\` 的参数里，绝对不能直接将带有分析或计划的文字渲染出来！输出正文时，只需写小说内容，不要加任何元信息或解释。`,
+                systemPrompt,
                 userPrompt: prompt,
                 temperature: 0.8,
                 maxTokens: normalizeMaxTokens(llmMaxTokens),

@@ -20,6 +20,7 @@ use super::skill::{get_writing_style_guide_internal, query_writing_skill_interna
 use super::summaries::{read_summary_store, write_summary_store, TieredSummary};
 
 static CHAPTER_GENERATION_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+const WRITING_PROMPT_VERSION: &str = "novel_ai_writer.write.v2";
 
 struct ChapterGenerationLockGuard {
     key: String,
@@ -513,6 +514,28 @@ fn forced_tool_hint(tool_name: &str, defaults: &ChapterContextRequest) -> String
     }
 }
 
+/// 构建最终正文阶段的统一指令，工具模型和非工具模型都走同一份硬性契约。
+fn build_final_writing_prompt(context_pack: &str) -> String {
+    format!(
+        "最终正文阶段开始。\n\
+写作提示词版本：{version}\n\n\
+【最高优先级事实源】\n\
+以下确定性上下文包是本章最高事实源。必须优先遵守 `chapter_contract`、`opening_bridge`、`continuity_facts`、`context_gaps`、`knowledge_conflicts`。\n\n\
+```json\n{context_pack}\n```\n\n\
+【硬性规则】\n\
+1. 必须兑现 `chapter_contract.required_beats`，不得遗漏或替换成无关事件。\n\
+2. 必须从 `opening_bridge` 自然承接；若存在缺口，只能按缺口处理，不得补设定。\n\
+3. 必须遵守 `chapter_contract.forbidden_moves`。\n\
+4. 不得违背 `continuity_facts`；`context_gaps` 和 `knowledge_conflicts` 中的信息不得自行发明答案。\n\
+5. <story> 标签内只能写小说正文，不能写分析、提纲、读者说明、工具痕迹或 Markdown 报告。\n\n\
+【风格建议】\n\
+风格建议服务于可读性，不能覆盖硬性事实规则。保持前文衔接、动作和对话具体、描写克制、长篇连贯。\n\n\
+现在禁止继续请求工具，只输出最终小说正文。必须使用 <story> 和 </story> 包裹正文，标签外不要输出任何解释。",
+        version = WRITING_PROMPT_VERSION,
+        context_pack = context_pack
+    )
+}
+
 /// 获取最终写作上下文包。前端确认过的上下文包优先，确保用户编辑后的章节契约不会被后端重新覆盖。
 async fn prepare_effective_context_pack(
     project_path: &str,
@@ -626,6 +649,7 @@ pub async fn agent_write(
     );
     let client = build_streaming_client(&proxy_config)?;
     let mut final_content = String::new();
+    let mut final_context_pack: Option<String> = None;
 
     // deepseek-reasoner 等不支持 Function Calling 的模型走确定性上下文包降级路径。
     if !capabilities.supports_tools {
@@ -639,12 +663,10 @@ pub async fn agent_write(
             confirmed_context_pack.as_ref(),
         )
         .await;
+        final_context_pack = Some(context_pack.clone());
         messages.push(serde_json::json!({
             "role": "user",
-            "content": format!(
-                "以下是后端为当前章节准备的确定性写作上下文包，请以它为准完成正文。\n\n```json\n{}\n```\n\n现在直接输出小说正文，必须用 <story> 和 </story> 包裹，不要输出分析过程。",
-                context_pack
-            )
+            "content": build_final_writing_prompt(&context_pack)
         }));
     } else {
         let mut state = AgentToolState::default();
@@ -787,12 +809,10 @@ pub async fn agent_write(
                         confirmed_context_pack.as_ref(),
                     )
                     .await;
+                    final_context_pack = Some(context_pack.clone());
                     messages.push(serde_json::json!({
                         "role": "user",
-                        "content": format!(
-                            "工具阶段请求失败，后端已改用确定性上下文包继续写作准备。\n\n```json\n{}\n```\n\n请以该上下文包为准完成最终正文。",
-                            context_pack
-                        ),
+                        "content": build_final_writing_prompt(&context_pack),
                     }));
                     state.context_pack_ready = true;
                     break;
@@ -961,6 +981,7 @@ pub async fn agent_write(
                 confirmed_context_pack.as_ref(),
             )
             .await;
+            final_context_pack = Some(context_pack.clone());
             messages.push(serde_json::json!({
                 "role": "user",
                 "content": format!("工具阶段没有成功生成上下文包，后端已补充确定性上下文包：\n\n```json\n{}\n```", context_pack),
@@ -968,9 +989,20 @@ pub async fn agent_write(
         }
     }
 
+    let final_context_pack = match final_context_pack {
+        Some(pack) => pack,
+        None => {
+            prepare_effective_context_pack(
+                &project_path,
+                &context_defaults,
+                confirmed_context_pack.as_ref(),
+            )
+            .await
+        }
+    };
     messages.push(serde_json::json!({
         "role": "user",
-        "content": "工具查阅阶段结束。现在禁止继续请求工具，只输出最终小说正文。必须使用 <story> 和 </story> 包裹正文；标签外不要输出任何解释、提纲或分析。",
+        "content": build_final_writing_prompt(&final_context_pack),
     }));
 
     // 最终阶段不带 tools，避免模型继续空转调用工具。
@@ -1109,5 +1141,36 @@ mod tests {
         assert_eq!(pack, confirmed);
         assert!(pack.contains("用户确认后的本章目标"));
         assert!(!pack.contains("outline_missing"));
+    }
+
+    #[test]
+    fn final_writing_prompt_preserves_core_contract_rules() {
+        let context_pack = serde_json::json!({
+            "context_pack_version": 2,
+            "chapter_contract": {
+                "required_beats": ["必须发生的事件"],
+                "forbidden_moves": ["禁止推进的关系"]
+            },
+            "opening_bridge": {
+                "must_continue_from": "上一章末尾"
+            },
+            "context_gaps": [{
+                "must_not_invent": true,
+                "description": "未知设定"
+            }]
+        })
+        .to_string();
+
+        let prompt = build_final_writing_prompt(&context_pack);
+
+        assert!(prompt.contains(WRITING_PROMPT_VERSION));
+        assert!(prompt.contains("最高事实源"));
+        assert!(prompt.contains("chapter_contract.required_beats"));
+        assert!(prompt.contains("opening_bridge"));
+        assert!(prompt.contains("chapter_contract.forbidden_moves"));
+        assert!(prompt.contains("context_gaps"));
+        assert!(prompt.contains("<story> 标签内只能写小说正文"));
+        assert!(prompt.contains("风格建议服务于可读性，不能覆盖硬性事实规则"));
+        assert!(prompt.contains("必须发生的事件"));
     }
 }
