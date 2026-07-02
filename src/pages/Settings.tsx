@@ -39,6 +39,9 @@ export function Settings() {
     const [maxTokens, setMaxTokens] = useState(String(normalizeMaxTokens(llmMaxTokens)));
     const [aiFlavorCheckEnabled, setAiFlavorCheckEnabled] = useState(qualityRuleConfig.aiFlavorCheckEnabled);
     const [aiFlavorTerms, setAiFlavorTerms] = useState(qualityRuleConfig.aiFlavorTerms);
+    const [forbiddenTerms, setForbiddenTerms] = useState(qualityRuleConfig.forbiddenTerms);
+    const [blockedRuleCodes, setBlockedRuleCodes] = useState(qualityRuleConfig.blockedRuleCodes);
+    const [warningRuleCodes, setWarningRuleCodes] = useState(qualityRuleConfig.warningRuleCodes);
     const [minTargetRatio, setMinTargetRatio] = useState(String(Math.round(qualityRuleConfig.minTargetRatio * 100)));
     const [shortOutputBlockChars, setShortOutputBlockChars] = useState(String(qualityRuleConfig.shortOutputBlockChars));
     const [shortOutputWarnChars, setShortOutputWarnChars] = useState(String(qualityRuleConfig.shortOutputWarnChars));
@@ -66,6 +69,9 @@ export function Settings() {
         setMaxTokens(String(normalizeMaxTokens(llmMaxTokens)));
         setAiFlavorCheckEnabled(qualityRuleConfig.aiFlavorCheckEnabled);
         setAiFlavorTerms(qualityRuleConfig.aiFlavorTerms);
+        setForbiddenTerms(qualityRuleConfig.forbiddenTerms);
+        setBlockedRuleCodes(qualityRuleConfig.blockedRuleCodes);
+        setWarningRuleCodes(qualityRuleConfig.warningRuleCodes);
         setMinTargetRatio(String(Math.round(qualityRuleConfig.minTargetRatio * 100)));
         setShortOutputBlockChars(String(qualityRuleConfig.shortOutputBlockChars));
         setShortOutputWarnChars(String(qualityRuleConfig.shortOutputWarnChars));
@@ -87,6 +93,9 @@ export function Settings() {
             setQualityRuleConfig({
                 aiFlavorCheckEnabled,
                 aiFlavorTerms,
+                forbiddenTerms,
+                blockedRuleCodes,
+                warningRuleCodes,
                 minTargetRatio: Math.min(1, Math.max(0.1, Number(minTargetRatio) / 100 || 0.65)),
                 shortOutputBlockChars: Math.max(0, Number(shortOutputBlockChars) || 200),
                 shortOutputWarnChars: Math.max(0, Number(shortOutputWarnChars) || 600),
@@ -94,12 +103,12 @@ export function Settings() {
             setAutoSaved(true);
             setTimeout(() => setAutoSaved(false), 2500);
         }, 1500);
-    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, maxTokens, aiFlavorCheckEnabled, aiFlavorTerms, minTargetRatio, shortOutputBlockChars, shortOutputWarnChars, setLlmProvider, setLlmEndpoint, setLlmApiKey, setLlmModel, setLlmProxyEnabled, setLlmProxyUrl, setLlmDebugEnabled, setLlmLongContextEnabled, setLlmMaxTokens, setQualityRuleConfig]);
+    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, maxTokens, aiFlavorCheckEnabled, aiFlavorTerms, forbiddenTerms, blockedRuleCodes, warningRuleCodes, minTargetRatio, shortOutputBlockChars, shortOutputWarnChars, setLlmProvider, setLlmEndpoint, setLlmApiKey, setLlmModel, setLlmProxyEnabled, setLlmProxyUrl, setLlmDebugEnabled, setLlmLongContextEnabled, setLlmMaxTokens, setQualityRuleConfig]);
 
     useEffect(() => {
         scheduleAutoSave();
         return () => { if (autoSaveRef.current) clearTimeout(autoSaveRef.current); };
-    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, maxTokens, aiFlavorCheckEnabled, aiFlavorTerms, minTargetRatio, shortOutputBlockChars, shortOutputWarnChars, scheduleAutoSave]);
+    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, maxTokens, aiFlavorCheckEnabled, aiFlavorTerms, forbiddenTerms, blockedRuleCodes, warningRuleCodes, minTargetRatio, shortOutputBlockChars, shortOutputWarnChars, scheduleAutoSave]);
 
     const handleProviderChange = (nextProvider: LlmProvider) => {
         const preset = getProviderPreset(nextProvider);
@@ -449,6 +458,38 @@ export function Settings() {
                                 rows={4}
                                 className="mt-1 w-full bg-background border border-border/50 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 disabled:opacity-50 resize-none"
                             />
+                        </div>
+
+                        <div>
+                            <label className="text-xs text-muted-foreground">禁用词/禁用句式</label>
+                            <textarea
+                                value={forbiddenTerms}
+                                onChange={(e) => setForbiddenTerms(e.target.value)}
+                                rows={3}
+                                className="mt-1 w-full bg-background border border-border/50 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
+                                placeholder="每行一条；命中后按 custom_forbidden_phrase 规则处理"
+                            />
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            <div>
+                                <label className="text-xs text-muted-foreground">阻断级规则 code</label>
+                                <textarea
+                                    value={blockedRuleCodes}
+                                    onChange={(e) => setBlockedRuleCodes(e.target.value)}
+                                    rows={5}
+                                    className="mt-1 w-full bg-background border border-border/50 rounded-lg px-3 py-2 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
+                                />
+                            </div>
+                            <div>
+                                <label className="text-xs text-muted-foreground">提醒级规则 code</label>
+                                <textarea
+                                    value={warningRuleCodes}
+                                    onChange={(e) => setWarningRuleCodes(e.target.value)}
+                                    rows={5}
+                                    className="mt-1 w-full bg-background border border-border/50 rounded-lg px-3 py-2 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
+                                />
+                            </div>
                         </div>
 
                         <div className="rounded-lg border border-border/40 bg-background/50 px-4 py-3 text-xs text-muted-foreground leading-relaxed">

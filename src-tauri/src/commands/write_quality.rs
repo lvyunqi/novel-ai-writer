@@ -52,6 +52,10 @@ pub struct QualityMetrics {
     pub required_beats_total: usize,
     pub required_beats_missing: usize,
     pub opening_bridge_checked: bool,
+    pub character_state_conflicts: usize,
+    pub plot_thread_regressions: usize,
+    pub timeline_order_anomalies: usize,
+    pub custom_forbidden_hits: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +79,12 @@ pub struct QualityContext {
     pub opening_bridge_excerpt: Option<String>,
     pub required_beats: Option<Vec<String>>,
     #[serde(default)]
+    pub character_states: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub plot_threads: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub timelines: Vec<serde_json::Value>,
+    #[serde(default)]
     pub rule_config: Option<QualityRuleConfig>,
 }
 
@@ -83,6 +93,12 @@ pub struct QualityRuleConfig {
     pub ai_flavor_check_enabled: Option<bool>,
     #[serde(default)]
     pub ai_flavor_terms: Vec<String>,
+    #[serde(default)]
+    pub forbidden_terms: Vec<String>,
+    #[serde(default)]
+    pub blocked_rule_codes: Vec<String>,
+    #[serde(default)]
+    pub warning_rule_codes: Vec<String>,
     pub min_target_ratio: Option<f64>,
     pub short_output_block_chars: Option<usize>,
     pub short_output_warn_chars: Option<usize>,
@@ -175,6 +191,41 @@ fn normalize_text(input: &str) -> String {
         .filter(|c| c.is_alphanumeric() || is_cjk(*c))
         .collect::<String>()
         .to_lowercase()
+}
+
+fn normalized_contains(text: &str, needle: &str) -> bool {
+    let needle = normalize_text(needle);
+    !needle.is_empty() && text.contains(&needle)
+}
+
+fn json_string<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(|item| item.as_str())
+}
+
+fn nested_value<'a>(value: &'a serde_json::Value, path: &[&str]) -> Option<&'a serde_json::Value> {
+    let mut current = value;
+    for key in path {
+        current = current.get(*key)?;
+    }
+    Some(current)
+}
+
+fn nested_string(value: &serde_json::Value, path: &[&str]) -> Option<String> {
+    nested_value(value, path)
+        .and_then(|item| item.as_str())
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn issue_code_set(codes: &[String]) -> Vec<String> {
+    codes
+        .iter()
+        .flat_map(|line| line.split(&[',', '，', '\n', '\r'][..]))
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -527,6 +578,237 @@ fn detect_missing_required_beats(
     (beats.len(), missing.len())
 }
 
+fn detect_custom_forbidden_terms(
+    text: &str,
+    issues: &mut Vec<QualityIssue>,
+    rules: Option<&QualityRuleConfig>,
+) -> usize {
+    let Some(rules) = rules else {
+        return 0;
+    };
+    let lower = text.to_lowercase();
+    let hits = rules
+        .forbidden_terms
+        .iter()
+        .map(|term| term.trim())
+        .filter(|term| !term.is_empty())
+        .filter(|term| lower.contains(&term.to_lowercase()))
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+
+    if !hits.is_empty() {
+        issues.push(make_issue(
+            "custom_forbidden_phrase",
+            QualitySeverity::Warning,
+            "正文命中用户配置的禁用词或禁用句式。",
+            Some(hits.join("，")),
+            "在设置页调整禁用词，或替换正文中的对应表达。",
+        ));
+    }
+
+    hits.len()
+}
+
+fn detect_character_state_conflicts(
+    text: &str,
+    context: Option<&QualityContext>,
+    issues: &mut Vec<QualityIssue>,
+) -> usize {
+    let Some(context) = context else {
+        return 0;
+    };
+    let normalized = normalize_text(text);
+    let mut conflicts = 0;
+
+    for character in &context.character_states {
+        let name = nested_string(character, &["profile", "name"])
+            .or_else(|| json_string(character, "name").map(ToOwned::to_owned))
+            .unwrap_or_default();
+        if name.is_empty() || !normalized_contains(&normalized, &name) {
+            continue;
+        }
+
+        if let Some(location) = nested_string(character, &["latest_state", "snapshot", "location"])
+        {
+            let negated_location = [
+                format!("不在{}", location),
+                format!("并不在{}", location),
+                format!("从未到过{}", location),
+                format!("还没到{}", location),
+                format!("没有去{}", location),
+            ];
+            if negated_location
+                .iter()
+                .any(|phrase| normalized_contains(&normalized, phrase))
+            {
+                conflicts += 1;
+                issues.push(make_issue(
+                    "character_state_conflict",
+                    QualitySeverity::Blocked,
+                    &format!("角色「{}」的位置与最新状态快照明显冲突。", name),
+                    Some(format!("最新位置：{}", location)),
+                    "检查角色状态快照或正文位置描写，确认后再写入长期记忆。",
+                ));
+                continue;
+            }
+        }
+
+        if let Some(physical_state) =
+            nested_string(character, &["latest_state", "snapshot", "physical_state"])
+        {
+            let death_terms = ["已死", "死亡", "身亡", "死去", "尸体"];
+            if death_terms.iter().any(|term| physical_state.contains(term)) {
+                let action_terms = ["开口", "说", "站起", "走", "奔", "笑", "抬手", "出剑"];
+                if action_terms
+                    .iter()
+                    .any(|term| normalized_contains(&normalized, term))
+                {
+                    conflicts += 1;
+                    issues.push(make_issue(
+                        "character_state_conflict",
+                        QualitySeverity::Blocked,
+                        &format!("角色「{}」的身体状态与正文动作明显冲突。", name),
+                        Some(format!("最新身体状态：{}", physical_state)),
+                        "如果是回忆或幻象，请在正文中明确；否则修正角色状态或动作描写。",
+                    ));
+                }
+            }
+        }
+    }
+
+    conflicts
+}
+
+fn plot_thread_status(thread: &serde_json::Value) -> String {
+    nested_string(thread, &["attributes", "status"])
+        .or_else(|| json_string(thread, "status").map(ToOwned::to_owned))
+        .unwrap_or_default()
+}
+
+fn detect_plot_thread_regressions(
+    text: &str,
+    context: Option<&QualityContext>,
+    issues: &mut Vec<QualityIssue>,
+) -> usize {
+    let Some(context) = context else {
+        return 0;
+    };
+    let normalized = normalize_text(text);
+    let mut regressions = 0;
+
+    for thread in &context.plot_threads {
+        let status = plot_thread_status(thread);
+        if !matches!(status.as_str(), "resolved" | "partially_resolved") {
+            continue;
+        }
+        let name = json_string(thread, "name").unwrap_or("伏笔");
+        let description = json_string(thread, "description").unwrap_or("");
+        let anchors = unique_keywords(&format!("{} {}", name, description), 2, 8);
+        if anchors.is_empty() || !anchors.iter().any(|anchor| normalized.contains(anchor)) {
+            continue;
+        }
+        let regression_terms = [
+            "仍未解开",
+            "尚未揭开",
+            "还没有答案",
+            "再次成谜",
+            "毫无头绪",
+            "无人知道",
+        ];
+        if regression_terms
+            .iter()
+            .any(|term| normalized_contains(&normalized, term))
+        {
+            regressions += 1;
+            issues.push(make_issue(
+                "plot_thread_regression",
+                QualitySeverity::Blocked,
+                &format!("伏笔「{}」疑似从已解决状态倒退为未解决。", name),
+                Some(format!("当前伏笔状态：{}", status)),
+                "核对伏笔状态；如是新层级谜团，请在状态更新中创建新伏笔而不是回滚旧伏笔。",
+            ));
+        }
+    }
+
+    regressions
+}
+
+fn timeline_order(entry: &serde_json::Value) -> Option<i64> {
+    nested_value(entry, &["attributes", "event_order"])
+        .and_then(|value| value.as_i64())
+        .or_else(|| {
+            nested_value(entry, &["attributes", "chapter_order"]).and_then(|value| value.as_i64())
+        })
+}
+
+fn timeline_anchors(entry: &serde_json::Value) -> Vec<String> {
+    let name = json_string(entry, "name").unwrap_or("");
+    let description = json_string(entry, "description").unwrap_or("");
+    let mut anchors = Vec::new();
+    for value in [name, description] {
+        let normalized = normalize_text(value);
+        if normalized.chars().count() >= 2 && !anchors.iter().any(|item| item == &normalized) {
+            anchors.push(normalized);
+        }
+        for chunk in cjk_chunks(value, 4) {
+            if !anchors.iter().any(|item| item == &chunk) {
+                anchors.push(chunk);
+            }
+        }
+    }
+    anchors
+}
+
+fn detect_timeline_order_anomalies(
+    text: &str,
+    context: Option<&QualityContext>,
+    issues: &mut Vec<QualityIssue>,
+) -> usize {
+    let Some(context) = context else {
+        return 0;
+    };
+    let normalized = normalize_text(text);
+    let mut mentioned = context
+        .timelines
+        .iter()
+        .filter_map(|entry| {
+            let order = timeline_order(entry)?;
+            let (_, position) = timeline_anchors(entry)
+                .into_iter()
+                .filter_map(|anchor| normalized.find(&anchor).map(|position| (anchor, position)))
+                .min_by_key(|(_, position)| *position)?;
+            Some((
+                order,
+                position,
+                json_string(entry, "name").unwrap_or("时间线事件"),
+            ))
+        })
+        .collect::<Vec<_>>();
+    mentioned.sort_by_key(|(_, position, _)| *position);
+
+    let mut anomalies = 0;
+    for pair in mentioned.windows(2) {
+        let (left_order, _, left_name) = pair[0];
+        let (right_order, _, right_name) = pair[1];
+        if left_order > right_order {
+            anomalies += 1;
+            issues.push(make_issue(
+                "timeline_order_anomaly",
+                QualitySeverity::Warning,
+                "正文提及的时间线事件顺序疑似与已知事件顺序相反。",
+                Some(format!(
+                    "正文先出现「{}」(order={})，后出现「{}」(order={})",
+                    left_name, left_order, right_name, right_order
+                )),
+                "如果是倒叙请确认表达清楚；否则调整事件先后或时间线状态。",
+            ));
+            break;
+        }
+    }
+
+    anomalies
+}
+
 fn check_finish_reason(finish_reason: Option<&str>, issues: &mut Vec<QualityIssue>) {
     let Some(reason) = finish_reason.map(str::trim).filter(|s| !s.is_empty()) else {
         return;
@@ -571,6 +853,21 @@ fn status_from_issues(issues: &[QualityIssue]) -> QualityStatus {
         QualityStatus::Pass
     } else {
         QualityStatus::Warning
+    }
+}
+
+fn apply_rule_severity_overrides(issues: &mut [QualityIssue], rules: Option<&QualityRuleConfig>) {
+    let Some(rules) = rules else {
+        return;
+    };
+    let blocked = issue_code_set(&rules.blocked_rule_codes);
+    let warning = issue_code_set(&rules.warning_rule_codes);
+    for issue in issues {
+        if blocked.iter().any(|code| code == &issue.code) {
+            issue.severity = QualitySeverity::Blocked;
+        } else if warning.iter().any(|code| code == &issue.code) {
+            issue.severity = QualitySeverity::Warning;
+        }
     }
 }
 
@@ -700,9 +997,15 @@ pub fn analyze_write_quality(
     let repeated_phrases = count_repeated_phrases(check_text, &mut issues);
     let engineering_leak_count = detect_engineering_leaks(check_text, &mut issues, rules);
     let markdown_leak_count = detect_markdown_or_json_leaks(check_text, &mut issues);
+    let custom_forbidden_hits = detect_custom_forbidden_terms(check_text, &mut issues, rules);
     let opening_bridge_checked = detect_opening_bridge_gap(check_text, context, &mut issues);
     let (required_beats_total, required_beats_missing) =
         detect_missing_required_beats(check_text, context, &mut issues);
+    let character_state_conflicts =
+        detect_character_state_conflicts(check_text, context, &mut issues);
+    let plot_thread_regressions = detect_plot_thread_regressions(check_text, context, &mut issues);
+    let timeline_order_anomalies = detect_timeline_order_anomalies(check_text, context, &mut issues);
+    apply_rule_severity_overrides(&mut issues, rules);
     let status = status_from_issues(&issues);
     let suggested_actions = dedupe_actions(&issues);
 
@@ -723,6 +1026,10 @@ pub fn analyze_write_quality(
             required_beats_total,
             required_beats_missing,
             opening_bridge_checked,
+            character_state_conflicts,
+            plot_thread_regressions,
+            timeline_order_anomalies,
+            custom_forbidden_hits,
         },
         suggested_actions,
         story_text: if story_text.is_empty() {
@@ -762,6 +1069,7 @@ pub async fn check_write_quality(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn analyze(raw: &str) -> QualityReport {
         analyze_write_quality("", Some(raw), Some(1000), true, Some("stop"), None)
@@ -832,7 +1140,9 @@ mod tests {
                 min_target_ratio: Some(0.3),
                 short_output_block_chars: Some(20),
                 short_output_warn_chars: Some(40),
+                ..Default::default()
             }),
+            ..Default::default()
         };
         let story = "<story>作为AI，我将根据已有情节继续写作。林照推门入雨，街灯在水面碎成细金。他把铜符压进袖中，沿着旧巷绕开巡夜人的灯影，心里只记着沈砚临别前那句城北水闸已经换防。</story>";
 
@@ -862,7 +1172,9 @@ mod tests {
                 min_target_ratio: Some(0.2),
                 short_output_block_chars: Some(0),
                 short_output_warn_chars: Some(0),
+                ..Default::default()
             }),
+            ..Default::default()
         };
 
         let report = analyze_write_quality(
@@ -919,6 +1231,7 @@ mod tests {
             ),
             required_beats: None,
             rule_config: None,
+            ..Default::default()
         };
         let story = "<story>天亮时，南山的桃花开得正盛。少女沿着山路慢慢走来，篮中放着刚采下的草药。</story>";
         let report = analyze_write_quality(
@@ -946,6 +1259,7 @@ mod tests {
                 "沈砚发现城北水闸已经换防".to_string(),
             ]),
             rule_config: None,
+            ..Default::default()
         };
         let story = "<story>林照把铜符放在桌上。雨声渐密，屋里的灯火安静燃着。</story>";
         let report = analyze_write_quality(
@@ -963,5 +1277,111 @@ mod tests {
             .issues
             .iter()
             .any(|issue| issue.code == "required_beats_missing"));
+    }
+    #[test]
+    fn configurable_rules_can_block_custom_forbidden_terms() {
+        let context = QualityContext {
+            rule_config: Some(QualityRuleConfig {
+                forbidden_terms: vec!["旁白解释".to_string()],
+                blocked_rule_codes: vec!["custom_forbidden_phrase".to_string()],
+                short_output_block_chars: Some(0),
+                short_output_warn_chars: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let story = "<story>林照推门入雨，旁白解释在这里不该出现。他很快收住心神，把铜符贴进袖口，沿着石阶去找沈砚留下的暗号。</story>";
+        let report =
+            analyze_write_quality("", Some(story), Some(20), true, Some("stop"), Some(&context));
+
+        assert_eq!(report.metrics.custom_forbidden_hits, 1);
+        assert_eq!(report.status, QualityStatus::Blocked);
+        assert!(report.issues.iter().any(|issue| {
+            issue.code == "custom_forbidden_phrase" && issue.severity == QualitySeverity::Blocked
+        }));
+    }
+
+    #[test]
+    fn detects_character_state_location_conflict() {
+        let context = QualityContext {
+            character_states: vec![json!({
+                "profile": { "name": "林照" },
+                "latest_state": { "snapshot": { "location": "城北水闸" } }
+            })],
+            rule_config: Some(QualityRuleConfig {
+                short_output_block_chars: Some(0),
+                short_output_warn_chars: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let story = "<story>林照并不在城北水闸，他却突然从南山旧道折返，像是完全忘了上一章已经抵达水闸前的事实。</story>";
+        let report =
+            analyze_write_quality("", Some(story), Some(20), true, Some("stop"), Some(&context));
+
+        assert_eq!(report.metrics.character_state_conflicts, 1);
+        assert!(report
+            .issues
+            .iter()
+            .any(|issue| issue.code == "character_state_conflict"));
+    }
+
+    #[test]
+    fn detects_resolved_plot_thread_regression() {
+        let context = QualityContext {
+            plot_threads: vec![json!({
+                "name": "铜符真相",
+                "description": "铜符真相已经揭开",
+                "attributes": { "status": "resolved" }
+            })],
+            rule_config: Some(QualityRuleConfig {
+                short_output_block_chars: Some(0),
+                short_output_warn_chars: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let story = "<story>铜符真相仍未解开，林照望着裂纹，只觉得这一切再次成谜，仿佛此前的证词都被雨水洗空。</story>";
+        let report =
+            analyze_write_quality("", Some(story), Some(20), true, Some("stop"), Some(&context));
+
+        assert_eq!(report.metrics.plot_thread_regressions, 1);
+        assert!(report
+            .issues
+            .iter()
+            .any(|issue| issue.code == "plot_thread_regression"));
+    }
+
+    #[test]
+    fn detects_timeline_order_anomaly() {
+        let context = QualityContext {
+            timelines: vec![
+                json!({
+                    "name": "点燃铜符",
+                    "description": "沈砚在城北水闸前点燃铜符",
+                    "attributes": { "event_order": 1 }
+                }),
+                json!({
+                    "name": "水闸换防",
+                    "description": "城北水闸完成换防",
+                    "attributes": { "event_order": 2 }
+                }),
+            ],
+            rule_config: Some(QualityRuleConfig {
+                short_output_block_chars: Some(0),
+                short_output_warn_chars: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let story = "<story>水闸换防之后，沈砚才在城北水闸前点燃铜符，林照听见暗渠深处传来的钟声。</story>";
+        let report =
+            analyze_write_quality("", Some(story), Some(20), true, Some("stop"), Some(&context));
+
+        assert_eq!(report.metrics.timeline_order_anomalies, 1);
+        assert!(report
+            .issues
+            .iter()
+            .any(|issue| issue.code == "timeline_order_anomaly"));
     }
 }

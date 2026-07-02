@@ -36,6 +36,11 @@ const splitDraftLines = (text: string) => text
 
 const chapterFilename = (title: string) => `${title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
 
+const splitConfigLines = (text: string) => text
+    .split(/[\n,，]/)
+    .map(term => term.trim())
+    .filter(Boolean);
+
 export function Write() {
     const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, qualityRuleConfig, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds, addLlmDebugLog } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
@@ -134,10 +139,7 @@ export function Write() {
     }, [contextPreview, contractDraft.targetWords]);
 
     const getQualityContext = useCallback((): QualityContext | undefined => {
-        const aiFlavorTerms = qualityRuleConfig.aiFlavorTerms
-            .split(/[\n,，]/)
-            .map(term => term.trim())
-            .filter(Boolean);
+        const aiFlavorTerms = splitConfigLines(qualityRuleConfig.aiFlavorTerms);
         const bridge = contextPreview?.opening_bridge?.available
             ? contextPreview.opening_bridge.previous_tail_excerpt
             : undefined;
@@ -148,9 +150,15 @@ export function Write() {
         return {
             opening_bridge_excerpt: bridge,
             required_beats: beats.length > 0 ? beats : undefined,
+            character_states: contextPreview?.characters,
+            plot_threads: contextPreview?.active_plot_threads,
+            timelines: contextPreview?.timelines,
             rule_config: {
                 ai_flavor_check_enabled: qualityRuleConfig.aiFlavorCheckEnabled,
                 ai_flavor_terms: aiFlavorTerms,
+                forbidden_terms: splitConfigLines(qualityRuleConfig.forbiddenTerms),
+                blocked_rule_codes: splitConfigLines(qualityRuleConfig.blockedRuleCodes),
+                warning_rule_codes: splitConfigLines(qualityRuleConfig.warningRuleCodes),
                 min_target_ratio: qualityRuleConfig.minTargetRatio,
                 short_output_block_chars: qualityRuleConfig.shortOutputBlockChars,
                 short_output_warn_chars: qualityRuleConfig.shortOutputWarnChars,
@@ -1493,6 +1501,12 @@ export function Write() {
                                                         <div className="opacity-70">必写点</div>
                                                         <div className="font-semibold">
                                                             {qualityReport.metrics.required_beats_missing}/{qualityReport.metrics.required_beats_total}
+                                                        </div>
+                                                    </div>
+                                                    <div>
+                                                        <div className="opacity-70">状态/伏笔/时间线</div>
+                                                        <div className="font-semibold">
+                                                            {qualityReport.metrics.character_state_conflicts}/{qualityReport.metrics.plot_thread_regressions}/{qualityReport.metrics.timeline_order_anomalies}
                                                         </div>
                                                     </div>
                                                 </div>

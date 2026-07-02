@@ -57,6 +57,12 @@ export interface QualityRuleConfig {
     aiFlavorCheckEnabled: boolean
     /** AI 味/模型自述句式，逗号或换行分隔 */
     aiFlavorTerms: string
+    /** 用户配置的禁用词/句式，逗号或换行分隔 */
+    forbiddenTerms: string
+    /** 强制视为阻断的质检 issue code */
+    blockedRuleCodes: string
+    /** 强制视为提醒的质检 issue code */
+    warningRuleCodes: string
     /** 低于目标字数多少比例时提示 */
     minTargetRatio: number
     /** 低于多少有效字数直接阻断 */
@@ -68,6 +74,29 @@ export interface QualityRuleConfig {
 export const DEFAULT_QUALITY_RULE_CONFIG: QualityRuleConfig = {
     aiFlavorCheckEnabled: true,
     aiFlavorTerms: '作为AI\n作为 ai\n语言模型\n我将根据\n以下是',
+    forbiddenTerms: '',
+    blockedRuleCodes: [
+        'story_tag_unclosed',
+        'story_tag_malformed',
+        'story_tag_empty',
+        'empty_output',
+        'too_short_output',
+        'repeated_phrase_loop',
+        'character_state_conflict',
+        'plot_thread_regression',
+    ].join('\n'),
+    warningRuleCodes: [
+        'story_tag_missing',
+        'short_output_warning',
+        'below_target_words',
+        'engineering_term_leak',
+        'ai_flavor_phrase',
+        'markdown_or_json_leak',
+        'opening_bridge_missing',
+        'required_beats_missing',
+        'timeline_order_anomaly',
+        'custom_forbidden_phrase',
+    ].join('\n'),
     minTargetRatio: 0.65,
     shortOutputBlockChars: 200,
     shortOutputWarnChars: 600,

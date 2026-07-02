@@ -138,6 +138,10 @@ export interface QualityMetrics {
     required_beats_total: number;
     required_beats_missing: number;
     opening_bridge_checked: boolean;
+    character_state_conflicts: number;
+    plot_thread_regressions: number;
+    timeline_order_anomalies: number;
+    custom_forbidden_hits: number;
 }
 
 export interface QualityReport {
@@ -152,12 +156,18 @@ export interface QualityReport {
 export interface QualityContext {
     opening_bridge_excerpt?: string;
     required_beats?: string[];
+    character_states?: Array<Record<string, unknown>>;
+    plot_threads?: Array<Record<string, unknown>>;
+    timelines?: Array<Record<string, unknown>>;
     rule_config?: QualityRuleConfig;
 }
 
 export interface QualityRuleConfig {
     ai_flavor_check_enabled?: boolean;
     ai_flavor_terms?: string[];
+    forbidden_terms?: string[];
+    blocked_rule_codes?: string[];
+    warning_rule_codes?: string[];
     min_target_ratio?: number;
     short_output_block_chars?: number;
     short_output_warn_chars?: number;

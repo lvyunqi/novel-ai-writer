@@ -22,9 +22,11 @@
 - P2 writing prompt contract is implemented: Write uses versioned prompt templates, final backend generation uses one hard-rule prompt for tool and non-tool models, and prompt contract string tests guard required constraints.
 - P0 ContextPackV2 relationship/style gaps are implemented: continuity facts include confirmed relationships, and context preview can inject skill-derived executable style directives with banned phrases, pacing, emotion methods, and source entries.
 - P0 ContextPackV2 edge cases are implemented: chapter matching supports id/filename/index, volume title/folder matching is normalized, outline fallback returns nearby gap context, long-context previous chapters are ordered by foundation/checkpoint/recent relevance, and the writing UI shows char/token budget plus truncation risk.
+- P3 Quality Gate structural governance is implemented: local checks can flag character-state conflicts, resolved plot-thread regressions, timeline order anomalies, custom forbidden phrases, and user-configured warning/blocking severities.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added P3 structural quality rules: Write now sends context-preview character states, plot threads, timelines, and configurable rule lists into `check_write_quality`; backend deterministic checks cover state conflicts, plot rollback, timeline order, forbidden phrases, and severity overrides; Settings exposes the new rule governance fields.
 - Added P0 context edge handling: preview/write requests now pass chapter id, filename, and volume folder; backend matching uses those anchors before title/index fallback; long context selects chronological foundation/checkpoint/recent chapters; budget metadata now includes chars, window hint, usage ratio, and truncation risk for the writing page.
 - Added P0 relationship/style context: relationship facts now flow into legacy/v2 context packs and `continuity_facts`, while `preview_chapter_context` accepts active skill IDs and derives `StyleDirectives` from activated skill guides/search entries with safe fallback rules.
 - Added P2 prompt contract extraction: `src/lib/writingPrompt.ts` now owns the versioned writing system/user prompts, separates hard fact rules from style advice, turns skill usage into chapter execution instructions, and backend final generation reuses one contract prompt for both tool and non-tool model paths.
@@ -40,11 +42,11 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Continue with P3 Quality Gate gaps: role-state conflicts, plot-thread rollback detection, timeline order anomalies, and configurable severity levels.
+- Continue with P5 Stage 3 global skill synthesis: style portrait, pacing model, emotion modules, character-shaping methods, dialogue methods, ending-hook model, and banned-writing patterns.
 
 ## Verification Baseline
 - `cargo test --manifest-path src-tauri/Cargo.toml llm_shared::tests -- --nocapture` passed: 9 tests.
-- `cargo test --manifest-path src-tauri/Cargo.toml write_quality -- --nocapture` passed: 9 tests.
+- `cargo test --manifest-path src-tauri/Cargo.toml write_quality -- --nocapture` passed for P3 structural quality rules: 13 tests.
 - `cargo test --manifest-path src-tauri/Cargo.toml agent_context -- --nocapture` passed: 7 tests.
 - `cargo test --manifest-path src-tauri/Cargo.toml agent::tests -- --nocapture` passed: 3 tests.
 - `cargo test --manifest-path src-tauri/Cargo.toml state_delta -- --nocapture` passed: 14 tests.
