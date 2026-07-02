@@ -45,6 +45,16 @@ pub struct ProjectStyleSkillResult {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ProjectStyleSampleResult {
+    pub skill: SkillMeta,
+    pub entry: Option<SkillKBEntry>,
+    pub created: bool,
+    pub skipped: bool,
+    pub reason: String,
+    pub similarity: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SourceNovel {
     pub id: String,
     pub title: String,
@@ -1220,6 +1230,132 @@ fn compact_text_sample(text: &str, sample_chars: usize) -> String {
         .rev()
         .collect::<String>();
     format!("{}……{}", head, tail)
+}
+
+#[derive(Debug, Clone, Default)]
+struct StyleFingerprint {
+    avg_sentence_len: f64,
+    avg_paragraph_len: f64,
+    dialogue_ratio: f64,
+    short_sentence_ratio: f64,
+    long_sentence_ratio: f64,
+    comma_density: f64,
+    exclamation_density: f64,
+    question_density: f64,
+    semicolon_density: f64,
+    paragraph_count: f64,
+}
+
+impl StyleFingerprint {
+    fn to_vec(&self) -> [f64; 10] {
+        [
+            self.avg_sentence_len / 60.0,
+            self.avg_paragraph_len / 260.0,
+            self.dialogue_ratio,
+            self.short_sentence_ratio,
+            self.long_sentence_ratio,
+            self.comma_density * 20.0,
+            self.exclamation_density * 60.0,
+            self.question_density * 60.0,
+            self.semicolon_density * 80.0,
+            self.paragraph_count / 80.0,
+        ]
+    }
+}
+
+fn sentence_delimiter(ch: char) -> bool {
+    matches!(ch, '。' | '！' | '？' | '!' | '?' | '…')
+}
+
+fn build_style_fingerprint(text: &str) -> StyleFingerprint {
+    let paragraphs = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    let paragraph_count = paragraphs.len().max(1) as f64;
+    let char_count = text.chars().filter(|ch| !ch.is_whitespace()).count().max(1) as f64;
+    let paragraph_chars = paragraphs
+        .iter()
+        .map(|line| line.chars().filter(|ch| !ch.is_whitespace()).count())
+        .sum::<usize>() as f64;
+
+    let mut sentence_lens = Vec::new();
+    let mut current_len = 0usize;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        current_len += 1;
+        if sentence_delimiter(ch) {
+            sentence_lens.push(current_len);
+            current_len = 0;
+        }
+    }
+    if current_len > 0 {
+        sentence_lens.push(current_len);
+    }
+    let sentence_count = sentence_lens.len().max(1) as f64;
+    let avg_sentence_len = sentence_lens.iter().sum::<usize>() as f64 / sentence_count;
+    let short_sentence_ratio =
+        sentence_lens.iter().filter(|len| **len <= 18).count() as f64 / sentence_count;
+    let long_sentence_ratio =
+        sentence_lens.iter().filter(|len| **len >= 55).count() as f64 / sentence_count;
+    let dialogue_lines = paragraphs
+        .iter()
+        .filter(|line| {
+            line.starts_with('“')
+                || line.starts_with('"')
+                || line.contains('”')
+                || line.contains("道：")
+                || line.contains("说：")
+        })
+        .count() as f64;
+
+    let count_marks = |marks: &[char]| -> f64 {
+        text.chars()
+            .filter(|ch| marks.iter().any(|mark| mark == ch))
+            .count() as f64
+            / char_count
+    };
+
+    StyleFingerprint {
+        avg_sentence_len,
+        avg_paragraph_len: paragraph_chars / paragraph_count,
+        dialogue_ratio: dialogue_lines / paragraph_count,
+        short_sentence_ratio,
+        long_sentence_ratio,
+        comma_density: count_marks(&['，', ',']),
+        exclamation_density: count_marks(&['！', '!']),
+        question_density: count_marks(&['？', '?']),
+        semicolon_density: count_marks(&['；', ';']),
+        paragraph_count,
+    }
+}
+
+fn style_similarity(a: &StyleFingerprint, b: &StyleFingerprint) -> f64 {
+    let av = a.to_vec();
+    let bv = b.to_vec();
+    let distance = av
+        .iter()
+        .zip(bv.iter())
+        .map(|(left, right)| {
+            let diff = left - right;
+            diff * diff
+        })
+        .sum::<f64>()
+        .sqrt();
+    (1.0 / (1.0 + distance)).clamp(0.0, 1.0)
+}
+
+fn best_project_style_similarity(content: &str, entries: &[SkillKBEntry]) -> Option<f64> {
+    let current = build_style_fingerprint(content);
+    entries
+        .iter()
+        .flat_map(|entry| entry.exemplary_passages.iter())
+        .map(|passage| style_similarity(&current, &build_style_fingerprint(&passage.text)))
+        .filter(|score| score.is_finite())
+        .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
 }
 
 fn deterministic_thin_read_summary(
@@ -2578,7 +2714,8 @@ pub async fn ensure_project_style_skill(
         });
     }
 
-    std::fs::create_dir_all(&skill_dir).map_err(|e| format!("创建项目风格 skill 目录失败: {}", e))?;
+    std::fs::create_dir_all(&skill_dir)
+        .map_err(|e| format!("创建项目风格 skill 目录失败: {}", e))?;
     std::fs::create_dir_all(skill_dir.join("knowledge"))
         .map_err(|e| format!("创建项目风格知识目录失败: {}", e))?;
     std::fs::create_dir_all(skill_dir.join("novels"))
@@ -2616,8 +2753,9 @@ pub async fn append_project_style_sample(
     chapter_title: String,
     chapter_index: Option<usize>,
     content: String,
-) -> Result<SkillKBEntry, String> {
-    let result = ensure_project_style_skill(app.clone(), project_path.clone(), project_title).await?;
+) -> Result<ProjectStyleSampleResult, String> {
+    let result =
+        ensure_project_style_skill(app.clone(), project_path.clone(), project_title).await?;
     let skill_dir = get_skill_dir(&app, &result.skill.id)?;
     let category = "narrative_voice".to_string();
     let content = content.trim();
@@ -2633,7 +2771,27 @@ pub async fn append_project_style_sample(
     );
     let mut entries = read_skill_kb(&skill_dir, &category);
     if let Some(existing) = entries.iter().find(|entry| entry.id == entry_id) {
-        return Ok(existing.clone());
+        return Ok(ProjectStyleSampleResult {
+            skill: result.skill,
+            entry: Some(existing.clone()),
+            created: false,
+            skipped: true,
+            reason: "duplicate".into(),
+            similarity: Some(1.0),
+        });
+    }
+
+    let similarity = best_project_style_similarity(content, &entries);
+    const PROJECT_STYLE_SIMILARITY_SKIP_THRESHOLD: f64 = 0.92;
+    if matches!(similarity, Some(score) if score >= PROJECT_STYLE_SIMILARITY_SKIP_THRESHOLD) {
+        return Ok(ProjectStyleSampleResult {
+            skill: result.skill,
+            entry: None,
+            created: false,
+            skipped: true,
+            reason: "similar_style".into(),
+            similarity,
+        });
     }
 
     let sample = compact_text_sample(content, 420);
@@ -2678,7 +2836,30 @@ pub async fn append_project_style_sample(
     }
     write_skill_kb(&skill_dir, &category, &entries)?;
     let _ = refresh_generated_skill_indexes(&skill_dir);
-    Ok(entry)
+
+    let mut meta = read_skill_meta(&skill_dir)?;
+    meta.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    meta.capability_scores
+        .insert("project_style_consistency".into(), 0.85);
+    write_skill_meta(&skill_dir, &meta)?;
+
+    Ok(ProjectStyleSampleResult {
+        skill: meta,
+        entry: Some(entry),
+        created: true,
+        skipped: false,
+        reason: similarity
+            .map(|score| {
+                if score < 0.72 {
+                    "style_drift"
+                } else {
+                    "new_style_variation"
+                }
+            })
+            .unwrap_or("first_style_sample")
+            .into(),
+        similarity,
+    })
 }
 
 #[tauri::command]
@@ -5203,6 +5384,42 @@ mod tests {
         assert!(!summary.pacing_model.is_empty());
         assert!(!summary.banned_writing_patterns.is_empty());
         assert!(summary.overall_style.contains("测试书"));
+    }
+
+    #[test]
+    fn project_style_similarity_skips_near_duplicate_style() {
+        let base = "她推开窗，雨声顺着檐角落下。灯影在桌案上微微一晃，她没有立刻说话，只把信纸压进袖中。\n\n门外脚步声停住时，她才抬眼看向来人，语气很轻，却像把整间屋子的风都按了下去。";
+        let similar = "他推开门，雨声顺着廊下落去。灯影在墙面上微微一晃，他没有急着开口，只把铜符压进袖中。\n\n门外脚步声停住时，他才抬眼看向对方，声音很轻，却像把整条长廊的风都按了下去。";
+        let entry = test_kb_entry("narrative_voice", "样本", "延续节奏", 0.92, 1);
+        let mut entry = entry;
+        entry.exemplary_passages = vec![ExemplaryPassage {
+            text: base.into(),
+            chapter: 1,
+            context: "样本".into(),
+            technique_notes: "样本".into(),
+        }];
+
+        let similarity = best_project_style_similarity(similar, &[entry]).unwrap();
+
+        assert!(similarity >= 0.92, "similarity={}", similarity);
+    }
+
+    #[test]
+    fn project_style_similarity_detects_style_drift() {
+        let base = "她推开窗，雨声顺着檐角落下。灯影在桌案上微微一晃，她没有立刻说话，只把信纸压进袖中。\n\n门外脚步声停住时，她才抬眼看向来人，语气很轻，却像把整间屋子的风都按了下去。";
+        let drift = "杀！杀！杀！众人狂吼，刀光炸开，血雨漫天！他一步踏碎石阶，怒火冲霄，连问三声：谁敢拦我？谁敢拦我？谁敢拦我？";
+        let entry = test_kb_entry("narrative_voice", "样本", "延续节奏", 0.92, 1);
+        let mut entry = entry;
+        entry.exemplary_passages = vec![ExemplaryPassage {
+            text: base.into(),
+            chapter: 1,
+            context: "样本".into(),
+            technique_notes: "样本".into(),
+        }];
+
+        let similarity = best_project_style_similarity(drift, &[entry]).unwrap();
+
+        assert!(similarity < 0.92, "similarity={}", similarity);
     }
 
     #[test]

@@ -917,16 +917,20 @@ export function Write() {
             }
 
             if (projectStyleSkillEnabled && projectStyleSkillAutoUpdate) {
-                const savedEntry = await appendProjectStyleSample(
+                const sampleResult = await appendProjectStyleSample(
                     projectPath,
                     bookTitle || undefined,
                     chap.title,
                     getSelectedChapterIndex(),
                     content
                 );
-                if (savedEntry) {
+                if (sampleResult?.created) {
                     await reloadAvailableSkills();
-                    showToast('已沉淀本章为本书风格样本', 'success');
+                    showToast('本章风格有新增变化，已沉淀为本书风格样本', 'success');
+                } else if (sampleResult?.reason === 'similar_style') {
+                    showToast('本章风格与本书 skill 基本一致，已跳过重复沉淀', 'success');
+                } else if (sampleResult?.reason === 'duplicate') {
+                    showToast('本章风格样本已存在，未重复沉淀', 'success');
                 }
             }
 

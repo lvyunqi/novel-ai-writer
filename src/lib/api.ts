@@ -687,6 +687,15 @@ export interface ProjectStyleSkillResult {
     created: boolean;
 }
 
+export interface ProjectStyleSampleResult {
+    skill: SkillMeta;
+    entry?: SkillKBEntry;
+    created: boolean;
+    skipped: boolean;
+    reason: string;
+    similarity?: number;
+}
+
 export interface ExemplaryPassage {
     text: string;
     chapter: number;
@@ -852,9 +861,9 @@ export async function appendProjectStyleSample(
     chapterTitle: string,
     chapterIndex: number | undefined,
     content: string
-): Promise<SkillKBEntry | null> {
+): Promise<ProjectStyleSampleResult | null> {
     try {
-        return await invoke<SkillKBEntry>('append_project_style_sample', {
+        return await invoke<ProjectStyleSampleResult>('append_project_style_sample', {
             projectPath,
             projectTitle,
             chapterTitle,
