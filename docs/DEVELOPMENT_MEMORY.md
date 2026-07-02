@@ -23,9 +23,11 @@
 - P0 ContextPackV2 relationship/style gaps are implemented: continuity facts include confirmed relationships, and context preview can inject skill-derived executable style directives with banned phrases, pacing, emotion methods, and source entries.
 - P0 ContextPackV2 edge cases are implemented: chapter matching supports id/filename/index, volume title/folder matching is normalized, outline fallback returns nearby gap context, long-context previous chapters are ordered by foundation/checkpoint/recent relevance, and the writing UI shows char/token budget plus truncation risk.
 - P3 Quality Gate structural governance is implemented: local checks can flag character-state conflicts, resolved plot-thread regressions, timeline order anomalies, custom forbidden phrases, and user-configured warning/blocking severities.
+- P5 Stage 3 global skill synthesis is implemented: style summaries now carry v2 structured fields for style portrait, pacing, emotion, character, dialogue, ending hooks, and banned-writing patterns, and context preview consumes those fields as executable directives.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added P5 Stage 3 global skill synthesis: skill analysis now builds a source-anchored v2 summary with deterministic fallback/merge behavior, exposes structured writing modules in style guides, and injects those modules into ContextPack style directives instead of flattening the whole summary JSON.
 - Added P3 structural quality rules: Write now sends context-preview character states, plot threads, timelines, and configurable rule lists into `check_write_quality`; backend deterministic checks cover state conflicts, plot rollback, timeline order, forbidden phrases, and severity overrides; Settings exposes the new rule governance fields.
 - Added P0 context edge handling: preview/write requests now pass chapter id, filename, and volume folder; backend matching uses those anchors before title/index fallback; long context selects chronological foundation/checkpoint/recent chapters; budget metadata now includes chars, window hint, usage ratio, and truncation risk for the writing page.
 - Added P0 relationship/style context: relationship facts now flow into legacy/v2 context packs and `continuity_facts`, while `preview_chapter_context` accepts active skill IDs and derives `StyleDirectives` from activated skill guides/search entries with safe fallback rules.
@@ -42,9 +44,14 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Continue with P5 Stage 3 global skill synthesis: style portrait, pacing model, emotion modules, character-shaping methods, dialogue methods, ending-hook model, and banned-writing patterns.
+- Finish the remaining P7 UI ergonomics audit so the writing page keeps generation workflow smooth instead of becoming a settings surface.
 
 ## Verification Baseline
+- `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for P5 Stage 3 global skill synthesis: 11 tests.
+- `cargo test --manifest-path src-tauri/Cargo.toml agent_context -- --nocapture` passed after structured style-directive integration: 8 tests.
+- `cargo check --manifest-path src-tauri/Cargo.toml` passed with only the existing `UnifiedBatchResult` dead_code warning.
+- `npm run build` passed with the existing large Vite chunk warning.
+- `git diff --check` passed with only Windows LF-to-CRLF warnings.
 - `cargo test --manifest-path src-tauri/Cargo.toml llm_shared::tests -- --nocapture` passed: 9 tests.
 - `cargo test --manifest-path src-tauri/Cargo.toml write_quality -- --nocapture` passed for P3 structural quality rules: 13 tests.
 - `cargo test --manifest-path src-tauri/Cargo.toml agent_context -- --nocapture` passed: 7 tests.

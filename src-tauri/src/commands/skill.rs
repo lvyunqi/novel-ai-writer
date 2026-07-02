@@ -144,21 +144,53 @@ pub struct SkillIndex {
     pub updated_at: String,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct SkillSummaryModule {
+    pub title: String,
+    pub principles: Vec<String>,
+    pub execution_rules: Vec<String>,
+    pub source_chapters: Vec<usize>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SkillSummary {
+    #[serde(default)]
+    pub schema_version: u32,
     pub overall_style: String,
     pub core_characteristics: Vec<String>,
     pub strengths: Vec<String>,
     pub suitable_genres: Vec<String>,
+    #[serde(default)]
+    pub style_portrait: Vec<String>,
+    #[serde(default)]
+    pub pacing_model: Vec<String>,
+    #[serde(default)]
+    pub emotion_modules: Vec<SkillSummaryModule>,
+    #[serde(default)]
+    pub character_methods: Vec<SkillSummaryModule>,
+    #[serde(default)]
+    pub dialogue_methods: Vec<SkillSummaryModule>,
+    #[serde(default)]
+    pub ending_hook_model: Vec<String>,
+    #[serde(default)]
+    pub banned_writing_patterns: Vec<String>,
 }
 
 impl Default for SkillSummary {
     fn default() -> Self {
         Self {
+            schema_version: 2,
             overall_style: String::new(),
             core_characteristics: Vec::new(),
             strengths: Vec::new(),
             suitable_genres: Vec::new(),
+            style_portrait: Vec::new(),
+            pacing_model: Vec::new(),
+            emotion_modules: Vec::new(),
+            character_methods: Vec::new(),
+            dialogue_methods: Vec::new(),
+            ending_hook_model: Vec::new(),
+            banned_writing_patterns: Vec::new(),
         }
     }
 }
@@ -1520,26 +1552,187 @@ fn build_style_summary_source(
     all_kb_entries: &[(String, Vec<SkillKBEntry>)],
 ) -> String {
     let mut lines = vec![
-        "## Stage 1 全书薄读".into(),
+        "## Stage 1 Thin Read".into(),
         thin_read_to_prompt(thin_read),
         "\n## Stage 2 Rolling Memory".into(),
         rolling_memory_to_prompt(rolling_memory),
-        "\n## Stage 4 KB 候选摘录（按维度采样，不再只取前50条）".into(),
+        "\n## Stage 4 KB Candidate Samples (sampled by dimension, not first 50 only)".into(),
     ];
     for (dim_id, entries) in all_kb_entries {
         lines.push(format!("### {}", dim_id));
         for entry in entries.iter().take(16) {
             lines.push(format!(
-                "- [{}] {}: {} | 执行指令: {} | 来源章节 {:?}",
+                "- [{}] {}: {} | scenes: {} | execution: {} | source chapters {:?}",
                 entry.dimension,
                 entry.name,
                 entry.description,
+                entry.applicable_scenes.join(", "),
                 entry.execution_instruction_template,
                 entry.source_chapters
             ));
         }
     }
     lines.join("\n")
+}
+
+fn module_from_entry(entry: &SkillKBEntry) -> SkillSummaryModule {
+    SkillSummaryModule {
+        title: truncate_chars(&entry.name, 60),
+        principles: vec![truncate_chars(&entry.description, 160)]
+            .into_iter()
+            .filter(|item| !item.trim().is_empty())
+            .collect(),
+        execution_rules: vec![truncate_chars(&entry.execution_instruction_template, 220)]
+            .into_iter()
+            .filter(|item| !item.trim().is_empty())
+            .collect(),
+        source_chapters: entry.source_chapters.clone(),
+    }
+}
+
+fn top_entries_for_dimension(
+    all_kb_entries: &[(String, Vec<SkillKBEntry>)],
+    dimension: &str,
+    limit: usize,
+) -> Vec<SkillKBEntry> {
+    let mut entries = all_kb_entries
+        .iter()
+        .filter(|(dim_id, _)| dim_id == dimension)
+        .flat_map(|(_, entries)| entries.clone())
+        .collect::<Vec<_>>();
+    entries.sort_by(|a, b| {
+        b.quality_score
+            .partial_cmp(&a.quality_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.source_chapters.len().cmp(&a.source_chapters.len()))
+    });
+    entries.truncate(limit);
+    entries
+}
+
+fn deterministic_global_skill_summary(
+    thin_read: &ThinReadSummary,
+    rolling_memory: &RollingMemory,
+    all_kb_entries: &[(String, Vec<SkillKBEntry>)],
+) -> SkillSummary {
+    let all_entries = all_kb_entries
+        .iter()
+        .flat_map(|(_, entries)| entries.iter())
+        .collect::<Vec<_>>();
+    let mut summary = SkillSummary {
+        schema_version: 2,
+        overall_style: if thin_read.style_draft.is_empty() {
+            rolling_memory
+                .style_observations
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" | ")
+        } else {
+            thin_read.style_draft.join(" | ")
+        },
+        core_characteristics: thin_read
+            .style_draft
+            .iter()
+            .chain(rolling_memory.style_observations.iter())
+            .take(8)
+            .cloned()
+            .collect(),
+        strengths: rolling_memory
+            .local_techniques
+            .iter()
+            .take(6)
+            .cloned()
+            .collect(),
+        suitable_genres: thin_read
+            .genre_selling_points
+            .iter()
+            .take(6)
+            .cloned()
+            .collect(),
+        ..Default::default()
+    };
+
+    summary.style_portrait = thin_read
+        .style_draft
+        .iter()
+        .chain(rolling_memory.style_observations.iter())
+        .chain(all_entries.iter().map(|entry| &entry.description))
+        .take(10)
+        .map(|item| truncate_chars(item, 140))
+        .filter(|item| !item.trim().is_empty())
+        .collect();
+    summary.pacing_model = top_entries_for_dimension(all_kb_entries, "pacing_rhythm", 6)
+        .into_iter()
+        .map(|entry| entry.execution_instruction_template)
+        .collect();
+    summary.emotion_modules = top_entries_for_dimension(all_kb_entries, "emotional_rendering", 5)
+        .iter()
+        .map(module_from_entry)
+        .collect();
+    summary.character_methods =
+        top_entries_for_dimension(all_kb_entries, "character_description", 5)
+            .iter()
+            .map(module_from_entry)
+            .collect();
+    summary.dialogue_methods = top_entries_for_dimension(all_kb_entries, "dialogue_style", 5)
+        .iter()
+        .map(module_from_entry)
+        .collect();
+    summary.ending_hook_model = top_entries_for_dimension(all_kb_entries, "foreshadowing", 6)
+        .into_iter()
+        .map(|entry| entry.execution_instruction_template)
+        .collect();
+    summary.banned_writing_patterns = vec![
+        "Do not restate technique criticism; translate it into chapter actions, viewpoint, pacing, and emotional movement.".into(),
+        "Do not invent setting or style claims that cannot be traced to stage artifacts or source chapters.".into(),
+        "Do not treat a one-off chapter device as a stable whole-book style pattern.".into(),
+    ];
+    summary
+}
+
+fn merge_skill_summary_with_fallback(
+    mut summary: SkillSummary,
+    fallback: SkillSummary,
+) -> SkillSummary {
+    if summary.schema_version == 0 {
+        summary.schema_version = 2;
+    }
+    if summary.overall_style.trim().is_empty() {
+        summary.overall_style = fallback.overall_style;
+    }
+    if summary.core_characteristics.is_empty() {
+        summary.core_characteristics = fallback.core_characteristics;
+    }
+    if summary.strengths.is_empty() {
+        summary.strengths = fallback.strengths;
+    }
+    if summary.suitable_genres.is_empty() {
+        summary.suitable_genres = fallback.suitable_genres;
+    }
+    if summary.style_portrait.is_empty() {
+        summary.style_portrait = fallback.style_portrait;
+    }
+    if summary.pacing_model.is_empty() {
+        summary.pacing_model = fallback.pacing_model;
+    }
+    if summary.emotion_modules.is_empty() {
+        summary.emotion_modules = fallback.emotion_modules;
+    }
+    if summary.character_methods.is_empty() {
+        summary.character_methods = fallback.character_methods;
+    }
+    if summary.dialogue_methods.is_empty() {
+        summary.dialogue_methods = fallback.dialogue_methods;
+    }
+    if summary.ending_hook_model.is_empty() {
+        summary.ending_hook_model = fallback.ending_hook_model;
+    }
+    if summary.banned_writing_patterns.is_empty() {
+        summary.banned_writing_patterns = fallback.banned_writing_patterns;
+    }
+    summary
 }
 
 /// Read all KB entries across all dimension categories for a skill
@@ -2068,17 +2261,31 @@ fn build_analysis_prompt_for_mode(
     prompt
 }
 
-const PROMPT_STYLE_SUMMARY: &str = r#"你是一位专业的文学评论家。根据以下从一部小说中提取的写作技巧分析，生成一份整体风格概述。
+const PROMPT_STYLE_SUMMARY: &str = r#"You are designing a long-form fiction writing skill. Build Stage 3 global synthesis from Stage 1 thin read, Stage 2 rolling memory, and Stage 4 source-anchored skill KB.
 
-请输出JSON格式：
+Rules:
+- Use only the provided stage artifacts and source chapters. Do not invent canon, style, or facts.
+- Produce executable writing methods, not generic literary criticism.
+- Every module must help later chapter generation: viewpoint, sentence texture, pacing, emotional movement, character shaping, dialogue, ending hooks, and banned patterns.
+- If evidence is insufficient, keep the field short instead of fabricating.
+
+Return only a JSON object:
 {
-  "overall_style": "200字左右的整体风格描述",
-  "core_characteristics": ["核心特征1", "核心特征2", ...],
-  "strengths": ["写作长处1", "写作长处2", ...],
-  "suitable_genres": ["适合的类型1", "适合的类型2", ...]
+  "schema_version": 2,
+  "overall_style": "About 200 Chinese characters or equivalent concise prose.",
+  "core_characteristics": ["stable characteristic"],
+  "strengths": ["writing strength"],
+  "suitable_genres": ["suitable genre"],
+  "style_portrait": ["stable style portrait as executable observation"],
+  "pacing_model": ["when to accelerate, pause, cut, or transition"],
+  "emotion_modules": [{"title":"module name","principles":["principle"],"execution_rules":["rule"],"source_chapters":[1]}],
+  "character_methods": [{"title":"method name","principles":["principle"],"execution_rules":["rule"],"source_chapters":[1]}],
+  "dialogue_methods": [{"title":"method name","principles":["principle"],"execution_rules":["rule"],"source_chapters":[1]}],
+  "ending_hook_model": ["ending-hook model"],
+  "banned_writing_patterns": ["banned or risky writing pattern"]
 }
 
-以下是分析数据：
+Analysis data:
 "#;
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -3895,6 +4102,11 @@ pub async fn start_skill_analysis(
             &rolling_memory_for_summary,
             &all_kb_entries,
         );
+        let fallback_style_summary = deterministic_global_skill_summary(
+            &thin_read_for_summary,
+            &rolling_memory_for_summary,
+            &all_kb_entries,
+        );
         let _ = write_yaml_file(
             &analysis_stage_path(
                 &skill_dir_clone,
@@ -3912,7 +4124,7 @@ pub async fn start_skill_analysis(
             model,
             serde_json::json!([
                 {"role": "system", "content": PROMPT_STYLE_SUMMARY},
-                {"role": "user", "content": format!("请根据以下分析数据生成整体风格概述，以json格式输出：\n{}", summary_text)}
+                {"role": "user", "content": format!("Build Stage 3 global synthesis as JSON from this analysis data:\n{}", summary_text)}
             ]),
             0.3,
             output_max_tokens,
@@ -3934,27 +4146,30 @@ pub async fn start_skill_analysis(
             Ok(Ok(r)) if r.status().is_success() => {
                 if let Ok(json) = r.json::<serde_json::Value>().await {
                     if let Some(content) = json["choices"][0]["message"]["content"].as_str() {
-                        serde_json::from_str::<SkillSummary>(content).unwrap_or_default()
+                        serde_json::from_str::<SkillSummary>(content)
+                            .unwrap_or_else(|_| fallback_style_summary.clone())
                     } else {
-                        SkillSummary::default()
+                        fallback_style_summary.clone()
                     }
                 } else {
-                    SkillSummary::default()
+                    fallback_style_summary.clone()
                 }
             }
             Ok(Ok(r)) => {
                 eprintln!("[skill_analysis] Summary LLM error: HTTP {}", r.status());
-                SkillSummary::default()
+                fallback_style_summary.clone()
             }
             Ok(Err(e)) => {
                 eprintln!("[skill_analysis] Summary LLM request error: {}", e);
-                SkillSummary::default()
+                fallback_style_summary.clone()
             }
             Err(_) => {
                 eprintln!("[skill_analysis] Summary LLM timeout (120s)");
-                SkillSummary::default()
+                fallback_style_summary.clone()
             }
         };
+        let style_summary =
+            merge_skill_summary_with_fallback(style_summary, fallback_style_summary);
         let _ = write_skill_summary(&skill_dir_clone, &style_summary);
         {
             let mut s = state.lock().await;
@@ -4413,10 +4628,18 @@ pub fn get_writing_style_guide_internal(
     let result = serde_json::json!({
         "skill_name": meta.name,
         "description": meta.description,
+        "schema_version": summary.schema_version,
         "overall_style": summary.overall_style,
         "core_characteristics": summary.core_characteristics,
         "strengths": summary.strengths,
         "suitable_genres": summary.suitable_genres,
+        "style_portrait": summary.style_portrait,
+        "pacing_model": summary.pacing_model,
+        "emotion_modules": summary.emotion_modules,
+        "character_methods": summary.character_methods,
+        "dialogue_methods": summary.dialogue_methods,
+        "ending_hook_model": summary.ending_hook_model,
+        "banned_writing_patterns": summary.banned_writing_patterns,
         "capability_scores": meta.capability_scores,
     });
 
@@ -4426,6 +4649,30 @@ pub fn get_writing_style_guide_internal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_kb_entry(
+        dimension: &str,
+        name: &str,
+        instruction: &str,
+        score: f64,
+        chapter: usize,
+    ) -> SkillKBEntry {
+        SkillKBEntry {
+            id: format!("{}-{}", dimension, chapter),
+            category: dimension.to_string(),
+            name: name.to_string(),
+            description: format!("{} principle from source chapter {}", name, chapter),
+            exemplary_passages: Vec::new(),
+            source_novel_id: "novel-1".into(),
+            source_chapters: vec![chapter],
+            dimension: dimension.to_string(),
+            applicable_scenes: vec!["chapter execution".into()],
+            execution_instruction_template: instruction.to_string(),
+            tags: Vec::new(),
+            quality_score: score,
+            created_at: String::new(),
+        }
+    }
 
     #[test]
     fn analysis_config_defaults_to_coherent_serial_schema_v2() {
@@ -4522,6 +4769,126 @@ mod tests {
         assert!(source.contains("技巧15"));
         assert!(!source.contains("技巧16"));
         assert!(!source.contains("技巧50"));
+    }
+
+    #[test]
+    fn deterministic_global_summary_builds_stage_three_modules() {
+        let thin = ThinReadSummary {
+            schema_version: 1,
+            novel_id: "novel-1".into(),
+            style_draft: vec!["cold clipped viewpoint".into()],
+            genre_selling_points: vec!["political fantasy".into()],
+            ..Default::default()
+        };
+        let rolling = RollingMemory {
+            schema_version: 1,
+            novel_id: "novel-1".into(),
+            style_observations: vec!["emotion is shown through delayed reactions".into()],
+            local_techniques: vec!["repeat a concrete object before a reveal".into()],
+            ..Default::default()
+        };
+        let all_kb_entries = vec![
+            (
+                "pacing_rhythm".into(),
+                vec![test_kb_entry(
+                    "pacing_rhythm",
+                    "pressure pause",
+                    "pause before the reversal, then shorten the next exchange",
+                    0.9,
+                    3,
+                )],
+            ),
+            (
+                "emotional_rendering".into(),
+                vec![test_kb_entry(
+                    "emotional_rendering",
+                    "withheld grief",
+                    "show grief through action failure instead of direct summary",
+                    0.92,
+                    4,
+                )],
+            ),
+            (
+                "character_description".into(),
+                vec![test_kb_entry(
+                    "character_description",
+                    "choice-first portrait",
+                    "reveal status by what the character refuses to do",
+                    0.88,
+                    5,
+                )],
+            ),
+            (
+                "dialogue_style".into(),
+                vec![test_kb_entry(
+                    "dialogue_style",
+                    "loaded silence",
+                    "let the second speaker answer the hidden threat, not the literal words",
+                    0.87,
+                    6,
+                )],
+            ),
+            (
+                "foreshadowing".into(),
+                vec![test_kb_entry(
+                    "foreshadowing",
+                    "object hook",
+                    "end on a changed object state that points to the next problem",
+                    0.86,
+                    7,
+                )],
+            ),
+        ];
+
+        let summary = deterministic_global_skill_summary(&thin, &rolling, &all_kb_entries);
+
+        assert_eq!(summary.schema_version, 2);
+        assert!(!summary.style_portrait.is_empty());
+        assert!(summary
+            .pacing_model
+            .iter()
+            .any(|item| item.contains("pause before")));
+        assert_eq!(summary.emotion_modules[0].source_chapters, vec![4]);
+        assert!(summary.character_methods[0].execution_rules[0].contains("refuses"));
+        assert!(summary.dialogue_methods[0].execution_rules[0].contains("hidden threat"));
+        assert!(summary
+            .ending_hook_model
+            .iter()
+            .any(|item| item.contains("changed object")));
+        assert!(!summary.banned_writing_patterns.is_empty());
+    }
+
+    #[test]
+    fn merge_skill_summary_with_fallback_preserves_llm_fields_and_fills_missing() {
+        let llm_summary = SkillSummary {
+            schema_version: 2,
+            overall_style: "llm style".into(),
+            style_portrait: vec!["llm portrait".into()],
+            ..Default::default()
+        };
+        let fallback = SkillSummary {
+            schema_version: 2,
+            overall_style: "fallback style".into(),
+            core_characteristics: vec!["fallback characteristic".into()],
+            pacing_model: vec!["fallback pacing".into()],
+            emotion_modules: vec![SkillSummaryModule {
+                title: "fallback emotion".into(),
+                principles: vec!["principle".into()],
+                execution_rules: vec!["execution".into()],
+                source_chapters: vec![9],
+            }],
+            banned_writing_patterns: vec!["fallback ban".into()],
+            ..Default::default()
+        };
+
+        let merged = merge_skill_summary_with_fallback(llm_summary, fallback);
+
+        assert_eq!(merged.overall_style, "llm style");
+        assert_eq!(merged.style_portrait, vec!["llm portrait"]);
+        assert_eq!(merged.core_characteristics, vec!["fallback characteristic"]);
+        assert_eq!(merged.pacing_model, vec!["fallback pacing"]);
+        assert_eq!(merged.emotion_modules[0].title, "fallback emotion");
+        assert_eq!(merged.banned_writing_patterns, vec!["fallback ban"]);
     }
 
     #[test]

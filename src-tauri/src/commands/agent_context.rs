@@ -82,7 +82,13 @@ impl ChapterContextRequest {
         if self.volume_title.as_deref().unwrap_or("").trim().is_empty() {
             self.volume_title = defaults.volume_title.clone();
         }
-        if self.volume_folder.as_deref().unwrap_or("").trim().is_empty() {
+        if self
+            .volume_folder
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+        {
             self.volume_folder = defaults.volume_folder.clone();
         }
         if self
@@ -314,7 +320,12 @@ fn find_outline_chapter<'a>(
         .or_else(|| {
             chapter_index
                 .and_then(|idx| idx.checked_sub(1))
-                .and_then(|idx| volume.children.get(idx).map(|chapter| (idx, chapter, "index")))
+                .and_then(|idx| {
+                    volume
+                        .children
+                        .get(idx)
+                        .map(|chapter| (idx, chapter, "index"))
+                })
         })
 }
 
@@ -340,8 +351,7 @@ fn build_chapter_contract(
                 request.chapter_id.as_deref(),
                 request.chapter_filename.as_deref(),
                 request.chapter_index,
-            )
-            {
+            ) {
                 scene_function = if chapter.summary.trim().is_empty() {
                     format!("承接《{}》并推进本章剧情", volume.title)
                 } else {
@@ -634,23 +644,36 @@ fn build_style_directives(
         "本章主要讲述".to_string(),
         "读者可以看到".to_string(),
     ];
-    let mut pacing_suggestions = vec!["开头承接上一章动作和情绪，中段用动作/对话推进，结尾自然断章。".to_string()];
-    let mut emotion_progression_methods = vec!["情绪变化必须通过角色选择、对话停顿和行动后果体现，不用作者总结替代。".to_string()];
+    let mut pacing_suggestions =
+        vec!["开头承接上一章动作和情绪，中段用动作/对话推进，结尾自然断章。".to_string()];
+    let mut emotion_progression_methods =
+        vec!["情绪变化必须通过角色选择、对话停顿和行动后果体现，不用作者总结替代。".to_string()];
     let mut source_skill_entries = Vec::new();
 
     if let Some(app) = app {
         for skill_id in active_skill_ids.iter().filter(|id| !id.trim().is_empty()) {
             if let Ok(style_guide) = get_writing_style_guide_internal(app, skill_id) {
                 if !style_guide.trim().is_empty() {
-                    executable_rules.push(format!(
-                        "参考 skill={} 的整体风格基调：{}",
+                    let applied_structured = apply_structured_style_guide(
+                        &style_guide,
                         skill_id,
-                        truncate_middle(&style_guide, 500)
-                    ));
-                    source_skill_entries.push(json!({
-                        "skill_id": skill_id,
-                        "source": "style_guide",
-                    }));
+                        &mut executable_rules,
+                        &mut banned_phrases,
+                        &mut pacing_suggestions,
+                        &mut emotion_progression_methods,
+                        &mut source_skill_entries,
+                    );
+                    if !applied_structured {
+                        executable_rules.push(format!(
+                            "参考 skill={} 的整体风格基调：{}",
+                            skill_id,
+                            truncate_middle(&style_guide, 500)
+                        ));
+                        source_skill_entries.push(json!({
+                            "skill_id": skill_id,
+                            "source": "style_guide_legacy",
+                        }));
+                    }
                 }
             }
         }
@@ -663,7 +686,10 @@ fn build_style_directives(
             .get("emotional_target")
             .and_then(|v| v.as_str())
             .unwrap_or("自然情绪推进");
-        let query = format!("{}；{}；本章执行指令", scene_function, emotional_target);
+        let query = format!(
+            "scene_function: {}; emotional_target: {}; chapter execution instructions",
+            scene_function, emotional_target
+        );
 
         if let Ok(entries) = query_writing_skill_internal(app, active_skill_ids, &query, None) {
             for entry in entries.into_iter().take(5) {
@@ -721,6 +747,160 @@ fn build_style_directives(
     })
 }
 
+fn json_string_array(value: &serde_json::Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(|item| item.trim().to_string())
+                .filter(|item| !item.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn push_directive_line(target: &mut Vec<String>, prefix: &str, text: &str, max_chars: usize) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    target.push(format!("{}{}", prefix, truncate_middle(text, max_chars)));
+}
+
+fn push_style_module_rules(
+    modules: Option<&serde_json::Value>,
+    prefix: &str,
+    target: &mut Vec<String>,
+    max_modules: usize,
+    max_rules_per_module: usize,
+    max_chars: usize,
+) -> usize {
+    let mut pushed = 0;
+    let Some(modules) = modules.and_then(|value| value.as_array()) else {
+        return pushed;
+    };
+
+    for module in modules.iter().take(max_modules) {
+        let title = module
+            .get("title")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim();
+        let label = if title.is_empty() {
+            format!("{}: ", prefix)
+        } else {
+            format!("{} {}: ", prefix, title)
+        };
+
+        let mut rules = json_string_array(module, "execution_rules");
+        if rules.is_empty() {
+            rules = json_string_array(module, "principles");
+        }
+
+        for rule in rules.into_iter().take(max_rules_per_module) {
+            push_directive_line(target, &label, &rule, max_chars);
+            pushed += 1;
+        }
+    }
+
+    pushed
+}
+
+fn apply_structured_style_guide(
+    style_guide: &str,
+    skill_id: &str,
+    executable_rules: &mut Vec<String>,
+    banned_phrases: &mut Vec<String>,
+    pacing_suggestions: &mut Vec<String>,
+    emotion_progression_methods: &mut Vec<String>,
+    source_skill_entries: &mut Vec<serde_json::Value>,
+) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(style_guide) else {
+        return false;
+    };
+
+    let mut applied = 0usize;
+    for item in json_string_array(&value, "style_portrait")
+        .into_iter()
+        .take(8)
+    {
+        push_directive_line(
+            executable_rules,
+            &format!("skill={} style portrait: ", skill_id),
+            &item,
+            260,
+        );
+        applied += 1;
+    }
+    for item in json_string_array(&value, "pacing_model")
+        .into_iter()
+        .take(8)
+    {
+        push_directive_line(
+            pacing_suggestions,
+            &format!("skill={} pacing: ", skill_id),
+            &item,
+            260,
+        );
+        applied += 1;
+    }
+    applied += push_style_module_rules(
+        value.get("emotion_modules"),
+        &format!("skill={} emotion", skill_id),
+        emotion_progression_methods,
+        6,
+        3,
+        260,
+    );
+    applied += push_style_module_rules(
+        value.get("character_methods"),
+        &format!("skill={} character", skill_id),
+        executable_rules,
+        6,
+        3,
+        260,
+    );
+    applied += push_style_module_rules(
+        value.get("dialogue_methods"),
+        &format!("skill={} dialogue", skill_id),
+        executable_rules,
+        6,
+        3,
+        260,
+    );
+    for item in json_string_array(&value, "ending_hook_model")
+        .into_iter()
+        .take(6)
+    {
+        push_directive_line(
+            pacing_suggestions,
+            &format!("skill={} ending hook: ", skill_id),
+            &item,
+            260,
+        );
+        applied += 1;
+    }
+    for item in json_string_array(&value, "banned_writing_patterns")
+        .into_iter()
+        .take(12)
+    {
+        push_directive_line(banned_phrases, "", &item, 220);
+        applied += 1;
+    }
+
+    if applied > 0 {
+        source_skill_entries.push(json!({
+            "skill_id": skill_id,
+            "source": "style_guide_v2",
+            "schema_version": value.get("schema_version").cloned().unwrap_or(json!(1)),
+        }));
+    }
+
+    applied > 0
+}
 fn is_conflicted_entry(entry: &KnowledgeEntryData) -> bool {
     entry.status == "conflicted"
         || entry
@@ -812,9 +992,7 @@ fn compact_outline_focus(
                     })
                     .collect::<Vec<_>>()
             })
-            .unwrap_or_else(|| {
-                nearby_outline_chapters(volume, chapter_index, 3)
-            });
+            .unwrap_or_else(|| nearby_outline_chapters(volume, chapter_index, 3));
 
         json!({
             "book_title": outline.title,
@@ -935,9 +1113,7 @@ async fn build_legacy_chapter_context_pack(
         .unwrap_or_default();
     let same_volume: Vec<_> = chapters
         .into_iter()
-        .filter(|chapter| {
-            volume_label_matches(volume_title, &volume_folder, &chapter.volume)
-        })
+        .filter(|chapter| volume_label_matches(volume_title, &volume_folder, &chapter.volume))
         .collect();
 
     let current_pos = same_volume
@@ -949,7 +1125,8 @@ async fn build_legacy_chapter_context_pack(
                 && (chapter.filename.trim_end_matches(".md") == requested_id
                     || normalize_match_text(&chapter.title) == normalize_match_text(requested_id)))
                 || (!requested_filename.is_empty()
-                    && normalize_match_text(&chapter.filename) == normalize_match_text(requested_filename))
+                    && normalize_match_text(&chapter.filename)
+                        == normalize_match_text(requested_filename))
                 || chapter.title == chapter_title
                 || chapter.filename.trim_end_matches(".md") == chapter_title
                 || (!chapter_title.is_empty() && chapter_title.contains(&chapter.title))
@@ -957,11 +1134,16 @@ async fn build_legacy_chapter_context_pack(
         .or_else(|| request.chapter_index.and_then(|idx| idx.checked_sub(1)))
         .unwrap_or(same_volume.len());
 
-    let previous_selection =
-        select_previous_chapters(same_volume.len(), current_pos, max_previous, request.long_context);
-    let previous_chapters = previous_selection.iter().filter_map(|(idx, reason)| {
-        same_volume.get(*idx).map(|chapter| (idx, reason, chapter))
-    }).map(|(idx, reason, chapter)| async move {
+    let previous_selection = select_previous_chapters(
+        same_volume.len(),
+        current_pos,
+        max_previous,
+        request.long_context,
+    );
+    let previous_chapters = previous_selection
+        .iter()
+        .filter_map(|(idx, reason)| same_volume.get(*idx).map(|chapter| (idx, reason, chapter)))
+        .map(|(idx, reason, chapter)| async move {
             let content = read_chapter(
                 project_path.to_string(),
                 chapter.volume.clone(),
@@ -1070,7 +1252,8 @@ async fn build_legacy_chapter_context_pack(
         }));
     }
 
-    let relationships = build_relationship_context(&all_entries, &character_names, relationship_limit);
+    let relationships =
+        build_relationship_context(&all_entries, &character_names, relationship_limit);
 
     let active_plot_threads = all_entries
         .iter()
@@ -1242,8 +1425,12 @@ pub async fn build_chapter_context_pack(
     let chapter_contract =
         build_chapter_contract(outline_data.as_ref(), &request, &volume_folder, &mut gaps);
     let opening_bridge = build_opening_bridge(&previous);
-    let continuity_facts =
-        build_continuity_facts(&characters, &relationships, &active_plot_threads, &timelines);
+    let continuity_facts = build_continuity_facts(
+        &characters,
+        &relationships,
+        &active_plot_threads,
+        &timelines,
+    );
     let source_refs = json!({
         "outline": if outline_data.is_some() { json!("outline.yaml") } else { serde_json::Value::Null },
         "previous_chapters": previous.iter().map(|item| {
@@ -1263,7 +1450,8 @@ pub async fn build_chapter_context_pack(
             })
         }).collect::<Vec<_>>(),
     });
-    let style_directives = build_style_directives(None, &request.active_skill_ids, &chapter_contract);
+    let style_directives =
+        build_style_directives(None, &request.active_skill_ids, &chapter_contract);
     let estimated_chars = legacy_text.chars().count();
     let context_hash = stable_hash_hex(&legacy_text);
 
@@ -1413,6 +1601,71 @@ mod tests {
     }
 
     #[test]
+    fn structured_style_guide_becomes_executable_directives() {
+        let style_guide = json!({
+            "schema_version": 2,
+            "style_portrait": ["use close viewpoint with concrete sensory pressure"],
+            "pacing_model": ["pause before a reversal, then shorten the exchange"],
+            "emotion_modules": [{
+                "title": "withheld grief",
+                "principles": ["emotion follows action"],
+                "execution_rules": ["show grief through failed action"],
+                "source_chapters": [4]
+            }],
+            "character_methods": [{
+                "title": "choice-first portrait",
+                "execution_rules": ["reveal status by refusal"],
+                "source_chapters": [5]
+            }],
+            "dialogue_methods": [{
+                "title": "loaded silence",
+                "execution_rules": ["answer the hidden threat, not literal words"],
+                "source_chapters": [6]
+            }],
+            "ending_hook_model": ["end on a changed object state"],
+            "banned_writing_patterns": ["do not explain the technique in prose"]
+        })
+        .to_string();
+        let mut executable_rules = Vec::new();
+        let mut banned_phrases = Vec::new();
+        let mut pacing_suggestions = Vec::new();
+        let mut emotion_methods = Vec::new();
+        let mut sources = Vec::new();
+
+        let applied = apply_structured_style_guide(
+            &style_guide,
+            "skill-1",
+            &mut executable_rules,
+            &mut banned_phrases,
+            &mut pacing_suggestions,
+            &mut emotion_methods,
+            &mut sources,
+        );
+
+        assert!(applied);
+        assert!(executable_rules
+            .iter()
+            .any(|rule| rule.contains("style portrait")));
+        assert!(executable_rules
+            .iter()
+            .any(|rule| rule.contains("reveal status")));
+        assert!(executable_rules
+            .iter()
+            .any(|rule| rule.contains("hidden threat")));
+        assert!(pacing_suggestions
+            .iter()
+            .any(|rule| rule.contains("pause before")));
+        assert!(pacing_suggestions
+            .iter()
+            .any(|rule| rule.contains("changed object")));
+        assert!(emotion_methods
+            .iter()
+            .any(|rule| rule.contains("failed action")));
+        assert_eq!(banned_phrases, vec!["do not explain the technique in prose"]);
+        assert_eq!(sources[0]["source"], json!("style_guide_v2"));
+    }
+
+    #[test]
     fn chapter_contract_matches_by_index_when_title_is_missing() {
         let outline = OutlineData {
             title: "测试书".to_string(),
@@ -1463,7 +1716,10 @@ mod tests {
         let contract = build_chapter_contract(Some(&outline), &request, "第一卷_烟雨", &mut gaps);
 
         assert_eq!(contract["outline_status"]["matched"], json!(true));
-        assert_eq!(contract["outline_status"]["chapter_title"], json!("第二章 换防"));
+        assert_eq!(
+            contract["outline_status"]["chapter_title"],
+            json!("第二章 换防")
+        );
         assert_eq!(contract["required_beats"][0], json!("沈砚确认换防"));
         assert!(contract["emotional_target"]
             .as_str()
