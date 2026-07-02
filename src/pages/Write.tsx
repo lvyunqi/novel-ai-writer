@@ -29,6 +29,8 @@ interface OutlineData {
     volumes: OutlineNode[];
 }
 
+type RightPanelMode = 'draft' | 'review' | 'memory';
+
 const splitDraftLines = (text: string) => text
     .split(/\r?\n/)
     .map(item => item.trim())
@@ -89,6 +91,10 @@ export function Write() {
     const [stateDeltaReport, setStateDeltaReport] = useState<StateDeltaReport | null>(null);
     const [isPreviewingStateDelta, setIsPreviewingStateDelta] = useState(false);
     const [stateDeltaError, setStateDeltaError] = useState('');
+    const [rightPanelMode, setRightPanelMode] = useState<RightPanelMode>('draft');
+    const showDraftPanel = rightPanelMode === 'draft';
+    const showReviewPanel = rightPanelMode === 'review';
+    const showMemoryPanel = rightPanelMode === 'memory';
 
     // 自动保存 + dirty 标记
     const [isDirty, setIsDirty] = useState(false);
@@ -322,6 +328,7 @@ export function Write() {
                 .map((candidate, index) => candidate.validation_status === 'blocked' ? -1 : index)
                 .filter(index => index >= 0));
             setStateDeltaApplyReport(null);
+            setRightPanelMode('memory');
             showToast(`已生成 ${report.candidates.length} 条候选状态变化`, 'success');
         } catch (error) {
             setStateDeltaReport(null);
@@ -358,6 +365,7 @@ export function Write() {
             }
             setQualityReport(report);
             setIsQualityStale(false);
+            setRightPanelMode('review');
 
             // 生成流没有捕获到 <story> 时，用后端兜底正文回填，避免编辑器空白。
             if (options?.applyRecoveredStory && report.story_text && report.story_text.trim()) {
@@ -743,6 +751,7 @@ export function Write() {
             }
             setContextPreview(preview);
             resetContractDraftFromPreview(preview);
+            setRightPanelMode('review');
         } catch (error) {
             setContextPreview(null);
             setContextPreviewError(String(error));
@@ -814,12 +823,14 @@ export function Write() {
         if (!selectedChapter || !projectPath) return;
 
         if (!contextPreview) {
+            setRightPanelMode('review');
             await handlePreviewContext();
             showToast('已生成上下文预览，请确认本章契约后再开始生成', 'warning');
             return;
         }
 
         if (!isContractConfirmed) {
+            setRightPanelMode('review');
             showToast('请先确认本章契约，避免模型读取未确认的上下文', 'warning');
             return;
         }
@@ -847,6 +858,7 @@ export function Write() {
             setContextPreview(freshPreview);
             setContextPreviewStale(true);
             setIsContractConfirmed(false);
+            setRightPanelMode('review');
             showToast('项目内容已变化，上下文预览已过期，请复核契约后再生成', 'warning');
             return;
         }
@@ -1210,13 +1222,29 @@ export function Write() {
                     >
                         <div className="h-full w-[380px] glass-panel rounded-2xl flex flex-col overflow-hidden border-primary/10 shadow-xl shadow-black/5">
                             {/* 边栏头部标签页 */}
-                            <div className="h-12 border-b border-border/50 flex flex-shrink-0">
-                                <button className="flex-1 font-medium text-sm text-primary border-b-2 border-primary">本章上下文设定</button>
+                            <div className="h-12 border-b border-border/50 flex flex-shrink-0 p-1 gap-1">
+                                {([
+                                    ['draft', '写作准备'],
+                                    ['review', '生成复核'],
+                                    ['memory', '长期记忆'],
+                                ] as const).map(([mode, label]) => (
+                                    <button
+                                        key={mode}
+                                        onClick={() => setRightPanelMode(mode)}
+                                        className={`flex-1 rounded-lg text-xs font-medium transition-colors ${rightPanelMode === mode
+                                            ? 'bg-primary/10 text-primary'
+                                            : 'text-muted-foreground hover:text-foreground hover:bg-muted/40'
+                                            }`}
+                                    >
+                                        {label}
+                                    </button>
+                                ))}
                             </div>
 
                             {/* 边栏内容区 */}
-                            <div className="flex-1 p-5 overflow-y-auto space-y-6 custom-scrollbar text-sm">
+                            <div className="flex-1 p-5 overflow-y-auto custom-scrollbar text-sm">
 
+                                <div className={`space-y-6 ${showDraftPanel ? '' : 'hidden'}`}>
                                 <div className="space-y-2">
                                     <h4 className="font-bold flex items-center text-foreground">
                                         大纲摘要
@@ -1272,7 +1300,9 @@ export function Write() {
                                     <h4 className="font-bold text-foreground">生成选项</h4>
                                     <p className="text-xs text-muted-foreground">Agent 模式：AI 会自主调用工具查阅知识库、大纲、前文等资料后再写作</p>
                                 </div>
+                                </div>
 
+                                <div className={`space-y-6 ${showReviewPanel ? '' : 'hidden'}`}>
                                 <div className="space-y-2 pt-4 border-t border-border/50">
                                     <div className="flex items-center justify-between gap-2">
                                         <h4 className="font-bold text-foreground text-xs">上下文预览</h4>
@@ -1549,6 +1579,9 @@ export function Write() {
                                     )}
                                 </div>
 
+                                </div>
+
+                                <div className={`space-y-6 ${showMemoryPanel ? '' : 'hidden'}`}>
                                 <div className="space-y-2 pt-4 border-t border-border/50">
                                     <div className="flex items-center justify-between gap-2">
                                         <h4 className="font-bold text-foreground text-xs flex items-center">
@@ -1714,6 +1747,9 @@ export function Write() {
                                     )}
                                 </div>
 
+                                </div>
+
+                                <div className={`space-y-6 ${showDraftPanel ? '' : 'hidden'}`}>
                                 {/* 写作技能选择器 */}
                                 <div className="space-y-2">
                                     <h4 className="font-bold text-foreground flex items-center">
@@ -1809,6 +1845,7 @@ export function Write() {
                                         </div>
                                     </div>
                                 )}
+                                </div>
                             </div>
 
                             {/* 生成按钮区 */}
