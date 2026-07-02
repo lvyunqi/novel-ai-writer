@@ -965,6 +965,137 @@ fn normalize_timeline_events(attrs: &mut HashMap<String, serde_json::Value>) {
     );
 }
 
+fn is_blank_json_value(value: &serde_json::Value) -> bool {
+    value.is_null()
+        || value.as_str().map_or(false, |text| text.trim().is_empty())
+        || value.as_array().map_or(false, |items| items.is_empty())
+        || value.as_object().map_or(false, |items| items.is_empty())
+}
+
+fn move_if_present(
+    attrs: &mut HashMap<String, serde_json::Value>,
+    overlay: &mut serde_json::Map<String, serde_json::Value>,
+    from_key: &str,
+    to_key: &str,
+) {
+    if let Some(value) = attrs.remove(from_key) {
+        if !is_blank_json_value(&value) {
+            overlay.insert(to_key.to_string(), value);
+        }
+    }
+}
+
+fn move_nested_if_present(
+    attrs: &mut HashMap<String, serde_json::Value>,
+    parent_key: &str,
+    from_key: &str,
+    overlay: &mut serde_json::Map<String, serde_json::Value>,
+    to_key: &str,
+) {
+    let mut remove_parent = false;
+    if let Some(parent) = attrs.get_mut(parent_key) {
+        if let Some(parent_obj) = parent.as_object_mut() {
+            if let Some(value) = parent_obj.remove(from_key) {
+                if !is_blank_json_value(&value) {
+                    overlay.insert(to_key.to_string(), value);
+                }
+            }
+            remove_parent = parent_obj.is_empty();
+        }
+    }
+    if remove_parent {
+        attrs.remove(parent_key);
+    }
+}
+
+fn merge_state_overlay_value(
+    attrs: &mut HashMap<String, serde_json::Value>,
+    mut overlay: serde_json::Map<String, serde_json::Value>,
+) {
+    if overlay.is_empty() {
+        return;
+    }
+
+    if let Some(existing) = attrs
+        .get("state_overlay")
+        .and_then(|value| value.as_object())
+        .cloned()
+    {
+        for (key, value) in existing {
+            overlay.entry(key).or_insert(value);
+        }
+    }
+
+    overlay
+        .entry("state_scope".to_string())
+        .or_insert_with(|| serde_json::json!("volatile"));
+    overlay
+        .entry("source".to_string())
+        .or_insert_with(|| serde_json::json!("knowledge_attribute_normalization"));
+    overlay
+        .entry("authoritative_store".to_string())
+        .or_insert_with(|| serde_json::json!("character_states"));
+    attrs.insert(
+        "state_overlay".to_string(),
+        serde_json::Value::Object(overlay),
+    );
+}
+
+/// 将角色的临时状态字段从静态人物设定中剥离，避免知识库长期事实被章节状态污染。
+fn normalize_character_state_overlay(attrs: &mut HashMap<String, serde_json::Value>) {
+    let mut overlay = serde_json::Map::new();
+
+    move_nested_if_present(
+        attrs,
+        "abilities",
+        "current_level",
+        &mut overlay,
+        "power_level",
+    );
+    move_nested_if_present(
+        attrs,
+        "abilities",
+        "power_level",
+        &mut overlay,
+        "power_level",
+    );
+    move_nested_if_present(
+        attrs,
+        "abilities",
+        "temporary_level",
+        &mut overlay,
+        "power_level",
+    );
+    move_nested_if_present(
+        attrs,
+        "abilities",
+        "current_abilities",
+        &mut overlay,
+        "current_abilities",
+    );
+
+    for (from_key, to_key) in [
+        ("current_level", "power_level"),
+        ("power_level", "power_level"),
+        ("level", "power_level"),
+        ("location", "location"),
+        ("current_location", "location"),
+        ("whereabouts", "location"),
+        ("key_possessions", "key_possessions"),
+        ("possessions", "key_possessions"),
+        ("items_held", "key_possessions"),
+        ("current_goals", "current_goals"),
+        ("emotional_state", "emotional_state"),
+        ("physical_state", "physical_state"),
+        ("current_state", "current_state"),
+        ("secrets_known", "secrets_known"),
+    ] {
+        move_if_present(attrs, &mut overlay, from_key, to_key);
+    }
+
+    merge_state_overlay_value(attrs, overlay);
+}
+
 pub fn normalize_knowledge_attributes(
     category: &str,
     name: &str,
@@ -984,6 +1115,7 @@ pub fn normalize_knowledge_attributes(
             "canonical_key".to_string(),
             serde_json::json!(normalize_entity_key(name)),
         );
+        normalize_character_state_overlay(attrs);
     }
 
     if category == "relationship" {
@@ -1097,7 +1229,7 @@ pub fn find_entry_by_name_category(
         .position(|e| e.category == category && normalize_name(&e.name) == norm)
 }
 
-/// 合并 attributes：新值覆盖空值，保留已有非空值
+/// 合并 attributes：新值覆盖空值，保留已有非空值；状态提示仅追加到非权威 overlay。
 pub fn merge_attributes(
     existing: &mut HashMap<String, serde_json::Value>,
     incoming: &HashMap<String, serde_json::Value>,
@@ -1110,6 +1242,13 @@ pub fn merge_attributes(
                 .collect::<Vec<_>>();
             let merged_aliases = normalize_aliases("", aliases);
             existing.insert(k.clone(), serde_json::json!(merged_aliases));
+            continue;
+        }
+
+        if k == "state_overlay" {
+            if let Some(incoming_overlay) = v.as_object() {
+                merge_state_overlay_value(existing, incoming_overlay.clone());
+            }
             continue;
         }
 
@@ -1127,6 +1266,7 @@ pub fn merge_attributes(
             existing.insert(k.clone(), v.clone());
         }
     }
+    normalize_character_state_overlay(existing);
 }
 
 fn append_attribute_array(
@@ -1382,7 +1522,7 @@ pub async fn refine_knowledge_from_outline(
 
         let attrs_template = match cat {
             "character" => {
-                r#""role": "protagonist/antagonist/supporting/minor", "gender": "性别", "age": "年龄", "appearance": {"face": "...", "build": "...", "hair": "...", "distinguishing_marks": "...", "usual_attire": "..."}, "personality": {"core_traits": ["特征"], "flaws": ["缺陷"], "fears": ["恐惧"], "desires": ["渴望"]}, "speech": {"style": "说话风格", "catchphrases": ["口头禅"], "habits": ["习惯"]}, "abilities": {"power_system": "体系", "current_level": "等级", "signature_moves": ["招式"], "limitations": ["限制"]}, "character_arc": {"arc_type": "成长/堕落/救赎", "starting_state": "...", "turning_points": ["..."], "ending_state": "..."}, "backstory": "背景故事""#
+                r#""role": "protagonist/antagonist/supporting/minor", "gender": "性别", "age": "年龄", "appearance": {"face": "...", "build": "...", "hair": "...", "distinguishing_marks": "...", "usual_attire": "..."}, "personality": {"core_traits": ["特征"], "flaws": ["缺陷"], "fears": ["恐惧"], "desires": ["渴望"]}, "speech": {"style": "说话风格", "catchphrases": ["口头禅"], "habits": ["习惯"]}, "abilities": {"power_system": "体系", "signature_moves": ["招式"], "limitations": ["稳定限制"]}, "character_arc": {"arc_type": "成长/堕落/救赎", "starting_state": "...", "turning_points": ["..."], "ending_state": "..."}, "backstory": "背景故事""#
             }
             "relationship" => {
                 r#""source_character": "角色A", "target_character": "角色B", "relationship_type": "friend/rival/romantic/enemy/family/mentor/alliance", "dynamics": "关系动态", "tension_points": "冲突点""#
@@ -1424,6 +1564,7 @@ pub async fn refine_knowledge_from_outline(
 3. enriched_entries 中只需包含你要补充的字段，无需重复已有的属性
 4. attributes 请尽量按上面的模板结构填写，信息丰富详细
 5. 如果大纲中没有足够信息推断某个属性，请省略该属性，不要编造
+6. 角色当前等级、当前位置、持有物、情绪/身体状态、当前目标属于动态状态，不要写进 character attributes；如需表达只能放入状态更新流程。
 
 以严格 JSON 格式输出：
 {{
@@ -1778,7 +1919,7 @@ pub async fn extract_knowledge_from_chapter(
     let prompt = format!(
         r#"你是专业的小说知识库管理员。请分析以下章节内容，提取/更新以下信息：
 
-1. **新出现的人物**：提取人物的外貌、性格、说话风格、能力等信息
+1. **新出现的人物**：提取人物的外貌、性格、说话风格、稳定能力体系等静态信息
 2. **人物状态变化**：情绪、实力、位置、持有物品、当前目标、已知秘密等变化
 3. **新的人物关系**：新建立或发生变化的关系
 4. **伏笔线索**：新埋设的伏笔或已有伏笔的推进
@@ -1807,7 +1948,7 @@ pub async fn extract_knowledge_from_chapter(
         "appearance": {{ "face": "...", "build": "...", "distinguishing_marks": "..." }},
         "personality": {{ "core_traits": ["特征1"], "flaws": ["缺陷1"] }},
         "speech": {{ "style": "说话风格", "catchphrases": ["口头禅"] }},
-        "abilities": {{ "power_system": "体系", "current_level": "等级" }},
+        "abilities": {{ "power_system": "体系", "signature_moves": ["稳定招式"], "limitations": ["稳定限制"] }},
         "backstory": "背景故事"
       }}
     }}
@@ -1872,6 +2013,7 @@ pub async fn extract_knowledge_from_chapter(
 }}
 
 注意：
+- 角色 attributes 只记录长期稳定的人设；当前等级/实力、当前位置、持有物、情绪、身体状态、当前目标必须写入 character_state_updates，不要写入 new_characters.attributes。
 - 如果某个已有角色在本章有新信息（如首次描述了外貌、展示了能力），请在 new_characters 中输出该角色的补充信息，系统会自动合并
 - 对地点、物品、关系等同理：如果已有条目在本章有新的详细信息，也请输出，系统会自动合并属性
 - 如果某个类别没有新内容，返回空数组
@@ -2807,6 +2949,107 @@ mod tests {
             find_entry_for_upsert(&entries, "守闸人", "character", &incoming_attrs),
             Some(0)
         );
+    }
+
+    #[test]
+    fn character_normalization_moves_volatile_state_out_of_static_profile() {
+        let mut attrs = HashMap::new();
+        attrs.insert(
+            "abilities".to_string(),
+            serde_json::json!({
+                "power_system": "剑道修炼",
+                "current_level": "筑基中期",
+                "signature_moves": ["青云剑诀"],
+                "limitations": ["灵力不稳"]
+            }),
+        );
+        attrs.insert("location".to_string(), serde_json::json!("城北水闸"));
+        attrs.insert("key_possessions".to_string(), serde_json::json!(["青铜符"]));
+
+        normalize_knowledge_attributes("character", "林照", &mut attrs);
+
+        assert_eq!(
+            attrs
+                .get("abilities")
+                .and_then(|value| value.get("current_level")),
+            None
+        );
+        assert_eq!(attrs.get("location"), None);
+        assert_eq!(attrs.get("key_possessions"), None);
+        assert_eq!(
+            attrs
+                .get("abilities")
+                .and_then(|value| value.get("power_system")),
+            Some(&serde_json::json!("剑道修炼"))
+        );
+        let overlay = attrs
+            .get("state_overlay")
+            .and_then(|value| value.as_object())
+            .expect("volatile fields should move into state_overlay");
+        assert_eq!(
+            overlay.get("power_level"),
+            Some(&serde_json::json!("筑基中期"))
+        );
+        assert_eq!(
+            overlay.get("location"),
+            Some(&serde_json::json!("城北水闸"))
+        );
+        assert_eq!(
+            overlay.get("key_possessions"),
+            Some(&serde_json::json!(["青铜符"]))
+        );
+        assert_eq!(
+            overlay.get("authoritative_store"),
+            Some(&serde_json::json!("character_states"))
+        );
+    }
+
+    #[test]
+    fn character_merge_keeps_volatile_state_from_overwriting_static_profile() {
+        let mut existing_attrs = HashMap::new();
+        existing_attrs.insert(
+            "abilities".to_string(),
+            serde_json::json!({
+                "power_system": "剑道修炼",
+                "signature_moves": ["青云剑诀"]
+            }),
+        );
+        normalize_knowledge_attributes("character", "林照", &mut existing_attrs);
+
+        let mut incoming_attrs = HashMap::new();
+        incoming_attrs.insert(
+            "abilities".to_string(),
+            serde_json::json!({
+                "current_level": "金丹初成",
+                "signature_moves": ["落雁十三式"]
+            }),
+        );
+        incoming_attrs.insert("current_location".to_string(), serde_json::json!("旧街"));
+        normalize_knowledge_attributes("character", "林照", &mut incoming_attrs);
+
+        merge_attributes(&mut existing_attrs, &incoming_attrs);
+
+        assert_eq!(
+            existing_attrs
+                .get("abilities")
+                .and_then(|value| value.get("current_level")),
+            None
+        );
+        assert_eq!(
+            existing_attrs
+                .get("abilities")
+                .and_then(|value| value.get("signature_moves")),
+            Some(&serde_json::json!(["青云剑诀"]))
+        );
+        let overlay = existing_attrs
+            .get("state_overlay")
+            .and_then(|value| value.as_object())
+            .expect("incoming volatile state should remain non-authoritative");
+        assert_eq!(
+            overlay.get("power_level"),
+            Some(&serde_json::json!("金丹初成"))
+        );
+        assert_eq!(overlay.get("location"), Some(&serde_json::json!("旧街")));
     }
 
     #[test]

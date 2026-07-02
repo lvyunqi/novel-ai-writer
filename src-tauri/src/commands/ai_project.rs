@@ -269,7 +269,7 @@ pub async fn create_ai_project(
                         abilities.insert("power_system".to_string(), serde_json::json!(power));
                     }
                     if let Some(level) = val.get("current_level").and_then(|l| l.as_str()) {
-                        abilities.insert("current_level".to_string(), serde_json::json!(level));
+                        attrs.insert("power_level".to_string(), serde_json::json!(level));
                     }
                     if !abilities.is_empty() {
                         attrs.insert(

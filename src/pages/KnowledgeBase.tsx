@@ -76,7 +76,6 @@ interface CharacterForm {
     arc_ending: string;
     // 能力
     power_system: string;
-    current_level: string;
     signature_moves: string;
     limitations: string;
     // 背景
@@ -89,7 +88,7 @@ const emptyCharacterForm: CharacterForm = {
     core_traits: '', flaws: '', fears: '', desires: '',
     speech_style: '', catchphrases: '', speech_habits: '',
     arc_starting: '', arc_type: '成长型', arc_turning: '', arc_ending: '',
-    power_system: '', current_level: '', signature_moves: '', limitations: '',
+    power_system: '', signature_moves: '', limitations: '',
     backstory: '',
 };
 
@@ -180,7 +179,6 @@ function characterFormToAttributes(f: CharacterForm): Record<string, unknown> {
         },
         abilities: {
             power_system: f.power_system,
-            current_level: f.current_level,
             signature_moves: splitLines(f.signature_moves),
             limitations: f.limitations,
         },
@@ -215,7 +213,6 @@ function attributesToCharacterForm(attrs: Record<string, unknown>, name: string,
         arc_turning: (ca.turning_points || []).join('\n'),
         arc_ending: ca.ending_state || '',
         power_system: ab.power_system || '',
-        current_level: ab.current_level || '',
         signature_moves: (ab.signature_moves || []).join('，'),
         limitations: ab.limitations || '',
         backstory: a.backstory || '',
@@ -624,8 +621,6 @@ export function KnowledgeBase() {
                 parts.push(roleMap[a.role] || a.role);
             }
             if (a.gender) parts.push(a.gender);
-            const ab = a.abilities || {};
-            if (ab.current_level) parts.push(ab.current_level);
             if (Array.isArray(a.aliases) && a.aliases.length > 0) {
                 parts.push(`别名 ${a.aliases.slice(0, 3).join(' / ')}`);
             }
@@ -723,10 +718,7 @@ export function KnowledgeBase() {
             <FormField label="终局状态"><FormInput value={charForm.arc_ending} onChange={v => setCharForm(f => ({ ...f, arc_ending: v }))} placeholder="放下执念的青年宗师" /></FormField>
 
             <SectionHeader title="能力设定" />
-            <div className="grid grid-cols-2 gap-3">
-                <FormField label="力量体系"><FormInput value={charForm.power_system} onChange={v => setCharForm(f => ({ ...f, power_system: v }))} placeholder="剑道修炼" /></FormField>
-                <FormField label="当前等级"><FormInput value={charForm.current_level} onChange={v => setCharForm(f => ({ ...f, current_level: v }))} placeholder="筑基中期" /></FormField>
-            </div>
+            <FormField label="力量体系" hint="稳定设定，临时境界/实力请在角色状态里维护"><FormInput value={charForm.power_system} onChange={v => setCharForm(f => ({ ...f, power_system: v }))} placeholder="剑道修炼" /></FormField>
             <FormField label="招牌技能" hint="逗号分隔"><FormInput value={charForm.signature_moves} onChange={v => setCharForm(f => ({ ...f, signature_moves: v }))} placeholder="青云剑诀，落雁十三式" /></FormField>
             <FormField label="能力限制"><FormInput value={charForm.limitations} onChange={v => setCharForm(f => ({ ...f, limitations: v }))} placeholder="体内有暗伤" /></FormField>
 

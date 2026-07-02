@@ -14,9 +14,11 @@
 - P6 knowledge identity normalization is implemented: character entries persist `aliases`/`canonical_key`, upserts can merge by unique alias, relationship entries persist `relationship_key` by participant pair/direction, and knowledge-base cards show aliases.
 - P6 plot/timeline governance is implemented: plot threads normalize to a six-state state machine with clue/status history, and timeline events carry `event_order`, `story_time`, `chapter_order`, and stable sort keys.
 - P6 character identity conflict handling is implemented: same-name/alias character collisions are marked `conflicted` for review instead of being auto-merged by normalized name.
+- P6 volatile character-state isolation is implemented: current level, location, possessions, goals, and temporary state are stripped from static character profiles and retained only as non-authoritative `state_overlay` hints while `character_states` remains authoritative.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added P6 volatile character-state isolation: knowledge normalization moves dynamic character fields out of static profiles, merges state hints into non-authoritative overlays, extraction/refinement prompts steer models toward `character_state_updates`, and Knowledge Base no longer edits/displays current level as profile metadata.
 - Added P6 conflict-aware character identity handling: character upsert now refuses ambiguous same-name/alias matches, read/write normalization flags duplicate identities as conflicted, dedup no longer auto-merges characters by name, StateDelta uses the same safe upsert path, and Knowledge Base cards show candidate/conflict badges.
 - Added P6 plot-thread state machine and timeline ordering: knowledge read/write normalization migrates old entries, chapter extraction records status history and sorted timeline events, StateDelta accepts the expanded status changes, tools/schema/UI expose the new statuses and event order fields.
 - Added P6 character alias and relationship identity normalization: manual CRUD, outline refinement, project initialization, chapter extraction, read/write sync, and dedup paths now normalize identity fields; relationships no longer use current relationship type as entity identity.
@@ -24,7 +26,7 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Continue P6 by separating volatile character state fields (ability, location, possessions) from static character profile writes.
+- Continue P7 by adding the remaining writing/skill observability surfaces and settings-side quality/debug controls.
 
 ## Verification Baseline
 - `cargo test knowledge::tests` passed for P6 conflict-aware character identity handling: 8 tests.
