@@ -1,4 +1,4 @@
-import type { ChapterContextPreview, SkillMeta } from './api';
+import type { AiQualityReviewReport, ChapterContextPreview, SkillMeta } from './api';
 
 export const WRITING_PROMPT_VERSION = 'novel_ai_writer.write.v2';
 
@@ -27,6 +27,7 @@ interface QualityRevisionPromptInput extends ChapterPromptInput {
         suggested_action?: string;
     }>;
     qualityMetrics: object;
+    aiReview?: AiQualityReviewReport | null;
 }
 
 interface SystemPromptInput {
@@ -66,6 +67,17 @@ const summarizeQualityIssues = (issues: QualityRevisionPromptInput['qualityIssue
         : '无明确问题；若当前草稿已达标，只做轻微润色并保持事实连续。';
 
 const safeJsonBlock = (value: unknown) => JSON.stringify(value, null, 2);
+
+const summarizeAiReview = (review?: AiQualityReviewReport | null) => {
+    if (!review) return '';
+    const requiredBeatReview = review.required_beat_review?.total > 0
+        ? `\nAI必写点语义复核：${review.required_beat_review.covered}/${review.required_beat_review.total}${review.required_beat_review.missing?.length ? `，仍缺：${review.required_beat_review.missing.join('；')}` : ''}`
+        : '';
+    const suggestions = review.suggested_actions?.length
+        ? `\nAI建议：\n${review.suggested_actions.map((item, index) => `${index + 1}. ${item}`).join('\n')}`
+        : '';
+    return `\n## AI复检报告（必须处理）\nAI状态：${review.status}\nAI评分：${review.score}/100\nAI摘要：${review.summary}${requiredBeatReview}\nAI发现的问题：\n${summarizeQualityIssues(review.issues)}${suggestions}\n`;
+};
 
 /**
  * 构建写作用户提示词，只放章节定位和最终交付要求，具体事实约束由上下文包契约承载。
@@ -135,6 +147,7 @@ export function buildQualityRevisionUserPrompt(input: QualityRevisionPromptInput
         qualityStatus,
         qualityIssues,
         qualityMetrics,
+        aiReview,
     } = input;
 
     return `请根据质检报告修复并补写本章小说正文。
@@ -157,6 +170,7 @@ ${safeJsonBlock(qualityMetrics)}
 \`\`\`
 待修复问题：
 ${summarizeQualityIssues(qualityIssues)}
+${summarizeAiReview(aiReview)}
 
 ## 待修订草稿
 下面是当前编辑器里的旧稿。它不是事实源；它只是可保留、可改写、可补写的草稿。
@@ -166,7 +180,7 @@ ${currentDraft.trim()}
 
 ## 修复原则
 1. 最高事实源仍是用户确认后的上下文包，尤其是 'chapter_contract'、'opening_bridge'、'continuity_facts'、'context_gaps'。
-2. 优先修复质检问题：缺失必写点、开头承接不足、状态/伏笔/时间线冲突、禁写内容、截断、复读、工程提示泄漏。
+2. 优先修复本地质检和 AI 复检问题：缺失必写点、开头承接不足、状态/伏笔/时间线冲突、人物名称/身份不一致、禁写内容、截断、复读、工程提示泄漏。
 3. 保留旧稿中合格的场景、对白、情绪和节奏；不要为了修复而整章推翻，除非旧稿明显违背契约。
 4. 缺失的 required_beats 必须写成正文场景或有效对白，不能用总结式清单带过。
 5. 若旧稿与上下文包冲突，以上下文包为准改写；若上下文存在缺口，绕开缺口或保持模糊，不得自行补设定。

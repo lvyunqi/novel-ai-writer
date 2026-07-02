@@ -5,7 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
-import { aiReviewWriteQuality, appendProjectStyleSample, applyStateDelta, checkStateDeltaSync, checkWriteQuality, ensureProjectStyleSkill, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, type AiQualityReviewReport, type ChapterContextPreview, type QualityContext, type QualityReport, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
+import { aiReviewWriteQuality, appendProjectStyleSample, applyStateDelta, checkStateDeltaSync, checkWriteQuality, ensureProjectStyleSkill, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, type AiQualityReviewReport, type ChapterContextPreview, type QualityContext, type QualityReport, type QualityStatus, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 import { buildQualityRevisionUserPrompt, buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION } from '../lib/writingPrompt';
 
@@ -99,6 +99,17 @@ const getQualityStatusFromIssues = (issues: QualityReport['issues']): QualityRep
     if (issues.some(issue => issue.severity === 'blocked')) return 'blocked';
     if (issues.length > 0) return 'warning';
     return 'pass';
+};
+
+const mergeQualityStatus = (
+    localStatus?: QualityStatus,
+    aiStatus?: QualityStatus,
+    aiStale?: boolean,
+): QualityStatus | undefined => {
+    if (!localStatus) return undefined;
+    if (localStatus === 'blocked' || (!aiStale && aiStatus === 'blocked')) return 'blocked';
+    if (localStatus === 'warning' || (!aiStale && aiStatus === 'warning')) return 'warning';
+    return localStatus;
 };
 
 const applyAiRequiredBeatReviewToLocalReport = (
@@ -890,7 +901,12 @@ export function Write() {
             const latestQuality = (!qualityReport || isQualityStale)
                 ? await runQualityCheck({ content, expectStoryTags: false })
                 : qualityReport;
-            const canUpdateMemory = latestQuality?.status !== 'blocked';
+            const latestCombinedStatus = mergeQualityStatus(
+                latestQuality?.status,
+                aiQualityReport?.status,
+                isAiQualityStale,
+            );
+            const canUpdateMemory = latestCombinedStatus !== 'blocked' && latestCombinedStatus !== 'warning';
 
             await invoke('save_chapter', {
                 projectPath,
@@ -905,7 +921,7 @@ export function Write() {
             showToast(
                 canUpdateMemory
                     ? '章节已保存，请预览并确认状态变化后写入长期记忆'
-                    : '章节已保存，但质检存在阻断项，已跳过长期记忆更新',
+                    : '章节已保存，但质检/AI复检仍有问题，已跳过长期记忆更新',
                 canUpdateMemory ? 'success' : 'warning'
             );
 
@@ -1420,7 +1436,9 @@ export function Write() {
             showToast('质检报告不可用，无法按质检修复', 'error');
             return;
         }
-        if (latestQuality.status === 'pass' && latestQuality.issues.length === 0) {
+        const activeAiReview = aiQualityReport && !isAiQualityStale ? aiQualityReport : null;
+        const combinedStatus = mergeQualityStatus(latestQuality.status, activeAiReview?.status, false);
+        if (combinedStatus === 'pass' && latestQuality.issues.length === 0 && (!activeAiReview || activeAiReview.issues.length === 0)) {
             showToast('当前质检通过，无需按质检修复', 'success');
             return;
         }
@@ -1434,6 +1452,7 @@ export function Write() {
             qualityStatus: latestQuality.status,
             qualityIssues: latestQuality.issues,
             qualityMetrics: latestQuality.metrics,
+            aiReview: activeAiReview,
         });
         const systemPrompt = buildWritingSystemPrompt({
             contextPack: promptParts.promptContextPack,
@@ -1452,18 +1471,20 @@ export function Write() {
         });
     };
 
-    const qualityStatusText = qualityReport?.status === 'pass'
+    const combinedQualityStatus = mergeQualityStatus(qualityReport?.status, aiQualityReport?.status, isAiQualityStale);
+    const qualityHasActiveAiIssues = Boolean(aiQualityReport && !isAiQualityStale && (aiQualityReport.status !== 'pass' || aiQualityReport.issues.length > 0));
+    const qualityStatusText = combinedQualityStatus === 'pass'
         ? '质检通过'
-        : qualityReport?.status === 'warning'
-            ? '质检提醒'
-            : qualityReport?.status === 'blocked'
+        : combinedQualityStatus === 'warning'
+            ? qualityHasActiveAiIssues ? '质检提醒 · AI复检' : '质检提醒'
+            : combinedQualityStatus === 'blocked'
                 ? '质检阻断'
                 : '未质检';
-    const qualityStatusClass = qualityReport?.status === 'pass'
+    const qualityStatusClass = combinedQualityStatus === 'pass'
         ? 'text-green-500 bg-green-500/10 border-green-500/20'
-        : qualityReport?.status === 'warning'
+        : combinedQualityStatus === 'warning'
             ? 'text-amber-500 bg-amber-500/10 border-amber-500/20'
-            : qualityReport?.status === 'blocked'
+            : combinedQualityStatus === 'blocked'
                 ? 'text-red-500 bg-red-500/10 border-red-500/20'
                 : 'text-muted-foreground bg-muted/30 border-border/50';
     const qualityRequiredBeatsTotal = qualityReport?.metrics.required_beats_total || 0;
@@ -2066,14 +2087,18 @@ export function Write() {
                                                         </div>
                                                     ))}
                                                 </div>
+                                            ) : qualityHasActiveAiIssues ? (
+                                                <p className="text-xs text-amber-500 bg-amber-500/10 border border-amber-500/20 rounded-lg p-2">
+                                                    本地规则未发现空白、截断、复读或工程提示泄漏，但 AI 复检仍发现语义/连贯性问题，请按 AI 复检修复后再保存进长期记忆。
+                                                </p>
                                             ) : (
                                                 <p className="text-xs text-green-500 bg-green-500/10 border border-green-500/20 rounded-lg p-2">
                                                     没有发现空白、截断、复读或工程提示泄漏。
                                                 </p>
                                             )}
-                                            {qualityReport.status === 'blocked' && (
-                                                <p className="text-[11px] text-red-500 bg-red-500/10 border border-red-500/20 rounded-lg p-2">
-                                                    阻断项不会阻止手动保存，但会阻止自动知识提取，避免污染长期记忆。
+                                            {combinedQualityStatus && combinedQualityStatus !== 'pass' && (
+                                                <p className={`text-[11px] rounded-lg p-2 border ${combinedQualityStatus === 'blocked' ? 'text-red-500 bg-red-500/10 border-red-500/20' : 'text-amber-500 bg-amber-500/10 border-amber-500/20'}`}>
+                                                    质检或 AI 复检仍有问题；不会阻止手动保存，但会阻止自动知识提取，避免污染长期记忆。
                                                 </p>
                                             )}
                                             {(aiQualityError || aiQualityReport || isAiReviewingQuality) && (
@@ -2181,7 +2206,7 @@ export function Write() {
                                         </h4>
                                         <button
                                             onClick={handlePreviewStateDelta}
-                                            disabled={isPreviewingStateDelta || !content.trim() || qualityReport?.status === 'blocked'}
+                                            disabled={isPreviewingStateDelta || !content.trim() || combinedQualityStatus !== 'pass'}
                                             className="flex items-center px-2 py-1 bg-indigo-500/10 text-indigo-400 rounded-md hover:bg-indigo-500/20 transition-colors text-[11px] font-medium disabled:opacity-50"
                                         >
                                             <RefreshCw className={`w-3 h-3 mr-1 ${isPreviewingStateDelta ? 'animate-spin' : ''}`} />
@@ -2213,7 +2238,7 @@ export function Write() {
                                                 <div className="mt-2 flex items-center gap-2">
                                                     <button
                                                         onClick={handlePreviewStateDelta}
-                                                        disabled={isPreviewingStateDelta || !content.trim() || qualityReport?.status === 'blocked'}
+                                                        disabled={isPreviewingStateDelta || !content.trim() || combinedQualityStatus !== 'pass'}
                                                         className="flex-1 flex items-center justify-center px-2 py-1.5 bg-indigo-500/10 text-indigo-500 rounded-md hover:bg-indigo-500/20 transition-colors disabled:opacity-50"
                                                     >
                                                         <RefreshCw className="w-3 h-3 mr-1" />

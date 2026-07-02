@@ -36,6 +36,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Fixed combined quality-state handling after AI review: the Write page now merges local and AI review status, blocks long-term-memory extraction when AI review still warns, and passes the AI review report plus current draft into quality-repair prompts so issues like inconsistent character names can be repaired from the original text.
 - Refined self-evolving project style skill updates: saved chapters now produce a deterministic style fingerprint and only add a new project-style sample when the chapter meaningfully differs from existing samples; duplicate/similar saves are skipped, and skill `updated_at` is refreshed only when a real sample is added.
 - Fixed AI quality review synchronization for required beats: AI review now returns structured per-beat semantic coverage, normalizes model output defensively, downgrades impossible pass states, and the Write page syncs full AI-covered required beats back into the local quality summary instead of leaving stale `0/N missing` keyword false positives.
 - Added prioritized writing skill controls and self-evolving project style skill: Write can toggle skill injection, reorder selected skills by priority, create/select a project style skill as P1, and optionally append saved non-blocked chapters as style samples for future generation.
@@ -65,9 +66,11 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Smoke test project style skill auto-update in the release app: save a similar chapter and confirm it skips duplicate style sedimentation, then save a meaningfully different style sample and confirm it adds one entry and refreshes the skill timestamp.
+- Smoke test quality repair after AI review in the release app: run AI review with a name-consistency warning, confirm the main quality card shows warning instead of green, click quality repair, and confirm the repair prompt includes the AI issue and current draft.
 
 ## Verification Baseline
+- `npm run build` passed for combined local/AI quality status and AI-review repair prompt injection with the existing large Vite chunk warning.
+- `git diff --check -- src/pages/Write.tsx src/lib/writingPrompt.ts` passed with only Windows LF-to-CRLF warnings.
 - `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for project-style drift/similarity gating: 15 tests.
 - `npm run build` passed for the project style sample result UI with the existing large Vite chunk warning.
 - `git diff --check -- src-tauri/src/commands/skill.rs src/lib/api.ts src/pages/Write.tsx` passed with only Windows LF-to-CRLF warnings.
