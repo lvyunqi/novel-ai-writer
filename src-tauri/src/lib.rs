@@ -45,6 +45,7 @@ pub fn run() {
             commands::outline::batch_update_chapter_summaries,
             commands::outline::batch_update_chapter_titles,
             commands::ai_project::create_ai_project,
+            commands::ai_project::load_project_theme,
             commands::agent::agent_write,
             commands::agent::generate_tiered_summary,
             commands::inspiration::agent_chat,

@@ -8,6 +8,7 @@
 - Basic Quality Gate is implemented through `check_write_quality`; the writing page can show/copy/debug-log a report after generation/manual checks, run warning-level opening-bridge/required-beat checks from the context preview, and skip automatic knowledge extraction when blocked.
 - P4 state update modernization has a guarded candidate-delta loop: preview, deterministic/knowledge-aware validation, user selection, backend revalidation, confirmed write-in to knowledge entries, plot-thread history, main timeline events, character state snapshots, deterministic chapter status summaries, state-write error surfacing, chapter-level generation locks, and rollback/resync when chapter text diverges.
 - Project initialization wizard now prefers compact JSON-only generation and can recover a confirmation draft from Markdown prose when a model omits/truncates JSON.
+- Outline generation now uses a project-bible context pack across volume deepening, chapter outline batches, and chapter naming, with initialization metadata persisted into outline node constraints.
 - Long context mode is available in Settings: it recommends official 1M-capable models and expands writing context packs without sending non-standard API parameters.
 - Model max output tokens are configurable in Settings, defaulting to 32000, and are shared by chat, initialization, writing, summaries, knowledge extraction, and skill analysis calls.
 - Model debug mode is implemented for common LLM request paths, with in-memory frontend logs and backend request/response/error/stream-complete events that omit API keys and include stream finish reasons.
@@ -28,6 +29,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added outline continuity generation: initialization now asks for themes, ending direction, protagonist arc, forbidden moves, volume roles, handoffs, chapter functions, hooks, and continuity notes; the backend persists those into outline constraints; Outline Editor loads the project bible and knowledge base into a shared context pack for volume deepening, chapter batch generation, and naming.
 - Added P7 writing-page ergonomics: the right panel now separates draft preparation, context/quality review, and long-term memory confirmation into focused tabs, with automatic tab switching when context, quality, or StateDelta workflows need attention.
 - Added P5 Stage 3 global skill synthesis: skill analysis now builds a source-anchored v2 summary with deterministic fallback/merge behavior, exposes structured writing modules in style guides, and injects those modules into ContextPack style directives instead of flattening the whole summary JSON.
 - Added P3 structural quality rules: Write now sends context-preview character states, plot threads, timelines, and configurable rule lists into `check_write_quality`; backend deterministic checks cover state conflicts, plot rollback, timeline order, forbidden phrases, and severity overrides; Settings exposes the new rule governance fields.
@@ -46,9 +48,12 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Run final TODO completion audit and regression sweep before closing the writing-system optimization batch.
+- Smoke test the Tauri outline workflow with a real model: initialize a novel, deepen one volume, batch-generate章纲, then batch-name chapters with debug logs enabled.
 
 ## Verification Baseline
+- `npm run build` passed for outline continuity generation with the existing large Vite chunk warning.
+- `cargo check --manifest-path src-tauri/Cargo.toml` passed for outline continuity generation with only the existing `UnifiedBatchResult` dead_code warning.
+- `git diff --check` passed for outline continuity generation with only Windows LF-to-CRLF warnings.
 - `npm run build` passed for P7 writing-page ergonomics with the existing large Vite chunk warning.
 - `git diff --check` passed for P7 writing-page ergonomics with only Windows LF-to-CRLF warnings.
 - `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for P5 Stage 3 global skill synthesis: 11 tests.

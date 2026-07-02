@@ -10,6 +10,295 @@ use super::knowledge::{
 use super::outline::{OutlineData, OutlineNodeData};
 use super::project::load_project;
 
+fn json_str(value: &serde_json::Value, keys: &[&str]) -> String {
+    for key in keys {
+        if let Some(text) = value.get(*key).and_then(|v| v.as_str()) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn json_str_array(value: &serde_json::Value, keys: &[&str]) -> Vec<String> {
+    for key in keys {
+        if let Some(arr) = value.get(*key).and_then(|v| v.as_array()) {
+            let items: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !items.is_empty() {
+                return items;
+            }
+        }
+        if let Some(text) = value.get(*key).and_then(|v| v.as_str()) {
+            let items: Vec<String> = text
+                .split(|ch| matches!(ch, ',' | '，' | '、' | '\n'))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !items.is_empty() {
+                return items;
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn push_field(lines: &mut Vec<String>, label: &str, value: String) {
+    if !value.trim().is_empty() {
+        lines.push(format!("{}：{}", label, value.trim()));
+    }
+}
+
+fn push_array_field(lines: &mut Vec<String>, label: &str, values: Vec<String>) {
+    if !values.is_empty() {
+        lines.push(format!("{}：{}", label, values.join("；")));
+    }
+}
+
+fn build_volume_custom_requirements(
+    vol: &serde_json::Value,
+    theme: &serde_json::Value,
+    volume_index: usize,
+) -> String {
+    let mut lines = vec![format!("初始化卷序：第{}卷", volume_index)];
+    push_field(
+        &mut lines,
+        "本卷职责",
+        json_str(
+            vol,
+            &["role", "volume_role", "volumeRole", "叙事职责", "本卷职责"],
+        ),
+    );
+    push_field(
+        &mut lines,
+        "开局状态",
+        json_str(vol, &["opening_state", "openingState", "开局状态"]),
+    );
+    push_field(
+        &mut lines,
+        "中段转折",
+        json_str(
+            vol,
+            &["turning_point", "turningPoint", "中段转折", "核心转折"],
+        ),
+    );
+    push_field(
+        &mut lines,
+        "高潮事件",
+        json_str(vol, &["climax", "高潮事件"]),
+    );
+    push_field(
+        &mut lines,
+        "卷尾交接",
+        json_str(
+            vol,
+            &[
+                "ending_handoff",
+                "endingHandoff",
+                "handoff",
+                "卷尾交接",
+                "结尾交接",
+            ],
+        ),
+    );
+    push_field(
+        &mut lines,
+        "人物弧线",
+        json_str(
+            vol,
+            &["character_arc", "characterArc", "角色弧线", "人物弧线"],
+        ),
+    );
+    push_array_field(
+        &mut lines,
+        "本卷禁写",
+        json_str_array(
+            vol,
+            &[
+                "forbidden_moves",
+                "forbiddenMoves",
+                "constraints",
+                "禁写事项",
+                "约束",
+            ],
+        ),
+    );
+    push_array_field(
+        &mut lines,
+        "全书禁写",
+        json_str_array(
+            theme,
+            &[
+                "forbidden_moves",
+                "forbiddenMoves",
+                "constraints",
+                "禁写事项",
+                "不能写",
+            ],
+        ),
+    );
+    lines.join("\n")
+}
+
+fn build_chapter_custom_requirements(ch: &serde_json::Value) -> String {
+    let mut lines = vec!["初始化锚点：true".to_string()];
+    push_field(
+        &mut lines,
+        "章节功能",
+        json_str(
+            ch,
+            &[
+                "scene_function",
+                "sceneFunction",
+                "chapter_role",
+                "chapterRole",
+                "章节功能",
+                "场景功能",
+            ],
+        ),
+    );
+    push_field(
+        &mut lines,
+        "章尾钩子",
+        json_str(
+            ch,
+            &["ending_hook", "endingHook", "hook", "章尾钩子", "结尾钩子"],
+        ),
+    );
+    push_field(
+        &mut lines,
+        "连续性说明",
+        json_str(
+            ch,
+            &[
+                "continuity_note",
+                "continuityNote",
+                "continuity",
+                "衔接说明",
+                "连续性说明",
+            ],
+        ),
+    );
+    push_array_field(
+        &mut lines,
+        "本章禁写",
+        json_str_array(
+            ch,
+            &[
+                "forbidden_moves",
+                "forbiddenMoves",
+                "constraints",
+                "禁写事项",
+                "约束",
+            ],
+        ),
+    );
+    lines.join("\n")
+}
+
+fn build_gap_chapter_requirements(
+    vol: &serde_json::Value,
+    theme: &serde_json::Value,
+    chapter_index: i32,
+) -> String {
+    let mut lines = vec![
+        "outline_gap：true".to_string(),
+        format!(
+            "补全目标：第{}章需要按本卷职责、前后章节锚点和全书主线连续生成。",
+            chapter_index
+        ),
+        "连续性要求：不得跳过上一章因果，不得提前解决本卷高潮，不得改写已确认设定。".to_string(),
+    ];
+    push_field(
+        &mut lines,
+        "本卷职责",
+        json_str(
+            vol,
+            &["role", "volume_role", "volumeRole", "叙事职责", "本卷职责"],
+        ),
+    );
+    push_field(
+        &mut lines,
+        "卷尾交接",
+        json_str(
+            vol,
+            &[
+                "ending_handoff",
+                "endingHandoff",
+                "handoff",
+                "卷尾交接",
+                "结尾交接",
+            ],
+        ),
+    );
+    push_array_field(
+        &mut lines,
+        "禁写事项",
+        [
+            json_str_array(
+                theme,
+                &[
+                    "forbidden_moves",
+                    "forbiddenMoves",
+                    "constraints",
+                    "禁写事项",
+                    "不能写",
+                ],
+            ),
+            json_str_array(
+                vol,
+                &[
+                    "forbidden_moves",
+                    "forbiddenMoves",
+                    "constraints",
+                    "禁写事项",
+                    "约束",
+                ],
+            ),
+        ]
+        .concat(),
+    );
+    lines.join("\n")
+}
+
+/// 读取 AI 初始化时保存的项目圣经，供前端大纲生成链路组装全局上下文。
+#[tauri::command]
+pub async fn load_project_theme(project_path: String) -> Result<GenericResult, String> {
+    let theme_path = Path::new(&project_path).join("config").join("theme.yaml");
+    if !theme_path.exists() {
+        return Ok(GenericResult {
+            success: true,
+            data: Some("null".to_string()),
+            error: None,
+        });
+    }
+
+    match std::fs::read_to_string(&theme_path) {
+        Ok(content) => match serde_yaml::from_str::<serde_json::Value>(&content) {
+            Ok(value) => Ok(GenericResult {
+                success: true,
+                data: Some(serde_json::to_string(&value).unwrap_or_default()),
+                error: None,
+            }),
+            Err(e) => Ok(GenericResult {
+                success: false,
+                data: None,
+                error: Some(format!("theme.yaml 解析失败: {}", e)),
+            }),
+        },
+        Err(e) => Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some(format!("读取 theme.yaml 失败: {}", e)),
+        }),
+    }
+}
+
 /// 创建 AI 辅助生成的项目
 #[tauri::command]
 pub async fn create_ai_project(
@@ -58,6 +347,8 @@ pub async fn create_ai_project(
                 .get("chapter_count")
                 .and_then(|c| c.as_i64())
                 .unwrap_or(20) as i32;
+            let vol_custom_requirements =
+                build_volume_custom_requirements(vol, &theme_value, outline_volumes.len() + 1);
 
             let mut children = Vec::new();
             let mut current_vol_chapters_added = 0;
@@ -104,7 +395,7 @@ pub async fn create_ai_project(
                         status: "not_started".to_string(),
                         key_events,
                         characters_involved,
-                        custom_requirements: String::new(),
+                        custom_requirements: build_chapter_custom_requirements(ch),
                         children: vec![],
                     });
                     global_chapter_index += 1;
@@ -122,7 +413,11 @@ pub async fn create_ai_project(
                     status: "not_started".to_string(),
                     key_events: vec![],
                     characters_involved: vec![],
-                    custom_requirements: String::new(),
+                    custom_requirements: build_gap_chapter_requirements(
+                        vol,
+                        &theme_value,
+                        global_chapter_index,
+                    ),
                     children: vec![],
                 });
                 global_chapter_index += 1;
@@ -137,7 +432,7 @@ pub async fn create_ai_project(
                 status: "not_started".to_string(),
                 key_events: vec![],
                 characters_involved: vec![],
-                custom_requirements: String::new(),
+                custom_requirements: vol_custom_requirements,
                 children,
             };
             outline_volumes.push(node);

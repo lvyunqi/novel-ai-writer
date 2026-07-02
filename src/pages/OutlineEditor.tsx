@@ -90,11 +90,255 @@ interface OutlineData {
     volumes: OutlineNode[];
 }
 
+interface ProjectThemeData {
+    title?: string;
+    genre?: string;
+    core_conflict?: string;
+    plot_outline?: string;
+    themes?: string[];
+    ending_direction?: string;
+    protagonist_arc?: string;
+    forbidden_moves?: string[];
+    volumes?: Array<Record<string, any>>;
+}
+
+interface KnowledgeEntry {
+    category?: string;
+    name?: string;
+    description?: string;
+    status?: string;
+    attributes?: Record<string, any>;
+}
+
+type IndexedChapter = {
+    child: OutlineNode;
+    index: number;
+};
+
+const OUTLINE_KNOWLEDGE_CATEGORIES = [
+    'character',
+    'relationship',
+    'faction',
+    'system_rule',
+    'location',
+    'item',
+    'event',
+    'world',
+];
+
+const KNOWLEDGE_CATEGORY_LABELS: Record<string, string> = {
+    character: '角色',
+    relationship: '关系',
+    faction: '势力',
+    system_rule: '体系规则',
+    location: '地点',
+    item: '物品',
+    event: '历史事件',
+    world: '世界观',
+};
+
+function compactText(value: any, maxLength = 500): string {
+    const text = typeof value === 'string'
+        ? value
+        : value === undefined || value === null
+            ? ''
+            : JSON.stringify(value);
+    const cleaned = text.replace(/\r/g, '').replace(/\n{3,}/g, '\n\n').trim();
+    if (cleaned.length <= maxLength) return cleaned;
+    return `${cleaned.slice(0, maxLength).trim()}...`;
+}
+
+function textValue(value: any, fallback = ''): string {
+    if (typeof value === 'string') return value.trim();
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+    return fallback;
+}
+
+function textArray(value: any): string[] {
+    if (Array.isArray(value)) {
+        return value
+            .map(item => typeof item === 'string' ? item : textValue(item?.name || item?.title || item?.description))
+            .map(item => item.trim())
+            .filter(Boolean);
+    }
+    if (typeof value === 'string') {
+        return value.split(/[，,、\n]/).map(item => item.trim()).filter(Boolean);
+    }
+    return [];
+}
+
+function formatArray(values?: any[], empty = '（暂无）'): string {
+    const items = textArray(values);
+    return items.length > 0 ? items.join('；') : empty;
+}
+
+function findParentNode(nodes: OutlineNode[], id?: string, parent?: OutlineNode): OutlineNode | null {
+    if (!id) return null;
+    for (const node of nodes) {
+        if (node.id === id) return parent || null;
+        const found = findParentNode(node.children || [], id, node);
+        if (found) return found;
+    }
+    return null;
+}
+
+function formatVolumeRoadmap(volumes: OutlineNode[]): string {
+    if (volumes.length === 0) return '（暂无分卷路线）';
+    return volumes.map((volume, index) => {
+        const chapterCount = volume.children?.length || 0;
+        const custom = volume.custom_requirements ? `\n  约束：${compactText(volume.custom_requirements, 220)}` : '';
+        return `${index + 1}. ${volume.title}（${chapterCount}章）: ${compactText(volume.summary || '待补充', 260)}${custom}`;
+    }).join('\n');
+}
+
+function formatChapterAnchors(chapters: OutlineNode[], startIndex?: number, endIndex?: number): string {
+    if (chapters.length === 0) return '（暂无章节锚点）';
+    const hasRange = startIndex !== undefined && endIndex !== undefined;
+    const minIndex = hasRange ? Math.max(1, (startIndex || 1) - 4) : 1;
+    const maxIndex = hasRange ? Math.min(chapters.length, (endIndex || chapters.length) + 4) : Math.min(chapters.length, 12);
+    return chapters
+        .map((chapter, idx) => ({ chapter, index: idx + 1 }))
+        .filter(({ index, chapter }) => {
+            if (index >= minIndex && index <= maxIndex) return true;
+            if (!hasRange) return index > chapters.length - 4;
+            return Boolean(chapter.summary?.trim()) && (index <= 3 || index > chapters.length - 3);
+        })
+        .map(({ chapter, index }) => {
+            const marker = hasRange && index >= (startIndex || 0) && index <= (endIndex || 0)
+                ? '目标'
+                : chapter.summary?.trim()
+                    ? '锚点'
+                    : '待补齐';
+            const body = chapter.summary?.trim() || chapter.custom_requirements || '待补齐';
+            return `第${index}章【${marker}】${chapter.title}: ${compactText(body, 180)}`;
+        })
+        .join('\n');
+}
+
+function formatKnowledgeContext(entries: KnowledgeEntry[]): string {
+    if (entries.length === 0) return '（暂无知识库条目）';
+    return Object.entries(KNOWLEDGE_CATEGORY_LABELS)
+        .map(([category, label]) => {
+            const rows = entries
+                .filter(entry => (entry.category || category) === category && entry.name)
+                .slice(0, 8)
+                .map(entry => {
+                    const desc = entry.description || compactText(entry.attributes, 120);
+                    const status = entry.status ? `/${entry.status}` : '';
+                    return `- ${entry.name}${status}: ${compactText(desc, 160)}`;
+                });
+            return rows.length > 0 ? `【${label}】\n${rows.join('\n')}` : '';
+        })
+        .filter(Boolean)
+        .join('\n');
+}
+
+function buildOutlineContextPack(args: {
+    theme: ProjectThemeData | null;
+    outlineTitle: string;
+    outlineTargetChapters: number;
+    outline: OutlineNode[];
+    selectedNode: OutlineNode;
+    draftSummary?: string;
+    draftCustomRequirements?: string;
+    knowledgeEntries?: KnowledgeEntry[];
+    targetRange?: { start: number; end: number };
+}): string {
+    const parentVolume = args.selectedNode.level === 1
+        ? args.selectedNode
+        : findParentNode(args.outline, args.selectedNode.id);
+    const volume = parentVolume || args.selectedNode;
+    const volumeIndex = Math.max(0, args.outline.findIndex(item => item.id === volume.id));
+    const themeVolume = args.theme?.volumes?.[volumeIndex] || {};
+    const previousVolume = volumeIndex > 0 ? args.outline[volumeIndex - 1] : null;
+    const nextVolume = volumeIndex >= 0 && volumeIndex < args.outline.length - 1 ? args.outline[volumeIndex + 1] : null;
+    const chapters = volume.children || [];
+    const chapterIndex = args.selectedNode.level === 2
+        ? chapters.findIndex(chapter => chapter.id === args.selectedNode.id) + 1
+        : 0;
+    const previousChapter = chapterIndex > 1 ? chapters[chapterIndex - 2] : null;
+    const nextChapter = chapterIndex > 0 && chapterIndex < chapters.length ? chapters[chapterIndex] : null;
+
+    return [
+        '【项目圣经】',
+        `书名：${args.theme?.title || args.outlineTitle || '未命名小说'}`,
+        `类型：${args.theme?.genre || '未设定'}`,
+        `目标篇幅：${args.outlineTargetChapters || chapters.length || '未设定'}章`,
+        `核心冲突：${compactText(args.theme?.core_conflict || '未设定', 420)}`,
+        `全书主线：${compactText(args.theme?.plot_outline || '未设定', 700)}`,
+        `主题：${formatArray(args.theme?.themes)}`,
+        `主角弧线：${compactText(args.theme?.protagonist_arc || '未设定', 360)}`,
+        `结局方向：${compactText(args.theme?.ending_direction || '未设定', 360)}`,
+        `全书禁写：${formatArray(args.theme?.forbidden_moves)}`,
+        '',
+        '【分卷路线图】',
+        formatVolumeRoadmap(args.outline),
+        '',
+        '【当前卷定位】',
+        `当前卷：第${volumeIndex + 1}卷 ${volume.title}`,
+        `卷概要：${compactText(args.draftSummary || volume.summary || '待补充', 520)}`,
+        `卷职责/约束：${compactText(args.draftCustomRequirements || volume.custom_requirements || themeVolume.role || '未设定', 520)}`,
+        `初始化卷尾交接：${compactText(themeVolume.ending_handoff || '未设定', 260)}`,
+        `上一卷：${previousVolume ? `${previousVolume.title} - ${compactText(previousVolume.summary, 260)}` : '无'}`,
+        `下一卷：${nextVolume ? `${nextVolume.title} - ${compactText(nextVolume.summary, 260)}` : '无'}`,
+        '',
+        '【章节连续锚点】',
+        formatChapterAnchors(chapters, args.targetRange?.start, args.targetRange?.end),
+        args.selectedNode.level === 2 ? [
+            '',
+            '【当前章节邻接】',
+            `当前章：第${chapterIndex}章 ${args.selectedNode.title}`,
+            `上一章：${previousChapter ? `${previousChapter.title} - ${compactText(previousChapter.summary || previousChapter.custom_requirements, 220)}` : '无'}`,
+            `下一章：${nextChapter ? `${nextChapter.title} - ${compactText(nextChapter.summary || nextChapter.custom_requirements, 220)}` : '无'}`,
+        ].join('\n') : '',
+        '',
+        '【知识库摘要】',
+        formatKnowledgeContext(args.knowledgeEntries || []),
+    ].filter(Boolean).join('\n');
+}
+
+function buildChapterCustomRequirements(generated: any, existing = ''): string {
+    const lines = existing.trim() ? [existing.trim()] : [];
+    const fields = [
+        ['章节功能', generated?.scene_function],
+        ['章尾钩子', generated?.ending_hook],
+        ['连续性说明', generated?.continuity_note],
+    ];
+    fields.forEach(([label, value]) => {
+        const text = textValue(value);
+        if (text) lines.push(`${label}：${text}`);
+    });
+    const forbiddenMoves = textArray(generated?.forbidden_moves);
+    if (forbiddenMoves.length > 0) lines.push(`本章禁写：${forbiddenMoves.join('；')}`);
+    return Array.from(new Set(lines)).join('\n');
+}
+
+function sanitizeChapterTitle(raw: any, fallback: string): string {
+    const cleaned = textValue(raw, fallback)
+        .replace(/^第[0-9一二三四五六七八九十百零〇]+章[：:\s]*/, '')
+        .replace(/^[《「『“"']+|[》」』”"']+$/g, '')
+        .replace(/[。！？!?，,、；;：:]/g, '')
+        .trim();
+    if (!cleaned) return fallback;
+    return cleaned.length > 14 ? cleaned.slice(0, 14) : cleaned;
+}
+
+function ensureUniqueChapterTitle(raw: any, usedTitles: Set<string>, chapterIndex: number, fallback: string): string {
+    let candidate = sanitizeChapterTitle(raw, fallback);
+    if (candidate && !usedTitles.has(candidate)) return candidate;
+    const fallbackCandidate = sanitizeChapterTitle(fallback, `第${chapterIndex}章`);
+    if (fallbackCandidate && !usedTitles.has(fallbackCandidate)) return fallbackCandidate;
+    candidate = `第${chapterIndex}章${candidate || '转折'}`;
+    return usedTitles.has(candidate) ? `第${chapterIndex}章` : candidate;
+}
+
 export function OutlineEditor() {
     const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, setActivePanel, setPendingChapterId } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const [outline, setOutline] = useState<OutlineNode[]>([]);
+    const [outlineMeta, setOutlineMeta] = useState({ title: '小说大纲', total_target_chapters: 100 });
+    const [projectTheme, setProjectTheme] = useState<ProjectThemeData | null>(null);
     const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
     const [saving, setSaving] = useState(false);
@@ -116,6 +360,10 @@ export function OutlineEditor() {
             const res = await invoke<any>('load_outline', { projectPath });
             if (res.success && res.data !== 'null') {
                 const data: OutlineData = JSON.parse(res.data);
+                setOutlineMeta({
+                    title: data.title || '小说大纲',
+                    total_target_chapters: data.total_target_chapters || 100,
+                });
 
                 // 递归添加默认展开状态
                 const addExpandState = (nodes: OutlineNode[]): OutlineNode[] => {
@@ -141,9 +389,25 @@ export function OutlineEditor() {
         }
     }, [projectPath]);
 
+    const loadProjectTheme = useCallback(async () => {
+        if (!projectPath) return;
+        try {
+            const res = await invoke<any>('load_project_theme', { projectPath });
+            if (res.success && res.data && res.data !== 'null') {
+                setProjectTheme(JSON.parse(res.data));
+            } else {
+                setProjectTheme(null);
+            }
+        } catch (err) {
+            console.warn('加载项目圣经失败:', err);
+            setProjectTheme(null);
+        }
+    }, [projectPath]);
+
     useEffect(() => {
         loadOutline();
-    }, [loadOutline]);
+        loadProjectTheme();
+    }, [loadOutline, loadProjectTheme]);
 
     const selectedNode = validateAndGetSelectedNode(outline, selectedNodeId);
 
@@ -180,28 +444,49 @@ export function OutlineEditor() {
         return null;
     };
 
+    const loadOutlineKnowledgeContext = async (): Promise<KnowledgeEntry[]> => {
+        if (!projectPath) return [];
+        const groups = await Promise.all(
+            OUTLINE_KNOWLEDGE_CATEGORIES.map(category =>
+                invoke<KnowledgeEntry[]>('list_knowledge_entries', { projectPath, category }).catch(() => [])
+            )
+        );
+        return groups.flat();
+    };
+
     const handleAIGenerateSummary = async () => {
         if (!llmApiKey) { alert('请先配置大模型 API Key'); return; }
         if (!selectedNode) return;
 
         setIsGeneratingAI(true);
-        // 不再追加，直接清空原本内容，实现“替换”效果
-        setEditedSummary('');
-
-        const parentNode = getParentNode(outline, selectedNode.id);
-
-        let prompt = `你是一个专业的小说大纲策划。请帮我扩写以下剧情摘要。`;
-        if (selectedNode.level === 1) {
-            prompt += `\n这是第几卷：${selectedNode.title}\n目前的想法是：${editedSummary || '无'}\n请帮我细化这一卷的详细剧情概述（500字左右），包含起承转合。直接输出正文，不要有任何废话。`;
-        } else if (selectedNode.level === 2) {
-            prompt += `\n这章所在卷：${parentNode?.title}, 卷概要：${parentNode?.summary}\n本章标题：${selectedNode.title}\n目前的想法是：${editedSummary || '无'}\n请帮我详细写出这一章的具体剧情事件、出场人物和场景转换（如果提供的信息极少，请发挥你的创意铺垫前情），直接输出正文，不要有前后套话。`;
-        } else {
-            prompt += `\n这是细分小节：${selectedNode.title}\n目前的想法是：${editedSummary || '无'}\n请帮我进一步扩写，直接输出内容。`;
-        }
-
-        prompt += `\n请在最后，附带一段 JSON 格式的知识库提取（提取你新编排的人物、势力等），用 \`\`\`json 块包裹，键名为 new_characters, new_relationships, new_factions, new_system_rules, new_locations, new_items, new_historical_events, new_worldview_elements，值为包含 name 和 description 的对象数组。格式必须是纯正 JSON。`;
-
         try {
+            const draftSummary = editedSummary;
+            const draftCustomRequirements = editedCustomReqs;
+            const knowledgeEntries = await loadOutlineKnowledgeContext();
+            const contextPack = buildOutlineContextPack({
+                theme: projectTheme,
+                outlineTitle: outlineMeta.title,
+                outlineTargetChapters: outlineMeta.total_target_chapters,
+                outline,
+                selectedNode,
+                draftSummary,
+                draftCustomRequirements,
+                knowledgeEntries,
+            });
+            // 不再追加，直接清空原本内容，实现“替换”效果
+            setEditedSummary('');
+
+            let prompt = `你是一个专业的小说大纲策划。请基于下方“大纲上下文包”扩写选中节点，必须保持全书主线、分卷交接、前后章节因果连续。`;
+            if (selectedNode.level === 1) {
+                prompt += `\n目标：细化第${Math.max(1, outline.findIndex(v => v.id === selectedNode.id) + 1)}卷《${selectedNode.title}》的详细剧情概述（约500字），必须写清本卷职责、开局状态、中段转折、高潮、卷尾交接。`;
+            } else if (selectedNode.level === 2) {
+                prompt += `\n目标：扩写章节《${selectedNode.title}》的具体剧情事件、出场人物、场景转换、章节功能和章尾钩子。不得脱离上一章因果，不得提前解决后续卷/后续章的矛盾。`;
+            } else {
+                prompt += `\n目标：扩写当前细分节点《${selectedNode.title}》，保持与父级大纲和上下文一致。`;
+            }
+
+            prompt += `\n\n${contextPack}\n\n请直接输出可放入大纲编辑框的正文，不要寒暄。\n请在最后附带一段知识库提取 JSON，用 \`\`\`json 块包裹，键名为 new_characters, new_relationships, new_factions, new_system_rules, new_locations, new_items, new_historical_events, new_worldview_elements，值为包含 name 和 description 的对象数组。JSON 必须合法。`;
+
             let fullRes = '';
             unlistenRef.current = await listen<string>('chat-token', (event) => {
                 setEditedSummary(prev => prev + event.payload);
@@ -245,9 +530,39 @@ export function OutlineEditor() {
         if (!selectedNode || selectedNode.level !== 1) return;
 
         setIsGeneratingAI(true);
-        setEditedSummary(''); // 替换模式：清空旧大纲
+        const draftSummary = editedSummary;
+        const draftCustomRequirements = editedCustomReqs;
 
-        const prompt = `你是一个顶级小说架构师。当前正在构思第 ${outline.indexOf(selectedNode) + 1} 卷：${selectedNode.title}\n作者目前的想法是：${editedSummary || '按常规套路推进'}\n\n请帮我详细输出这卷的核心剧情弧光，包含【开篇引入】、【核心冲突发现】、【高潮事件】、【全卷收口】。
+        let fullRes = '';
+        try {
+            const knowledgeEntries = await loadOutlineKnowledgeContext();
+            const contextPack = buildOutlineContextPack({
+                theme: projectTheme,
+                outlineTitle: outlineMeta.title,
+                outlineTargetChapters: outlineMeta.total_target_chapters,
+                outline,
+                selectedNode,
+                draftSummary,
+                draftCustomRequirements,
+                knowledgeEntries,
+            });
+            setEditedSummary(''); // 替换模式：清空旧大纲
+
+            const prompt = `你是一个顶级小说架构师。当前正在深化第 ${outline.findIndex(v => v.id === selectedNode.id) + 1} 卷《${selectedNode.title}》。
+
+${contextPack}
+
+请重写本卷卷纲，必须按以下小标题输出：
+【本卷职责】
+【开局状态】
+【中段转折】
+【高潮事件】
+【卷尾交接】
+【角色弧线】
+【连续性检查】
+【不能改写】
+
+要求：本卷必须服务全书主线；必须承接上一卷并把压力交给下一卷；不得把后续卷的终局矛盾提前解决；不得新增会推翻项目圣经的设定。
 请在最后，附带一段 JSON 格式的知识库提取，格式必须是纯 JSON，且按以下键名：
 {
   "new_characters": [{"name": "名字", "description": "身份描述"}],
@@ -260,9 +575,6 @@ export function OutlineEditor() {
   "new_worldview_elements": [{"name": "世界观", "description": "规则"}]
 }
 前面可以自由描写大纲，最后用 \`\`\`json 块包裹你的知识提取。`;
-
-        let fullRes = '';
-        try {
             unlistenRef.current = await listen<string>('chat-token', (event) => {
                 setEditedSummary(prev => prev + event.payload);
                 fullRes += event.payload;
@@ -347,48 +659,84 @@ export function OutlineEditor() {
 
         setIsBatchGenerating(true);
         const allChildren = selectedNode.children;
-        // 过滤掉已有摘要的章节（如果启用了跳过选项）
-        const children = skipExistingSummaries
-            ? allChildren.filter(c => !c.summary || !c.summary.trim())
-            : allChildren;
-        if (children.length === 0) {
+        const targetChapters: IndexedChapter[] = allChildren
+            .map((child, index) => ({ child, index: index + 1 }))
+            .filter(({ child }) => !skipExistingSummaries || !child.summary?.trim());
+        if (targetChapters.length === 0) {
             alert('所有章节已有摘要，无需生成');
             setIsBatchGenerating(false);
             return;
         }
-        const totalChapters = children.length;
+        const totalChapters = targetChapters.length;
         setBatchProgress({ current: 0, total: totalChapters });
 
         try {
-            // 获取最新知识库上下文 (以势力和体系为主)
-            const factions = await invoke<any[]>('list_knowledge_entries', { projectPath, category: 'faction' }).catch(() => []);
-            const rules = await invoke<any[]>('list_knowledge_entries', { projectPath, category: 'system_rule' }).catch(() => []);
-            const contextStr = `已知势力：${factions.map(f => f.name).join(',')}。核心体系：${rules.map(r => r.name).join(',')}`;
-
-            const BATCH_SIZE = 20; // 降低批次大小以防断片
-            let previousSummariesContext = ""; // 用于让下一批次衔接前一批次
+            const knowledgeEntries = await loadOutlineKnowledgeContext();
+            const runningChapters = allChildren.map((child, index) => ({
+                index: index + 1,
+                title: child.title,
+                summary: child.summary || '',
+                custom_requirements: child.custom_requirements || '',
+            }));
+            const BATCH_SIZE = 10;
 
             for (let i = 0; i < totalChapters; i += BATCH_SIZE) {
-                const batchChildren = children.slice(i, i + BATCH_SIZE);
-                const currentBatchSize = batchChildren.length;
-                const startIndex = i + 1;
-                const endIndex = i + currentBatchSize;
+                const batchTargets = targetChapters.slice(i, i + BATCH_SIZE);
+                const currentBatchSize = batchTargets.length;
+                const startIndex = batchTargets[0].index;
+                const endIndex = batchTargets[batchTargets.length - 1].index;
+                const contextPack = buildOutlineContextPack({
+                    theme: projectTheme,
+                    outlineTitle: outlineMeta.title,
+                    outlineTargetChapters: outlineMeta.total_target_chapters,
+                    outline,
+                    selectedNode,
+                    draftSummary: editedSummary,
+                    draftCustomRequirements: editedCustomReqs,
+                    knowledgeEntries,
+                    targetRange: { start: startIndex, end: endIndex },
+                });
+                const previousSummariesContext = runningChapters
+                    .filter(chapter => chapter.index < startIndex && chapter.summary.trim())
+                    .slice(-5)
+                    .map(chapter => `第${chapter.index}章 ${chapter.title}: ${compactText(chapter.summary, 180)}`)
+                    .join('\n');
+                const nextAnchorsContext = runningChapters
+                    .filter(chapter => chapter.index > endIndex && chapter.summary.trim())
+                    .slice(0, 3)
+                    .map(chapter => `第${chapter.index}章 ${chapter.title}: ${compactText(chapter.summary, 180)}`)
+                    .join('\n');
+                const targetList = batchTargets.map(({ child, index }) =>
+                    `第${index}章 ${child.title}\n已有约束：${compactText(child.custom_requirements || '无', 220)}\n当前摘要：${compactText(child.summary || '待生成', 160)}`
+                ).join('\n\n');
 
-                const prompt = `作为小说策划，请根据卷概要及已有背景，为本卷的第 ${startIndex} 到第 ${endIndex} 章生成剧情摘要。
-卷概要：${editedSummary || selectedNode.summary}
-当前世界知识辅助：${contextStr}
-${previousSummariesContext ? `前序章节回顾：\n${previousSummariesContext}\n请紧接着上面的剧情继续推演。` : ''}
+                const prompt = `作为小说策划，请根据“大纲上下文包”为目标章节生成连续章纲。
+
+${contextPack}
+
+【已确认前序章纲】
+${previousSummariesContext || '（本批前没有已确认摘要，请从本卷开局状态自然推进）'}
+
+【后续锚点】
+${nextAnchorsContext || '（后续暂无已确认锚点，请以本卷卷尾交接为远期方向）'}
+
+【本批目标章节】
+${targetList}
 
 你必须且只能返回一个纯 JSON 数组，禁止输出任何解释、标题、代码围栏或额外文字。
 数组必须恰好包含 ${currentBatchSize} 个对象，每个对象的字段如下：
-- chapter_index: 章节序号（从 ${startIndex} 递增到 ${endIndex}）
+- chapter_index: 章节序号（必须对应上面目标章节的真实序号）
 - summary: 本章剧情摘要（string）
 - key_events: 关键事件列表（string[]）
 - characters_involved: 出场人物列表（string[]）
+- scene_function: 本章在本卷中的功能（string）
+- ending_hook: 本章结尾承接下一章的钩子（string）
+- continuity_note: 与前后章的因果衔接说明（string）
+- forbidden_moves: 本章禁止写偏的事项（string[]）
 
 所有字符串中的双引号必须用 \\" 转义，禁止使用中文引号。
 示例（仅展示格式，请生成完整 ${currentBatchSize} 个）：
-[{"chapter_index":${startIndex},"summary":"剧情...","key_events":["事件"],"characters_involved":["人物"]}]`;
+[{"chapter_index":${startIndex},"summary":"剧情...","key_events":["事件"],"characters_involved":["人物"],"scene_function":"承接上一章并引出新线索","ending_hook":"新的危机逼近","continuity_note":"紧接上一章结果推进","forbidden_moves":["不能跳过上一章代价"]}]`;
 
                 // 包装在一个 Promise 里方便 await 这个流的过程
                 await new Promise<void>(async (resolve, reject) => {
@@ -402,14 +750,14 @@ ${previousSummariesContext ? `前序章节回顾：\n${previousSummariesContext}
                         try {
                             const updates = robustParseJsonArray(fullText);
 
-                            const nodeUpdates = batchChildren.map((child, localIdx) => {
-                                const absoluteIdx = i + localIdx + 1;
-                                const generated = updates.find((u: any) => u.chapter_index === absoluteIdx) || updates[localIdx];
+                            const nodeUpdates = batchTargets.map(({ child, index }, localIdx) => {
+                                const generated = updates.find((u: any) => Number(u.chapter_index) === index) || updates[localIdx];
                                 return {
                                     chapter_id: child.id,
-                                    summary: generated ? generated.summary : '',
-                                    key_events: generated ? generated.key_events : [],
-                                    characters_involved: generated ? generated.characters_involved : []
+                                    summary: textValue(generated?.summary, child.summary || ''),
+                                    key_events: generated ? textArray(generated.key_events) : child.key_events || [],
+                                    characters_involved: generated ? textArray(generated.characters_involved) : child.characters_involved || [],
+                                    custom_requirements: buildChapterCustomRequirements(generated, child.custom_requirements || ''),
                                 };
                             });
 
@@ -418,9 +766,13 @@ ${previousSummariesContext ? `前序章节回顾：\n${previousSummariesContext}
                                 updates: nodeUpdates
                             });
 
-                            // 取本批次最后 3 章摘要作为前序上下文
-                            const lastFew = nodeUpdates.slice(-3).map(u => u.summary).join(' | ');
-                            previousSummariesContext = `...最后发生的剧情：${lastFew}`;
+                            nodeUpdates.forEach((update, localIdx) => {
+                                const chapter = runningChapters[batchTargets[localIdx].index - 1];
+                                if (chapter) {
+                                    chapter.summary = update.summary;
+                                    chapter.custom_requirements = update.custom_requirements;
+                                }
+                            });
 
                             setBatchProgress(prev => ({ ...prev, current: prev.current + currentBatchSize }));
                             resolve();
@@ -453,7 +805,7 @@ ${previousSummariesContext ? `前序章节回顾：\n${previousSummariesContext}
 
             // 所有批次完成
             await loadOutline();
-            alert('全卷章纲批量生成并绑定成功！');
+            alert('全卷章纲已按项目圣经与分卷路线连续生成！');
             setIsBatchGenerating(false);
 
         } catch (err) {
@@ -489,19 +841,38 @@ ${previousSummariesContext ? `前序章节回顾：\n${previousSummariesContext}
         setNamingProgress({ current: 0, total: totalChapters });
 
         try {
-            const BATCH_SIZE = 30;
+            const knowledgeEntries = await loadOutlineKnowledgeContext();
+            const usedTitles = new Set(children.map(child => child.title?.trim()).filter(Boolean));
+            const BATCH_SIZE = 20;
 
             for (let i = 0; i < totalChapters; i += BATCH_SIZE) {
                 const batchChildren = children.slice(i, i + BATCH_SIZE);
                 const startIndex = i + 1;
+                const endIndex = i + batchChildren.length;
+                const contextPack = buildOutlineContextPack({
+                    theme: projectTheme,
+                    outlineTitle: outlineMeta.title,
+                    outlineTargetChapters: outlineMeta.total_target_chapters,
+                    outline,
+                    selectedNode,
+                    draftSummary: editedSummary,
+                    draftCustomRequirements: editedCustomReqs,
+                    knowledgeEntries,
+                    targetRange: { start: startIndex, end: endIndex },
+                });
 
                 const chapterList = batchChildren.map((child, idx) =>
-                    `第${startIndex + idx}章: ${child.summary || '（暂无摘要）'}`
+                    `第${startIndex + idx}章 ${child.title}: ${child.summary || '（暂无摘要）'}`
                 ).join('\n');
 
-                const prompt = `请根据以下章节剧情摘要，为每一章生成一个富有悬念感、意境感的章节标题（4~10个字）。
+                const prompt = `请根据大纲上下文和章节剧情，为每一章生成一个不重复、不剧透、贴合本卷风格的章节标题（4~10个字）。
 
-卷名: ${selectedNode.title}
+${contextPack}
+
+【已有标题，禁止重复】
+${Array.from(usedTitles).join('、') || '无'}
+
+【目标章节】
 ${chapterList}
 
 你必须且只能返回一个纯 JSON 数组，禁止输出任何解释、标题、代码围栏或额外文字。
@@ -525,9 +896,12 @@ ${chapterList}
                             const titleUpdates = batchChildren.map((child, localIdx) => {
                                 const absoluteIdx = i + localIdx + 1;
                                 const generated = updates.find((u: any) => u.chapter_index === absoluteIdx) || updates[localIdx];
+                                usedTitles.delete(child.title?.trim());
+                                const title = ensureUniqueChapterTitle(generated?.title, usedTitles, absoluteIdx, child.title);
+                                usedTitles.add(title);
                                 return {
                                     chapter_id: child.id,
-                                    title: generated ? generated.title : child.title
+                                    title,
                                 };
                             });
 
@@ -633,8 +1007,8 @@ ${chapterList}
         setSaving(true);
         try {
             const data: OutlineData = {
-                title: '小说大纲',
-                total_target_chapters: 100, // could make it dynamic later
+                title: outlineMeta.title || projectTheme?.title || '小说大纲',
+                total_target_chapters: outlineMeta.total_target_chapters || 100,
                 volumes: newOutline.map(v => {
                     const cleanNode = (node: OutlineNode): OutlineNode => {
                         const { isExpanded, ...rest } = node;

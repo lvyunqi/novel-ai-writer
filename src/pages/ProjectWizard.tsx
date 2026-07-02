@@ -17,6 +17,10 @@ type ThemeChapter = {
     summary: string;
     key_events: string[];
     characters_involved: string[];
+    scene_function?: string;
+    ending_hook?: string;
+    continuity_note?: string;
+    forbidden_moves?: string[];
 };
 
 type ThemeVolume = {
@@ -24,6 +28,13 @@ type ThemeVolume = {
     summary: string;
     chapter_count: number;
     chapters: ThemeChapter[];
+    role?: string;
+    opening_state?: string;
+    turning_point?: string;
+    climax?: string;
+    ending_handoff?: string;
+    character_arc?: string;
+    forbidden_moves?: string[];
 };
 
 type ProjectThemeData = {
@@ -32,6 +43,10 @@ type ProjectThemeData = {
     genre: string;
     core_conflict: string;
     plot_outline: string;
+    themes: string[];
+    ending_direction: string;
+    protagonist_arc: string;
+    forbidden_moves: string[];
     target_chapters: number;
     volumes: ThemeVolume[];
     main_characters: ThemeEntity[];
@@ -71,7 +86,8 @@ const THEME_GENERATION_PROMPT = `你是一位专业的小说策划师。请根�
 6. \`\`\`json 代码块在整个回复中只允许出现一次
 7. 所有数组字段即使为空也必须输出 []，所有字符串字段即使未知也必须输出 ""
 8. volumes 输出 3 到 5 卷；每卷 chapters 输出 3 到 5 个代表性章节即可，chapter_count 写该卷预计总章数
-9. 字段内容要凝练但可执行，避免超长铺陈导致 JSON 被截断
+9. 必须给出全书主线、主题、结局方向、主角弧线、禁写事项、分卷职责和卷尾交接，后续卷纲/章纲会依赖这些字段保持连续
+10. 字段内容要凝练但可执行，避免超长铺陈导致 JSON 被截断
 
 JSON 结构如下（请严格遵循此结构，不要增减顶层字段）：
 \`\`\`json
@@ -81,18 +97,33 @@ JSON 结构如下（请严格遵循此结构，不要增减顶层字段）：
   "genre": "小说类型",
   "core_conflict": "核心冲突描述",
   "plot_outline": "剧情大纲概述",
+  "themes": ["主题1", "主题2"],
+  "ending_direction": "全书结局方向与最终矛盾解决方式",
+  "protagonist_arc": "主角从开局到结局的核心成长/堕落/觉醒弧线",
+  "forbidden_moves": ["不能突然改写已确认设定", "不能让关键冲突无代价解决"],
   "target_chapters": 100,
   "volumes": [
     {
       "title": "第一卷标题",
       "summary": "本卷概述",
+      "role": "本卷在全书主线中的叙事职责",
+      "opening_state": "本卷开局状态",
+      "turning_point": "本卷中段核心转折",
+      "climax": "本卷高潮事件",
+      "ending_handoff": "本卷结尾交给下一卷的悬念/压力/新目标",
+      "character_arc": "本卷主要人物弧线",
+      "forbidden_moves": ["本卷不能违反的剧情约束"],
       "chapter_count": 20,
       "chapters": [
         {
           "title": "第一章标题",
           "summary": "本章事件概要",
           "key_events": ["事件1", "事件2"],
-          "characters_involved": ["人物1", "人物2"]
+          "characters_involved": ["人物1", "人物2"],
+          "scene_function": "本章在本卷中的功能，如开端/推进线索/情绪反转/高潮前压迫",
+          "ending_hook": "本章结尾必须承接到下一章的钩子",
+          "continuity_note": "与前后章节的因果衔接说明",
+          "forbidden_moves": ["本章不能写偏的事项"]
         }
       ]
     }
@@ -187,6 +218,7 @@ function normalizeChapter(item: any, index: number): ThemeChapter {
             summary: '',
             key_events: [],
             characters_involved: [],
+            forbidden_moves: [],
         };
     }
     return {
@@ -194,6 +226,10 @@ function normalizeChapter(item: any, index: number): ThemeChapter {
         summary: asString(firstValue(item, ['summary', 'description', '事件概要', '本章概要'])),
         key_events: asStringArray(firstValue(item, ['key_events', 'keyEvents', 'events', '关键事件'], [])),
         characters_involved: asStringArray(firstValue(item, ['characters_involved', 'charactersInvolved', 'characters', '出场人物'], [])),
+        scene_function: asString(firstValue(item, ['scene_function', 'sceneFunction', 'chapter_role', 'chapterRole', '章节功能', '场景功能'])),
+        ending_hook: asString(firstValue(item, ['ending_hook', 'endingHook', 'hook', '章尾钩子', '结尾钩子'])),
+        continuity_note: asString(firstValue(item, ['continuity_note', 'continuityNote', 'continuity', '衔接说明', '连续性说明'])),
+        forbidden_moves: asStringArray(firstValue(item, ['forbidden_moves', 'forbiddenMoves', 'constraints', '禁写事项', '约束'], [])),
     };
 }
 
@@ -209,6 +245,13 @@ function normalizeVolume(item: any, index: number): ThemeVolume {
         summary: asString(firstValue(item, ['summary', 'description', '卷概述'])),
         chapter_count: Number.isFinite(chapterCount) && chapterCount > 0 ? Math.max(chapterCount, chapters.length) : Math.max(chapters.length, 10),
         chapters,
+        role: asString(firstValue(item, ['role', 'volume_role', 'volumeRole', '叙事职责', '本卷职责'])),
+        opening_state: asString(firstValue(item, ['opening_state', 'openingState', '开局状态'])),
+        turning_point: asString(firstValue(item, ['turning_point', 'turningPoint', '中段转折', '核心转折'])),
+        climax: asString(firstValue(item, ['climax', '高潮事件'])),
+        ending_handoff: asString(firstValue(item, ['ending_handoff', 'endingHandoff', 'handoff', '卷尾交接', '结尾交接'])),
+        character_arc: asString(firstValue(item, ['character_arc', 'characterArc', '角色弧线', '人物弧线'])),
+        forbidden_moves: asStringArray(firstValue(item, ['forbidden_moves', 'forbiddenMoves', 'constraints', '禁写事项', '约束'], [])),
     };
 }
 
@@ -367,18 +410,24 @@ function buildFallbackChapters(volumeTitle: string, summary: string): ThemeChapt
             summary: baseSummary || `${volumeTitle}的开端，建立主要目标、危机和行动方向。`,
             key_events: [],
             characters_involved: [],
+            scene_function: '建立本卷目标、危机和行动方向',
+            ending_hook: '留下下一章必须追踪的新线索或压力',
         },
         {
             title: `${shortTitle}：转折`,
             summary: `${volumeTitle}进入中段，矛盾升级，主角阵营付出代价并获得新的线索。`,
             key_events: [],
             characters_involved: [],
+            scene_function: '升级矛盾并改变主角选择空间',
+            ending_hook: '以代价、误判或新敌人推动下一章',
         },
         {
             title: `${shortTitle}：高潮`,
             summary: `${volumeTitle}的阶段性决战与结果，为下一卷留下新的压力或目标。`,
             key_events: [],
             characters_involved: [],
+            scene_function: '完成本卷阶段性清算并交接下一卷压力',
+            ending_hook: '明确下一卷的新目标或更大危机',
         },
     ];
 }
@@ -531,6 +580,10 @@ function buildMarkdownProjectTheme(fullText: string): ProjectThemeData | null {
         genre,
         core_conflict: coreConflict || compactText(cleanedText, 700),
         plot_outline: normalizedVolumes.map(volume => `【${volume.title}】${volume.summary}`).join('\n\n'),
+        themes: [],
+        ending_direction: '',
+        protagonist_arc: '',
+        forbidden_moves: [],
         target_chapters: volumes.length > 0 ? volumeChapterTotal : totalChapters || volumeChapterTotal,
         volumes: normalizedVolumes,
         main_characters: extractMarkdownCharacters(fullText),
@@ -596,6 +649,10 @@ function normalizeProjectThemeData(input: any): ProjectThemeData {
         genre: asString(firstValue(source, ['genre', 'type', 'category', '类型分类'])),
         core_conflict: asString(firstValue(source, ['core_conflict', 'coreConflict', 'conflict', '核心冲突'])),
         plot_outline: asString(firstValue(source, ['plot_outline', 'plotOutline', 'outline', 'synopsis', '剧情大纲概述'])),
+        themes: asStringArray(firstValue(source, ['themes', 'theme_list', 'themeList', '主题', '核心主题'], [])),
+        ending_direction: asString(firstValue(source, ['ending_direction', 'endingDirection', 'ending', '结局方向', '最终结局'])),
+        protagonist_arc: asString(firstValue(source, ['protagonist_arc', 'protagonistArc', 'main_character_arc', '主角弧线', '主角成长线'])),
+        forbidden_moves: asStringArray(firstValue(source, ['forbidden_moves', 'forbiddenMoves', 'constraints', '禁写事项', '不能写'], [])),
         target_chapters: Number.isFinite(targetChapters) && targetChapters > 0
             ? targetChapters
             : normalizedVolumes.reduce((sum, volume) => sum + (volume.chapter_count || volume.chapters.length || 0), 0),
