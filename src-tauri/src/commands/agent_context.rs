@@ -1013,6 +1013,133 @@ fn apply_structured_style_guide(
         3,
         260,
     );
+    for item in json_string_array(&value, "sentence_rhythm")
+        .into_iter()
+        .take(6)
+    {
+        push_directive_line(
+            executable_rules,
+            &format!("skill={} sentence rhythm: ", skill_id),
+            &item,
+            260,
+        );
+        applied += 1;
+    }
+    for item in json_string_array(&value, "paragraph_texture")
+        .into_iter()
+        .take(6)
+    {
+        push_directive_line(
+            executable_rules,
+            &format!("skill={} paragraph texture: ", skill_id),
+            &item,
+            260,
+        );
+        applied += 1;
+    }
+    for item in json_string_array(&value, "punctuation_habits")
+        .into_iter()
+        .take(5)
+    {
+        push_directive_line(
+            executable_rules,
+            &format!("skill={} punctuation: ", skill_id),
+            &item,
+            220,
+        );
+        applied += 1;
+    }
+    for item in json_string_array(&value, "diction_lexicon")
+        .into_iter()
+        .take(5)
+    {
+        push_directive_line(
+            executable_rules,
+            &format!("skill={} diction: ", skill_id),
+            &item,
+            220,
+        );
+        applied += 1;
+    }
+    for item in json_string_array(&value, "imagery_motifs")
+        .into_iter()
+        .take(5)
+    {
+        push_directive_line(
+            executable_rules,
+            &format!("skill={} imagery: ", skill_id),
+            &item,
+            220,
+        );
+        applied += 1;
+    }
+    for item in json_string_array(&value, "narrative_distance")
+        .into_iter()
+        .take(5)
+    {
+        push_directive_line(
+            executable_rules,
+            &format!("skill={} narrative distance: ", skill_id),
+            &item,
+            220,
+        );
+        applied += 1;
+    }
+    for item in json_string_array(&value, "dialogue_fingerprint")
+        .into_iter()
+        .take(6)
+    {
+        push_directive_line(
+            executable_rules,
+            &format!("skill={} dialogue fingerprint: ", skill_id),
+            &item,
+            260,
+        );
+        applied += 1;
+    }
+    for item in json_string_array(&value, "scene_entry_exit")
+        .into_iter()
+        .take(5)
+    {
+        push_directive_line(
+            pacing_suggestions,
+            &format!("skill={} scene entry/exit: ", skill_id),
+            &item,
+            240,
+        );
+        applied += 1;
+    }
+    for item in json_string_array(&value, "transition_formulas")
+        .into_iter()
+        .take(5)
+    {
+        push_directive_line(
+            pacing_suggestions,
+            &format!("skill={} transition: ", skill_id),
+            &item,
+            240,
+        );
+        applied += 1;
+    }
+    for item in json_string_array(&value, "prose_do_rules")
+        .into_iter()
+        .take(8)
+    {
+        push_directive_line(
+            executable_rules,
+            &format!("skill={} prose do: ", skill_id),
+            &item,
+            260,
+        );
+        applied += 1;
+    }
+    for item in json_string_array(&value, "prose_avoid_rules")
+        .into_iter()
+        .take(8)
+    {
+        push_directive_line(banned_phrases, "", &item, 240);
+        applied += 1;
+    }
     for item in json_string_array(&value, "ending_hook_model")
         .into_iter()
         .take(6)
@@ -1032,11 +1159,50 @@ fn apply_structured_style_guide(
         push_directive_line(banned_phrases, "", &item, 220);
         applied += 1;
     }
+    if let Some(examples) = value
+        .get("micro_examples")
+        .and_then(|value| value.as_array())
+    {
+        for example in examples.iter().take(4) {
+            let text = example
+                .get("text")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .trim();
+            if text.is_empty() {
+                continue;
+            }
+            let technique = example
+                .get("technique")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .trim();
+            let transfer_rule = example
+                .get("transfer_rule")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .trim();
+            let source_chapter = example
+                .get("source_chapter")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0);
+            push_directive_line(
+                executable_rules,
+                &format!("skill={} micro example ch{}: ", skill_id, source_chapter),
+                &format!(
+                    "短范例「{}」；学习点：{}；迁移规则：{}；只迁移句法/节奏/意象/对白方法，不复制原文事实。",
+                    text, technique, transfer_rule
+                ),
+                360,
+            );
+            applied += 1;
+        }
+    }
 
     if applied > 0 {
         source_skill_entries.push(json!({
             "skill_id": skill_id,
-            "source": "style_guide_v2",
+            "source": if value.get("schema_version").and_then(|v| v.as_u64()).unwrap_or(1) >= 3 { "style_guide_v3" } else { "style_guide_v2" },
             "schema_version": value.get("schema_version").cloned().unwrap_or(json!(1)),
         }));
     }
@@ -1753,9 +1919,26 @@ mod tests {
     #[test]
     fn structured_style_guide_becomes_executable_directives() {
         let style_guide = json!({
-            "schema_version": 2,
+            "schema_version": 3,
             "style_portrait": ["use close viewpoint with concrete sensory pressure"],
             "pacing_model": ["pause before a reversal, then shorten the exchange"],
+            "sentence_rhythm": ["mix clipped judgment sentences with medium sensory sentences"],
+            "paragraph_texture": ["keep paragraphs grouped by action beat, not exposition blocks"],
+            "punctuation_habits": ["use commas for pressure pauses and avoid excessive exclamation"],
+            "diction_lexicon": ["prefer hard tactile verbs and restrained court terms"],
+            "imagery_motifs": ["reuse rain, lamp-shadow, and cold metal as emotional anchors"],
+            "narrative_distance": ["stay close to the protagonist's immediate judgment"],
+            "dialogue_fingerprint": ["let replies answer the subtext before the literal question"],
+            "scene_entry_exit": ["open on a visible consequence, close on changed object state"],
+            "transition_formulas": ["transition through action aftermath instead of summary"],
+            "prose_do_rules": ["draft by imitating cadence before explaining motive"],
+            "prose_avoid_rules": ["do not copy source names or plot facts"],
+            "micro_examples": [{
+                "text": "雨沿着檐角坠下来，她把灯拨暗了一寸。",
+                "technique": "short sensory beat before judgment",
+                "transfer_rule": "reuse cadence and sensory pressure only",
+                "source_chapter": 9
+            }],
             "emotion_modules": [{
                 "title": "withheld grief",
                 "principles": ["emotion follows action"],
@@ -1798,6 +1981,18 @@ mod tests {
             .any(|rule| rule.contains("style portrait")));
         assert!(executable_rules
             .iter()
+            .any(|rule| rule.contains("sentence rhythm")));
+        assert!(executable_rules
+            .iter()
+            .any(|rule| rule.contains("paragraph texture")));
+        assert!(executable_rules
+            .iter()
+            .any(|rule| rule.contains("dialogue fingerprint")));
+        assert!(executable_rules
+            .iter()
+            .any(|rule| rule.contains("micro example ch9")));
+        assert!(executable_rules
+            .iter()
             .any(|rule| rule.contains("reveal status")));
         assert!(executable_rules
             .iter()
@@ -1808,14 +2003,22 @@ mod tests {
         assert!(pacing_suggestions
             .iter()
             .any(|rule| rule.contains("changed object")));
+        assert!(pacing_suggestions
+            .iter()
+            .any(|rule| rule.contains("scene entry/exit")));
+        assert!(pacing_suggestions
+            .iter()
+            .any(|rule| rule.contains("transition")));
         assert!(emotion_methods
             .iter()
             .any(|rule| rule.contains("failed action")));
-        assert_eq!(
-            banned_phrases,
-            vec!["do not explain the technique in prose"]
-        );
-        assert_eq!(sources[0]["source"], json!("style_guide_v2"));
+        assert!(banned_phrases
+            .iter()
+            .any(|rule| rule.contains("do not copy source names")));
+        assert!(banned_phrases
+            .iter()
+            .any(|rule| rule.contains("do not explain the technique in prose")));
+        assert_eq!(sources[0]["source"], json!("style_guide_v3"));
     }
 
     #[test]

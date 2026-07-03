@@ -176,6 +176,14 @@ pub struct SkillSummaryModule {
     pub source_chapters: Vec<usize>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct SkillMicroExample {
+    pub text: String,
+    pub technique: String,
+    pub transfer_rule: String,
+    pub source_chapter: usize,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SkillSummary {
     #[serde(default)]
@@ -198,12 +206,36 @@ pub struct SkillSummary {
     pub ending_hook_model: Vec<String>,
     #[serde(default)]
     pub banned_writing_patterns: Vec<String>,
+    #[serde(default)]
+    pub sentence_rhythm: Vec<String>,
+    #[serde(default)]
+    pub paragraph_texture: Vec<String>,
+    #[serde(default)]
+    pub punctuation_habits: Vec<String>,
+    #[serde(default)]
+    pub diction_lexicon: Vec<String>,
+    #[serde(default)]
+    pub imagery_motifs: Vec<String>,
+    #[serde(default)]
+    pub narrative_distance: Vec<String>,
+    #[serde(default)]
+    pub dialogue_fingerprint: Vec<String>,
+    #[serde(default)]
+    pub scene_entry_exit: Vec<String>,
+    #[serde(default)]
+    pub transition_formulas: Vec<String>,
+    #[serde(default)]
+    pub prose_do_rules: Vec<String>,
+    #[serde(default)]
+    pub prose_avoid_rules: Vec<String>,
+    #[serde(default)]
+    pub micro_examples: Vec<SkillMicroExample>,
 }
 
 impl Default for SkillSummary {
     fn default() -> Self {
         Self {
-            schema_version: 2,
+            schema_version: 3,
             overall_style: String::new(),
             core_characteristics: Vec::new(),
             strengths: Vec::new(),
@@ -215,6 +247,18 @@ impl Default for SkillSummary {
             dialogue_methods: Vec::new(),
             ending_hook_model: Vec::new(),
             banned_writing_patterns: Vec::new(),
+            sentence_rhythm: Vec::new(),
+            paragraph_texture: Vec::new(),
+            punctuation_habits: Vec::new(),
+            diction_lexicon: Vec::new(),
+            imagery_motifs: Vec::new(),
+            narrative_distance: Vec::new(),
+            dialogue_fingerprint: Vec::new(),
+            scene_entry_exit: Vec::new(),
+            transition_formulas: Vec::new(),
+            prose_do_rules: Vec::new(),
+            prose_avoid_rules: Vec::new(),
+            micro_examples: Vec::new(),
         }
     }
 }
@@ -1225,7 +1269,7 @@ fn default_project_style_summary(
     }
 
     SkillSummary {
-        schema_version: 2,
+        schema_version: 3,
         overall_style: if !core_conflict.is_empty() || !genre.is_empty() {
             let genre_label = if genre.is_empty() {
                 String::new()
@@ -1264,6 +1308,42 @@ fn default_project_style_summary(
         dialogue_methods: Vec::new(),
         ending_hook_model,
         banned_writing_patterns,
+        sentence_rhythm: vec![
+            "优先继承本书已保存章节的平均句长、长短句比例和停顿习惯；没有足够样本前保持自然中等句长。".into(),
+        ],
+        paragraph_texture: vec![
+            "段落以场景动作、对白回合和情绪转折自然分段；避免把提纲压成一个长段。".into(),
+        ],
+        punctuation_habits: vec![
+            "标点服务情绪强度：逗号承接动作，句号落定判断，问号/叹号只在角色情绪确有变化时使用。".into(),
+        ],
+        diction_lexicon: vec![
+            "词汇优先使用本书题材、人物身份和初始化世界观已经确认的表达，不临时换成外部作品口吻。".into(),
+        ],
+        imagery_motifs: vec![
+            "反复意象必须来自本书已经出现或初始化确认的物件、地点、情绪线索，不能凭空添加象征系统。".into(),
+        ],
+        narrative_distance: vec![
+            "叙述距离跟随当前章节视角：贴近角色判断和感官，不跳出正文解释作者意图。".into(),
+        ],
+        dialogue_fingerprint: vec![
+            "对白要继承人物关系和上一章状态；每轮对白至少承担试探、遮掩、推进或情绪变化之一。".into(),
+        ],
+        scene_entry_exit: vec![
+            "入场先承接上一章有效动作/情绪余波，退场用新信息、关系变化或风险钩子收束。".into(),
+        ],
+        transition_formulas: vec![
+            "转场优先使用动作后果、时间压力、物件状态或人物目光变化，不用作者总结硬切。".into(),
+        ],
+        prose_do_rules: vec![
+            "先确认本章契约和全书方向，再按本书样本的句法、段落、对白密度落笔。".into(),
+            "若外部 Skill 与本书已保存风格冲突，以本书内生风格和章节连续性为准。".into(),
+        ],
+        prose_avoid_rules: vec![
+            "不要把初始化设定改写成新设定，不要为了爽点牺牲角色状态连续性。".into(),
+            "不要输出写作说明、风格分析、提纲句或 AI 工程痕迹。".into(),
+        ],
+        micro_examples: Vec::new(),
     }
 }
 
@@ -1544,6 +1624,185 @@ fn build_style_fingerprint(text: &str) -> StyleFingerprint {
         question_density: count_marks(&['？', '?']),
         semicolon_density: count_marks(&['；', ';']),
         paragraph_count,
+    }
+}
+
+fn concise_fingerprint_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "0".into();
+    }
+    format!("{:.1}", value)
+}
+
+fn summarize_style_fingerprint(fingerprint: &StyleFingerprint) -> Vec<String> {
+    vec![
+        format!(
+            "句式节奏：平均句长约{}字，短句占比{}%，长句占比{}%；写作时按相近长短句比例组织，不要突然全章变成口号式短句或说明式长句。",
+            concise_fingerprint_number(fingerprint.avg_sentence_len),
+            concise_fingerprint_number(fingerprint.short_sentence_ratio * 100.0),
+            concise_fingerprint_number(fingerprint.long_sentence_ratio * 100.0)
+        ),
+        format!(
+            "段落纹理：平均段落约{}字，正文段落数参考{}段；写作时保持段落颗粒度，避免大段讲解挤压场景。",
+            concise_fingerprint_number(fingerprint.avg_paragraph_len),
+            concise_fingerprint_number(fingerprint.paragraph_count)
+        ),
+        format!(
+            "对白密度：对白/引语段落约占{}%；写作时让对白密度接近样本，并让对白承担动作、试探或关系变化。",
+            concise_fingerprint_number(fingerprint.dialogue_ratio * 100.0)
+        ),
+        format!(
+            "标点习惯：逗号密度{}%，问号{}%，叹号{}%，分号{}%；写作时按该密度控制停顿和情绪强度。",
+            concise_fingerprint_number(fingerprint.comma_density * 100.0),
+            concise_fingerprint_number(fingerprint.question_density * 100.0),
+            concise_fingerprint_number(fingerprint.exclamation_density * 100.0),
+            concise_fingerprint_number(fingerprint.semicolon_density * 100.0)
+        ),
+    ]
+}
+
+fn source_text_from_entries<'a>(entries: impl Iterator<Item = &'a SkillKBEntry>) -> String {
+    entries
+        .flat_map(|entry| {
+            std::iter::once(entry.description.as_str())
+                .chain(std::iter::once(
+                    entry.execution_instruction_template.as_str(),
+                ))
+                .chain(
+                    entry
+                        .exemplary_passages
+                        .iter()
+                        .map(|passage| passage.text.as_str()),
+                )
+        })
+        .filter(|text| !text.trim().is_empty())
+        .take(80)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn collect_top_terms(text: &str, limit: usize) -> Vec<String> {
+    let stop_terms: HashSet<&'static str> = [
+        "一个", "一种", "一声", "一下", "自己", "没有", "已经", "只是", "不是", "然后", "这里",
+        "那里", "这个", "那个", "他们", "她们", "我们", "你们", "什么", "时候", "章节", "本章",
+        "写作", "技巧", "风格", "描写", "人物", "场景", "后续", "应该",
+    ]
+    .into_iter()
+    .collect();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let chars = text.chars().collect::<Vec<_>>();
+    for window in 2..=4 {
+        if chars.len() < window {
+            continue;
+        }
+        for i in 0..=chars.len() - window {
+            let token = chars[i..i + window].iter().collect::<String>();
+            if !token
+                .chars()
+                .all(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
+            {
+                continue;
+            }
+            if stop_terms.contains(token.as_str()) {
+                continue;
+            }
+            *counts.entry(token).or_insert(0) += 1;
+        }
+    }
+    let mut ranked = counts.into_iter().collect::<Vec<_>>();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked
+        .into_iter()
+        .filter(|(_, count)| *count >= 2)
+        .take(limit)
+        .map(|(term, _)| term)
+        .collect()
+}
+
+fn micro_examples_from_entries<'a>(
+    entries: impl Iterator<Item = &'a SkillKBEntry>,
+    limit: usize,
+) -> Vec<SkillMicroExample> {
+    let mut examples = Vec::new();
+    for entry in entries {
+        for passage in &entry.exemplary_passages {
+            let text = passage.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            examples.push(SkillMicroExample {
+                text: truncate_chars(text, 120),
+                technique: truncate_chars(
+                    if passage.technique_notes.trim().is_empty() {
+                        &entry.description
+                    } else {
+                        &passage.technique_notes
+                    },
+                    120,
+                ),
+                transfer_rule: truncate_chars(
+                    if entry.execution_instruction_template.trim().is_empty() {
+                        "写作时迁移这段的句式节奏、段落颗粒度和情绪落点，不复制剧情事实。"
+                    } else {
+                        &entry.execution_instruction_template
+                    },
+                    160,
+                ),
+                source_chapter: passage.chapter,
+            });
+            if examples.len() >= limit {
+                return examples;
+            }
+        }
+    }
+    examples
+}
+
+fn fill_summary_micro_style_from_entries(
+    summary: &mut SkillSummary,
+    all_entries: &[&SkillKBEntry],
+) {
+    let source_text = source_text_from_entries(all_entries.iter().copied());
+    if source_text.trim().is_empty() {
+        return;
+    }
+    let fingerprint = build_style_fingerprint(&source_text);
+    let fingerprint_lines = summarize_style_fingerprint(&fingerprint);
+    if summary.sentence_rhythm.is_empty() {
+        summary.sentence_rhythm = fingerprint_lines.iter().take(1).cloned().collect();
+    }
+    if summary.paragraph_texture.is_empty() {
+        summary.paragraph_texture = fingerprint_lines.iter().skip(1).take(1).cloned().collect();
+    }
+    if summary.dialogue_fingerprint.is_empty() {
+        summary.dialogue_fingerprint = fingerprint_lines.iter().skip(2).take(1).cloned().collect();
+    }
+    if summary.punctuation_habits.is_empty() {
+        summary.punctuation_habits = fingerprint_lines.iter().skip(3).take(1).cloned().collect();
+    }
+    if summary.diction_lexicon.is_empty() {
+        let terms = collect_top_terms(&source_text, 12);
+        if !terms.is_empty() {
+            summary.diction_lexicon = vec![format!(
+                "高频词感/语料纹理：{}。写作时可借鉴词感密度，但不得强行塞词。",
+                terms.join("、")
+            )];
+        }
+    }
+    if summary.prose_do_rules.is_empty() {
+        summary.prose_do_rules = vec![
+            "先模仿句法、段落、停顿和对白功能，再承载当前章节契约；风格只能服务剧情连续性。".into(),
+            "短范例只作为文笔纹理锚点，迁移写法，不迁移原书人物、设定或剧情事实。".into(),
+        ];
+    }
+    if summary.prose_avoid_rules.is_empty() {
+        summary.prose_avoid_rules = vec![
+            "不要把 Skill 写成评论腔、教学腔或模板清单，正文必须是沉浸式小说段落。".into(),
+            "不要为了模仿而复制范文情节、专名、设定或长句结构。".into(),
+        ];
+    }
+    if summary.micro_examples.is_empty() {
+        summary.micro_examples = micro_examples_from_entries(all_entries.iter().copied(), 6);
     }
 }
 
@@ -2080,14 +2339,29 @@ fn build_style_summary_source(
     for (dim_id, entries) in all_kb_entries {
         lines.push(format!("### {}", dim_id));
         for entry in entries.iter().take(16) {
+            let examples = entry
+                .exemplary_passages
+                .iter()
+                .take(2)
+                .map(|passage| {
+                    format!(
+                        "ch{}「{}」=>{}",
+                        passage.chapter,
+                        truncate_chars(&passage.text, 90),
+                        truncate_chars(&passage.technique_notes, 80)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" || ");
             lines.push(format!(
-                "- [{}] {}: {} | scenes: {} | execution: {} | source chapters {:?}",
+                "- [{}] {}: {} | scenes: {} | execution: {} | source chapters {:?} | examples: {}",
                 entry.dimension,
                 entry.name,
                 entry.description,
                 entry.applicable_scenes.join(", "),
                 entry.execution_instruction_template,
-                entry.source_chapters
+                entry.source_chapters,
+                examples
             ));
         }
     }
@@ -2139,7 +2413,7 @@ fn deterministic_global_skill_summary(
         .flat_map(|(_, entries)| entries.iter())
         .collect::<Vec<_>>();
     let mut summary = SkillSummary {
-        schema_version: 2,
+        schema_version: 3,
         overall_style: if thin_read.style_draft.is_empty() {
             rolling_memory
                 .style_observations
@@ -2186,6 +2460,33 @@ fn deterministic_global_skill_summary(
         .into_iter()
         .map(|entry| entry.execution_instruction_template)
         .collect();
+    summary.sentence_rhythm = top_entries_for_dimension(all_kb_entries, "pacing_rhythm", 4)
+        .into_iter()
+        .map(|entry| {
+            format!(
+                "句式节奏迁移：{}",
+                truncate_chars(&entry.execution_instruction_template, 180)
+            )
+        })
+        .collect();
+    summary.paragraph_texture = top_entries_for_dimension(all_kb_entries, "scene_setting", 4)
+        .into_iter()
+        .map(|entry| {
+            format!(
+                "段落/场景颗粒度：{}",
+                truncate_chars(&entry.execution_instruction_template, 180)
+            )
+        })
+        .collect();
+    summary.narrative_distance = top_entries_for_dimension(all_kb_entries, "narrative_voice", 4)
+        .into_iter()
+        .map(|entry| {
+            format!(
+                "叙述距离：{}",
+                truncate_chars(&entry.execution_instruction_template, 180)
+            )
+        })
+        .collect();
     summary.emotion_modules = top_entries_for_dimension(all_kb_entries, "emotional_rendering", 5)
         .iter()
         .map(module_from_entry)
@@ -2199,15 +2500,44 @@ fn deterministic_global_skill_summary(
         .iter()
         .map(module_from_entry)
         .collect();
+    summary.dialogue_fingerprint = top_entries_for_dimension(all_kb_entries, "dialogue_style", 4)
+        .into_iter()
+        .map(|entry| {
+            format!(
+                "对白指纹：{}",
+                truncate_chars(&entry.execution_instruction_template, 180)
+            )
+        })
+        .collect();
     summary.ending_hook_model = top_entries_for_dimension(all_kb_entries, "foreshadowing", 6)
         .into_iter()
         .map(|entry| entry.execution_instruction_template)
         .collect();
+    summary.scene_entry_exit = top_entries_for_dimension(all_kb_entries, "scene_setting", 4)
+        .into_iter()
+        .map(|entry| {
+            format!(
+                "场景进出：{}",
+                truncate_chars(&entry.execution_instruction_template, 180)
+            )
+        })
+        .collect();
+    summary.transition_formulas =
+        top_entries_for_dimension(all_kb_entries, "transition_technique", 4)
+            .into_iter()
+            .map(|entry| {
+                format!(
+                    "转场公式：{}",
+                    truncate_chars(&entry.execution_instruction_template, 180)
+                )
+            })
+            .collect();
     summary.banned_writing_patterns = vec![
         "Do not restate technique criticism; translate it into chapter actions, viewpoint, pacing, and emotional movement.".into(),
         "Do not invent setting or style claims that cannot be traced to stage artifacts or source chapters.".into(),
         "Do not treat a one-off chapter device as a stable whole-book style pattern.".into(),
     ];
+    fill_summary_micro_style_from_entries(&mut summary, &all_entries);
     summary
 }
 
@@ -2216,7 +2546,9 @@ fn merge_skill_summary_with_fallback(
     fallback: SkillSummary,
 ) -> SkillSummary {
     if summary.schema_version == 0 {
-        summary.schema_version = 2;
+        summary.schema_version = fallback.schema_version.max(3);
+    } else if summary.schema_version < 3 {
+        summary.schema_version = 3;
     }
     if summary.overall_style.trim().is_empty() {
         summary.overall_style = fallback.overall_style;
@@ -2250,6 +2582,42 @@ fn merge_skill_summary_with_fallback(
     }
     if summary.banned_writing_patterns.is_empty() {
         summary.banned_writing_patterns = fallback.banned_writing_patterns;
+    }
+    if summary.sentence_rhythm.is_empty() {
+        summary.sentence_rhythm = fallback.sentence_rhythm;
+    }
+    if summary.paragraph_texture.is_empty() {
+        summary.paragraph_texture = fallback.paragraph_texture;
+    }
+    if summary.punctuation_habits.is_empty() {
+        summary.punctuation_habits = fallback.punctuation_habits;
+    }
+    if summary.diction_lexicon.is_empty() {
+        summary.diction_lexicon = fallback.diction_lexicon;
+    }
+    if summary.imagery_motifs.is_empty() {
+        summary.imagery_motifs = fallback.imagery_motifs;
+    }
+    if summary.narrative_distance.is_empty() {
+        summary.narrative_distance = fallback.narrative_distance;
+    }
+    if summary.dialogue_fingerprint.is_empty() {
+        summary.dialogue_fingerprint = fallback.dialogue_fingerprint;
+    }
+    if summary.scene_entry_exit.is_empty() {
+        summary.scene_entry_exit = fallback.scene_entry_exit;
+    }
+    if summary.transition_formulas.is_empty() {
+        summary.transition_formulas = fallback.transition_formulas;
+    }
+    if summary.prose_do_rules.is_empty() {
+        summary.prose_do_rules = fallback.prose_do_rules;
+    }
+    if summary.prose_avoid_rules.is_empty() {
+        summary.prose_avoid_rules = fallback.prose_avoid_rules;
+    }
+    if summary.micro_examples.is_empty() {
+        summary.micro_examples = fallback.micro_examples;
     }
     summary
 }
@@ -2733,6 +3101,8 @@ fn build_unified_analysis_prompt(dimensions: &[AnalysisDimension]) -> String {
 - 每个维度提取2-5个最有价值的模式，优先挑选独特、有学习价值的技巧
 - 本任务的核心是“学习文笔和写法”，剧情摘要只作为定位依据；不要把人物设定、剧情复述当成 Skill 成果
 - 优先抽取句式节奏、断句/段落习惯、标点密度、对白来回、场景铺陈、情绪递进、爽点/转折落点、章尾钩子等可复用写法
+- 必须关注“微观文笔指纹”：平均句长/长短句交替、段落大小和留白、逗号/句号/问号/叹号/省略号习惯、常用动词/名词/意象、叙述距离、对白标签和沉默停顿
+- 任何技巧都要能转成正文写法，例如“用三个短动作推进压迫感”“每个对白回合后接一个可见动作”“章尾停在物件状态变化上”，不要只写“节奏紧凑”“描写细腻”
 - 范文摘录要服务于写法学习：摘出最能体现句法、节奏、意象、对白或情绪技法的短段，并说明如何迁移到后续写作
 - 每个 execution_instruction_template 必须写成“写作时如何执行”的具体规则，包含视角、句长、段落、情绪推进或对白策略，禁止泛泛评价
 - 记录风险写法：若发现模板腔、注水复述、机械解释、人物口吻混乱、段落过长等问题，请在相关模式描述中明确“避免方式”
@@ -2760,6 +3130,7 @@ fn build_analysis_prompt_for_mode(
 ## 连贯读文附加要求
 
 - 你正在按章节顺序读完整本书，必须参考 rolling context，避免把单章技巧误判为全书风格。
+- rolling_update 的 style_observations/local_techniques 必须记录可延续的文笔证据，例如句长变化、段落颗粒度、对白密度、标点停顿、意象复现、叙述距离；不要写“本章具体情节以源章节为准”这类占位摘要。
 - 不确定的人物、设定、因果关系写入 open_questions，不要补设定。
 - 除了 dimensions 外，必须额外输出 rolling_update，用于下一批章节继续阅读。
 
@@ -2790,18 +3161,33 @@ const PROMPT_STYLE_SUMMARY: &str = r#"You are designing a long-form fiction writ
 Rules:
 - Use only the provided stage artifacts and source chapters. Do not invent canon, style, or facts.
 - Produce executable writing methods, not generic literary criticism.
+- Treat prose imitation as micro-craft, not plot retelling: extract sentence rhythm, paragraph shape, punctuation, diction, imagery, narrative distance, dialogue fingerprint, scene entry/exit, transitions, and short transferable examples.
 - Every module must help later chapter generation: viewpoint, sentence texture, pacing, emotional movement, character shaping, dialogue, ending hooks, and banned patterns.
+- Micro examples must be short source excerpts. Use them as style anchors and explain how to transfer the writing method without copying plot, names, or setting.
+- prose_do_rules and prose_avoid_rules must be direct commands a writing model can follow while drafting the next chapter.
 - If evidence is insufficient, keep the field short instead of fabricating.
 
 Return only a JSON object:
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "overall_style": "About 200 Chinese characters or equivalent concise prose.",
   "core_characteristics": ["stable characteristic"],
   "strengths": ["writing strength"],
   "suitable_genres": ["suitable genre"],
   "style_portrait": ["stable style portrait as executable observation"],
   "pacing_model": ["when to accelerate, pause, cut, or transition"],
+  "sentence_rhythm": ["sentence length mix, pause placement, cadence rule"],
+  "paragraph_texture": ["paragraph size, blank-line rhythm, scene/action/dialogue grouping"],
+  "punctuation_habits": ["comma/period/question/exclamation/ellipsis usage rule"],
+  "diction_lexicon": ["recurring word-feel, register, verb/noun preference; do not force keywords"],
+  "imagery_motifs": ["recurring image pools or sensory motifs and how to reuse them"],
+  "narrative_distance": ["how close the narration stays to character perception/judgment"],
+  "dialogue_fingerprint": ["turn length, subtext, tags, silence, interruption, character voice"],
+  "scene_entry_exit": ["how scenes open and close"],
+  "transition_formulas": ["how time, space, viewpoint, or action transitions are handled"],
+  "prose_do_rules": ["direct drafting command"],
+  "prose_avoid_rules": ["direct negative command"],
+  "micro_examples": [{"text":"short source excerpt <=120 chars","technique":"what to learn","transfer_rule":"how to transfer without copying facts","source_chapter":1}],
   "emotion_modules": [{"title":"module name","principles":["principle"],"execution_rules":["rule"],"source_chapters":[1]}],
   "character_methods": [{"title":"method name","principles":["principle"],"execution_rules":["rule"],"source_chapters":[1]}],
   "dialogue_methods": [{"title":"method name","principles":["principle"],"execution_rules":["rule"],"source_chapters":[1]}],
@@ -5662,6 +6048,18 @@ pub fn get_writing_style_guide_internal(
         "dialogue_methods": summary.dialogue_methods,
         "ending_hook_model": summary.ending_hook_model,
         "banned_writing_patterns": summary.banned_writing_patterns,
+        "sentence_rhythm": summary.sentence_rhythm,
+        "paragraph_texture": summary.paragraph_texture,
+        "punctuation_habits": summary.punctuation_habits,
+        "diction_lexicon": summary.diction_lexicon,
+        "imagery_motifs": summary.imagery_motifs,
+        "narrative_distance": summary.narrative_distance,
+        "dialogue_fingerprint": summary.dialogue_fingerprint,
+        "scene_entry_exit": summary.scene_entry_exit,
+        "transition_formulas": summary.transition_formulas,
+        "prose_do_rules": summary.prose_do_rules,
+        "prose_avoid_rules": summary.prose_avoid_rules,
+        "micro_examples": summary.micro_examples,
         "capability_scores": meta.capability_scores,
     });
 
@@ -5719,6 +6117,24 @@ mod tests {
             quality_score: score,
             created_at: String::new(),
         }
+    }
+
+    fn test_kb_entry_with_passage(
+        dimension: &str,
+        name: &str,
+        instruction: &str,
+        score: f64,
+        chapter: usize,
+        passage: &str,
+    ) -> SkillKBEntry {
+        let mut entry = test_kb_entry(dimension, name, instruction, score, chapter);
+        entry.exemplary_passages = vec![ExemplaryPassage {
+            text: passage.into(),
+            chapter,
+            context: "source scene".into(),
+            technique_notes: "shows sentence rhythm and scene pressure".into(),
+        }];
+        entry
     }
 
     #[test]
@@ -6018,12 +6434,13 @@ mod tests {
         let all_kb_entries = vec![
             (
                 "pacing_rhythm".into(),
-                vec![test_kb_entry(
+                vec![test_kb_entry_with_passage(
                     "pacing_rhythm",
                     "pressure pause",
                     "pause before the reversal, then shorten the next exchange",
                     0.9,
                     3,
+                    "Rain tapped the sill. She did not answer at once; the blade stayed half an inch from the letter.",
                 )],
             ),
             (
@@ -6070,12 +6487,20 @@ mod tests {
 
         let summary = deterministic_global_skill_summary(&thin, &rolling, &all_kb_entries);
 
-        assert_eq!(summary.schema_version, 2);
+        assert_eq!(summary.schema_version, 3);
         assert!(!summary.style_portrait.is_empty());
         assert!(summary
             .pacing_model
             .iter()
             .any(|item| item.contains("pause before")));
+        assert!(summary
+            .sentence_rhythm
+            .iter()
+            .any(|item| item.contains("句式节奏") || item.contains("pause before")));
+        assert!(!summary.paragraph_texture.is_empty());
+        assert!(!summary.punctuation_habits.is_empty());
+        assert!(!summary.prose_do_rules.is_empty());
+        assert_eq!(summary.micro_examples[0].source_chapter, 3);
         assert_eq!(summary.emotion_modules[0].source_chapters, vec![4]);
         assert!(summary.character_methods[0].execution_rules[0].contains("refuses"));
         assert!(summary.dialogue_methods[0].execution_rules[0].contains("hidden threat"));
@@ -6089,16 +6514,25 @@ mod tests {
     #[test]
     fn merge_skill_summary_with_fallback_preserves_llm_fields_and_fills_missing() {
         let llm_summary = SkillSummary {
-            schema_version: 2,
+            schema_version: 3,
             overall_style: "llm style".into(),
             style_portrait: vec!["llm portrait".into()],
+            sentence_rhythm: vec!["llm sentence".into()],
             ..Default::default()
         };
         let fallback = SkillSummary {
-            schema_version: 2,
+            schema_version: 3,
             overall_style: "fallback style".into(),
             core_characteristics: vec!["fallback characteristic".into()],
             pacing_model: vec!["fallback pacing".into()],
+            paragraph_texture: vec!["fallback paragraph".into()],
+            punctuation_habits: vec!["fallback punctuation".into()],
+            micro_examples: vec![SkillMicroExample {
+                text: "sample".into(),
+                technique: "technique".into(),
+                transfer_rule: "transfer".into(),
+                source_chapter: 9,
+            }],
             emotion_modules: vec![SkillSummaryModule {
                 title: "fallback emotion".into(),
                 principles: vec!["principle".into()],
@@ -6115,6 +6549,10 @@ mod tests {
         assert_eq!(merged.style_portrait, vec!["llm portrait"]);
         assert_eq!(merged.core_characteristics, vec!["fallback characteristic"]);
         assert_eq!(merged.pacing_model, vec!["fallback pacing"]);
+        assert_eq!(merged.sentence_rhythm, vec!["llm sentence"]);
+        assert_eq!(merged.paragraph_texture, vec!["fallback paragraph"]);
+        assert_eq!(merged.punctuation_habits, vec!["fallback punctuation"]);
+        assert_eq!(merged.micro_examples[0].source_chapter, 9);
         assert_eq!(merged.emotion_modules[0].title, "fallback emotion");
         assert_eq!(merged.banned_writing_patterns, vec!["fallback ban"]);
     }
@@ -6243,9 +6681,12 @@ mod tests {
     #[test]
     fn default_project_style_summary_has_executable_rules() {
         let summary = default_project_style_summary("测试书", None);
-        assert_eq!(summary.schema_version, 2);
+        assert_eq!(summary.schema_version, 3);
         assert!(!summary.style_portrait.is_empty());
         assert!(!summary.pacing_model.is_empty());
+        assert!(!summary.sentence_rhythm.is_empty());
+        assert!(!summary.paragraph_texture.is_empty());
+        assert!(!summary.prose_do_rules.is_empty());
         assert!(!summary.banned_writing_patterns.is_empty());
         assert!(summary.overall_style.contains("测试书"));
     }

@@ -32,7 +32,7 @@
 - Chapter writing now injects initialization-time whole-book direction as `project_bible` in ContextPackV2, shows it in the Write page context preview, and seeds/migrates the project style skill from `config/theme.yaml` so genre, core conflict, themes, protagonist arc, ending direction, and forbidden moves are concrete writing constraints.
 - P0 ContextPackV2 edge cases are implemented: chapter matching supports id/filename/index, volume title/folder matching is normalized, outline fallback returns nearby gap context, long-context previous chapters are ordered by foundation/checkpoint/recent relevance, and the writing UI shows char/token budget plus truncation risk.
 - P3 Quality Gate structural governance is implemented: local checks can flag character-state conflicts, resolved plot-thread regressions, timeline order anomalies, custom forbidden phrases, and user-configured warning/blocking severities.
-- P5 Stage 3 global skill synthesis is implemented: style summaries now carry v2 structured fields for style portrait, pacing, emotion, character, dialogue, ending hooks, and banned-writing patterns, and context preview consumes those fields as executable directives.
+- P5 Stage 3 global skill synthesis now uses v3 prose-fingerprint summaries: style guides carry sentence rhythm, paragraph texture, punctuation habits, diction/imagery, narrative distance, dialogue fingerprint, scene entry/exit, transition formulas, do/avoid rules, and source-anchored micro examples; ContextPackV2 injects these as executable drafting directives.
 - P7 writing-page ergonomics is implemented: the right panel is split into writing preparation, generation review, and long-term memory tabs while keeping the main editor and one-click generation as the primary workflow.
 - Mobile adaptation P0 is implemented with a dedicated TODO in `docs/MOBILE_ADAPTATION_TODO.md`: Android/iOS hide desktop window chrome/sidebar, use bottom navigation, and create/list projects from the app internal projects directory instead of requiring a manual folder path.
 - Mobile writing-page P1 first pass is implemented: on Android/iOS the chapter catalog becomes a collapsible top panel, the writing assistant becomes a below-editor work panel, and the text editor keeps the main focus area with mobile status chips.
@@ -60,6 +60,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Upgraded Skill 本体 from broad style modules to v3 micro-style capability: global synthesis prompts now demand prose fingerprints and short transferable examples, deterministic fallback derives sentence/paragraph/punctuation/dialogue clues from source passages, project-style skills get v3 defaults, and writing context injection consumes the new fields.
 - Fixed Skill rolling-memory placeholder degradation: missing, partial, or placeholder `rolling_update.chapter_summaries` are now detected per chapter, replaced with source-text opening/middle/ending anchors plus mood hints, and progress reports when deterministic fallback was used.
 - Added shared Gradle dependency mirror setup for Android CI: CNB and GitHub Android builds now write `~/.gradle/gradle.properties` plus an init script that prioritizes Tencent/Aliyun/Huawei Maven mirrors before official repositories, covering the reported `Remote host terminated the handshake` failure while leaving business code unchanged.
 - Optimized custom Skill reading for long-context models: coherent mode now auto-packs consecutive chapters with 20%+ safety headroom, records a Stage 0 budget plan, refreshes model context estimates, validates cache fingerprints, and focuses extraction on sentence rhythm, paragraphing, dialogue, scene, emotion, hooks, excerpts, and executable style rules.
@@ -114,9 +115,11 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Continue real-device mobile smoke testing for pages that still use desktop-like panels, starting with any page whose bottom controls or detail panes overlap the mobile bottom navigation.
+- Run a real imported-novel Skill analysis and one chapter generation smoke test with debug logs, confirming v3 style directives materially affect prose without copying source facts.
 
 ## Verification Baseline
+- `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for Skill v3 micro-style summary/fallback coverage: 26 tests.
+- `cargo test --manifest-path src-tauri/Cargo.toml agent_context -- --nocapture` passed for v3 style-guide directive injection: 10 tests.
 - `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for Skill rolling-memory fallback hardening: 26 tests.
 - YAML parsing passed for `.github/workflows/build.yml`, `.cnb.yml`, and `.cnb/web_trigger.yml` after the Android Gradle mirror setup; local `bash -n` was unavailable on this Windows host.
 - `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for long-context Skill budget planning/cache fingerprints: 23 tests.
