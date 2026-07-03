@@ -50,9 +50,11 @@
 - Mobile Skill TXT import now avoids leaking Android `content://` URIs into the UI/import parser: mobile file selection reads TXT content in the frontend, shows a decoded friendly filename/title, and sends text content to backend preview/import commands while desktop keeps path-based import.
 - Writing contract confirmation now binds to the current context-preview signature instead of forcing a fresh preview/hash comparison on every generate click, preventing false "context expired" loops on desktop and mobile.
 - Mobile Project TXT export now uses the system save dialog on Android/iOS and writes the generated TXT through Tauri FS, so users can choose the output location instead of only using fixed backup paths.
+- Mobile Summaries layout now uses a compact phone header, single-column summary/detail panels, and explicit `min-h-0` scroll containers so the detail pane scrolls above the bottom navigation.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Fixed mobile Summaries layout: the page now switches from desktop two-column layout to phone-friendly stacked panels, keeps the header compact under the mobile safe area, and restores independent scrolling for the summary detail area.
 - Added mobile TXT export save-location support: Project Management now shows TXT export on mobile, opens the system save picker, generates project TXT content separately, and writes Android/iOS document targets through the Tauri FS plugin.
 - Fixed writing contract false-expiry loops: confirmed contracts now store a preview signature and remain valid until the user refreshes context, edits contract fields, changes chapter/skills/context mode, or otherwise changes the current preview state.
 - Fixed mobile custom Skill TXT import: Android now displays friendly filenames instead of `content://...`, auto-fills readable book titles, previews/imports from file content, and backend Skill import has shared text-content parsing commands for mobile.
@@ -100,9 +102,11 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Push `main` to CNB, configure the private CNB signing-secret import, then run the “构建 Android 发布包” web trigger and inspect `android-latest` artifacts.
+- Continue real-device mobile smoke testing for pages that still use desktop-like panels, starting with any page whose bottom controls or detail panes overlap the mobile bottom navigation.
 
 ## Verification Baseline
+- `npm run build` passed for the mobile Summaries layout fix with the existing large Vite chunk warning.
+- `git diff --check -- src/pages/Summaries.tsx` passed for the mobile Summaries layout fix with only Windows LF-to-CRLF warnings.
 - `npm run build` passed for mobile shell/Inspiration layout and app naming polish with the existing large Vite chunk warning.
 - YAML/script review passed locally for the CNB pipeline files; full CNB validation requires pushing to CNB and running the web trigger because CNB syntax and attachments are evaluated server-side.
 - `git diff --check -- .github/workflows/build.yml` passed for the mobile CI signing/Xcode fix with only Windows LF-to-CRLF warnings.

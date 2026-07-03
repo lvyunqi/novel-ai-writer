@@ -17,6 +17,7 @@ import { listen } from '@tauri-apps/api/event'
 import { useAppStore } from '../store'
 import { cn } from '../lib/utils'
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders'
+import { isMobilePlatform } from '../lib/platform'
 
 interface TieredSummary {
     id: string
@@ -39,6 +40,7 @@ interface OutlineNode {
 
 export default function Summaries() {
     const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmMaxTokens } = useAppStore()
+    const isMobile = isMobilePlatform()
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint)
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint)
     const [summaries, setSummaries] = useState<TieredSummary[]>([])
@@ -243,35 +245,50 @@ export default function Summaries() {
     }
 
     return (
-        <div className="h-full flex flex-col space-y-6">
+        <div className={cn(
+            "h-full min-h-0 flex flex-col overflow-hidden",
+            isMobile ? "gap-3 pb-2" : "space-y-6"
+        )}>
             {/* Header */}
-            <div className="flex items-center justify-between glass-panel p-6 rounded-2xl shadow-lg border-primary/10">
-                <div className="flex items-center gap-4">
-                    <div className="p-3 bg-primary/10 rounded-xl">
-                        <Layers className="w-8 h-8 text-primary" />
+            <div className={cn(
+                "glass-panel rounded-2xl shadow-lg border-primary/10 shrink-0",
+                isMobile ? "flex flex-col items-stretch gap-3 p-3 rounded-xl" : "flex items-center justify-between p-6"
+            )}>
+                <div className={cn("flex items-center", isMobile ? "gap-3" : "gap-4")}>
+                    <div className={cn("bg-primary/10 rounded-xl shrink-0", isMobile ? "p-2" : "p-3")}>
+                        <Layers className={cn("text-primary", isMobile ? "w-5 h-5" : "w-8 h-8")} />
                     </div>
-                    <div>
-                        <h1 className="text-2xl font-bold tracking-tight">剧情简报与层级索引</h1>
-                        <p className="text-muted-foreground text-sm">通过三级金字塔模型，为 AI 打造跨越整卷的纵向记忆</p>
+                    <div className="min-w-0">
+                        <h1 className={cn("font-bold tracking-tight", isMobile ? "text-lg" : "text-2xl")}>剧情简报与层级索引</h1>
+                        <p className={cn("text-muted-foreground", isMobile ? "text-xs leading-snug" : "text-sm")}>通过三级金字塔模型，为 AI 打造跨越整卷的纵向记忆</p>
                     </div>
                 </div>
-                <div className="flex items-center gap-3">
-                    <div className="text-right mr-4 px-4 py-1.5 bg-muted/30 rounded-full border border-border/50">
+                <div className={cn("flex items-center gap-3", isMobile && "justify-end")}>
+                    <div className={cn(
+                        "text-right bg-muted/30 rounded-full border border-border/50",
+                        isMobile ? "px-3 py-1" : "mr-4 px-4 py-1.5"
+                    )}>
                         <span className="text-xs text-muted-foreground">累计摘要: </span>
                         <span className="text-sm font-bold text-primary">{summaries.length}</span>
                     </div>
                 </div>
             </div>
 
-            <div className="flex-1 flex gap-6 overflow-hidden">
+            <div className={cn(
+                "flex-1 min-h-0 flex overflow-hidden",
+                isMobile ? "flex-col gap-3" : "gap-6"
+            )}>
                 {/* Left: Tier Tree View */}
-                <div className="w-80 glass-panel rounded-2xl flex flex-col overflow-hidden border-border/40 shadow-xl">
-                    <div className="p-4 border-b border-border/50 bg-muted/20 flex items-center justify-between">
+                <div className={cn(
+                    "glass-panel rounded-2xl flex flex-col overflow-hidden border-border/40 shadow-xl min-h-0",
+                    isMobile ? "w-full max-h-[34vh] rounded-xl shrink-0" : "w-80"
+                )}>
+                    <div className={cn("border-b border-border/50 bg-muted/20 flex items-center justify-between", isMobile ? "p-3" : "p-4")}>
                         <span className="text-xs font-bold uppercase tracking-widest text-muted-foreground">时序层级树</span>
                         <History className="w-4 h-4 text-muted-foreground/50" />
                     </div>
 
-                    <div className="flex-1 overflow-y-auto p-4 custom-scrollbar">
+                    <div className={cn("flex-1 min-h-0 overflow-y-auto custom-scrollbar", isMobile ? "p-3" : "p-4")}>
                         {outline.map(vol => (
                             <div key={vol.id} className="mb-6">
                                 <button
@@ -351,7 +368,7 @@ export default function Summaries() {
                         ))}
                     </div>
 
-                    <div className="p-4 bg-muted/10 border-t border-border/50">
+                    <div className={cn("bg-muted/10 border-t border-border/50", isMobile ? "p-3" : "p-4")}>
                         <button
                             onClick={() => loadData()}
                             className="w-full flex items-center justify-center gap-2 py-2 text-xs font-medium text-muted-foreground hover:text-primary transition-colors hover:bg-primary/5 rounded-lg"
@@ -363,14 +380,20 @@ export default function Summaries() {
                 </div>
 
                 {/* Right: Content View */}
-                <div className="flex-1 glass-panel rounded-2xl flex flex-col overflow-hidden border-border/40 shadow-xl relative">
+                <div className={cn(
+                    "flex-1 min-h-0 glass-panel rounded-2xl flex flex-col overflow-hidden border-border/40 shadow-xl relative",
+                    isMobile && "rounded-xl min-h-[42vh]"
+                )}>
                     {!selectedSummary ? (
-                        <div className="flex-1 flex flex-col items-center justify-center text-muted-foreground px-12 text-center">
-                            <div className="w-20 h-20 bg-muted/20 rounded-full flex items-center justify-center mb-6">
-                                <ScrollText className="w-10 h-10 opacity-20" />
+                        <div className={cn(
+                            "flex-1 min-h-0 flex flex-col items-center justify-center text-muted-foreground text-center",
+                            isMobile ? "px-5 py-8" : "px-12"
+                        )}>
+                            <div className={cn("bg-muted/20 rounded-full flex items-center justify-center mb-6", isMobile ? "w-14 h-14" : "w-20 h-20")}>
+                                <ScrollText className={cn("opacity-20", isMobile ? "w-7 h-7" : "w-10 h-10")} />
                             </div>
-                            <h3 className="text-xl font-bold text-foreground/80 mb-2">未选择内容</h3>
-                            <p className="max-w-xs text-sm leading-relaxed">
+                            <h3 className={cn("font-bold text-foreground/80 mb-2", isMobile ? "text-lg" : "text-xl")}>未选择内容</h3>
+                            <p className={cn("max-w-xs leading-relaxed", isMobile ? "text-xs" : "text-sm")}>
                                 请在左侧时序层级中选择一份摘要，或点击 <Zap className="w-3 h-3 inline text-amber-500" /> 进行自动化编排提炼。
                             </p>
                         </div>
@@ -379,21 +402,27 @@ export default function Summaries() {
                             key={selectedSummary.id}
                             initial={{ opacity: 0, y: 10 }}
                             animate={{ opacity: 1, y: 0 }}
-                            className="flex-1 flex flex-col"
+                            className="flex-1 min-h-0 flex flex-col"
                         >
-                            <div className="p-8 border-b border-border/50">
-                                <div className="flex items-center gap-3 mb-4">
+                            <div className={cn("border-b border-border/50 shrink-0", isMobile ? "p-4" : "p-8")}>
+                                <div className={cn("flex items-center gap-3", isMobile ? "mb-3 flex-wrap" : "mb-4")}>
                                     <TierBadge tier={selectedSummary.tier} />
                                     <span className="text-xs text-muted-foreground font-mono">{selectedSummary.created_at}</span>
                                 </div>
-                                <h2 className="text-3xl font-bold tracking-tight mb-2 underline decoration-primary/20 decoration-4 underline-offset-8">
+                                <h2 className={cn(
+                                    "font-bold tracking-tight mb-2 underline decoration-primary/20 underline-offset-8",
+                                    isMobile ? "text-xl decoration-2 leading-snug" : "text-3xl decoration-4"
+                                )}>
                                     {selectedSummary.title}
                                 </h2>
                                 <p className="text-muted-foreground text-sm">
                                     范围: 第 {selectedSummary.start_chapter} 至 {selectedSummary.end_chapter} 章
                                 </p>
                             </div>
-                            <div className="flex-1 p-8 overflow-y-auto custom-scrollbar prose prose-sm dark:prose-invert max-w-none">
+                            <div className={cn(
+                                "flex-1 min-h-0 overflow-y-auto overscroll-contain custom-scrollbar prose prose-sm dark:prose-invert max-w-none",
+                                isMobile ? "p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]" : "p-8"
+                            )}>
                                 <div className="markdown-content">
                                     {selectedSummary.content.split('\n').map((line, i) => {
                                         if (line.startsWith('## ')) return <h3 key={i} className="text-xl font-bold mt-8 mb-4 flex items-center"><ArrowRight className="w-4 h-4 mr-2 text-primary" />{line.slice(3)}</h3>
@@ -411,21 +440,24 @@ export default function Summaries() {
                                 initial={{ opacity: 0 }}
                                 animate={{ opacity: 1 }}
                                 exit={{ opacity: 0 }}
-                                className="absolute inset-0 bg-background/90 backdrop-blur-xl flex flex-col items-center justify-center z-50 p-12"
+                                className={cn(
+                                    "absolute inset-0 bg-background/90 backdrop-blur-xl flex flex-col items-center justify-center z-50",
+                                    isMobile ? "p-5" : "p-12"
+                                )}
                             >
                                 <div className="max-w-md w-full flex flex-col items-center">
-                                    <div className="relative mb-8">
+                                    <div className={cn("relative", isMobile ? "mb-5" : "mb-8")}>
                                         <motion.div
                                             animate={{ rotate: 360 }}
                                             transition={{ duration: 4, repeat: Infinity, ease: "linear" }}
-                                            className="w-24 h-24 border-4 border-dashed border-primary/30 rounded-full"
+                                            className={cn("border-4 border-dashed border-primary/30 rounded-full", isMobile ? "w-16 h-16" : "w-24 h-24")}
                                         />
                                         <div className="absolute inset-0 flex items-center justify-center">
-                                            <Zap className="w-10 h-10 text-amber-500 animate-pulse" />
+                                            <Zap className={cn("text-amber-500 animate-pulse", isMobile ? "w-7 h-7" : "w-10 h-10")} />
                                         </div>
                                     </div>
 
-                                    <h3 className="text-2xl font-bold text-white tracking-widest mb-4">智能编排中...</h3>
+                                    <h3 className={cn("font-bold text-white tracking-widest mb-4", isMobile ? "text-lg" : "text-2xl")}>智能编排中...</h3>
 
                                     <motion.div
                                         className="px-6 py-3 bg-primary/10 border border-primary/20 rounded-xl text-primary text-sm font-medium animate-pulse mb-6 text-center w-full"
