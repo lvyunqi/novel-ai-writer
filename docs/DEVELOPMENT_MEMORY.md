@@ -43,11 +43,13 @@
 - Mobile UI polish is implemented for safe-area layout: top content uses a larger status-bar offset, bottom navigation is shorter, mobile pages reserve consistent bottom space, and the Inspiration assistant uses a single-column mobile chat layout with compact template chips.
 - Mobile release CI now preflights Android PKCS12 signing secrets before APK signing and pins the iOS simulator build to `macos-15` / Xcode 16.4 to avoid Xcode 26 Swift compatibility linker failures.
 - CNB is now the intended release-build home: `.cnb.yml` defines development workspace setup, main/PR verification, daily health checks, manual verification, manual Android release, and web-triggered Android release; `.cnb/web_trigger.yml` exposes the release button, and `docs/CNB_PIPELINE.md` documents CNB signing secrets and artifact expectations.
+- CNB `tag_push` now creates a tag-named Android arm64 Release automatically, while the web trigger keeps the `android-latest` manual testing path.
 - CNB Android release defaults to a single `aarch64` target and cleans generated JNI intermediates before release/debug builds to avoid Tauri/Gradle duplicate `libtauri_app_lib.so` resources during split-per-ABI builds.
 - CNB Android signing now retries PKCS12 private-key resolution with `ANDROID_KEY_PASSWORD`, `ANDROID_KEYSTORE_PASSWORD`, and apksigner default key-password mode to handle mismatched/blank key-password secrets more gracefully.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added a CNB `tag_push` Android release entry so pushing `vX.Y.Z` to CNB builds signed arm64 APK/AAB artifacts and uploads them to the matching CNB Release.
 - Polished mobile shell and Inspiration layout: added viewport-fit safe-area handling, reduced bottom nav height, moved the mobile Inspiration page to a compact single-column chat flow, and changed app/browser product naming to Chinese `织梦`.
 - Hardened CNB Android signing after the server build reached `apksigner`: release APK signing now falls back across likely PKCS12 key-password modes and emits sanitized attempt logs when all candidates fail.
 - Fixed CNB Android packaging after the first server build: release generation no longer uses all-ABI `--split-per-abi`; it builds the arm64 target explicitly and cleans Android JNI intermediates before each Tauri build pass.

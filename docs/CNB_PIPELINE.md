@@ -5,9 +5,21 @@
 ## 已配置入口
 
 - `main.push`：只执行 `npm run build` 和 `cargo check`，用于日常提交验证。
+- `tag_push`：推送 `vX.Y.Z` 等 tag 到 CNB 时自动构建 Android arm64 APK/AAB，创建同名 CNB Release 并上传附件。
 - `web_trigger_android_release`：在 CNB 分支详情页点击“构建 Android 发布包”，默认构建 `aarch64` / `arm64-v8a` APK/AAB、创建 CNB Release 并上传附件。默认 Release 标签为 `android-latest`，每次覆盖更新；也可以在按钮里手动输入其他 CNB Release 标签。
 
 CNB 默认是 Linux Docker 构建环境，当前仓库先落地 Android 和 Linux 验证。Windows、macOS、iOS 需要后续接入 CNB 自托管 Windows/Mac Runner 后再补齐。
+
+## Tag 发布
+
+后续需要自动发布 Android 包时，推送 tag 到 CNB：
+
+```bash
+git tag v0.3.0
+git push cnb v0.3.0
+```
+
+CNB 会使用 tag 名作为 Release 标签，例如 `v0.3.0`，并上传 Android arm64 APK/AAB。手动按钮仍使用 `android-latest`，用于不发版本号的日常真机测试。
 
 ## Android 签名密钥
 

@@ -48,6 +48,12 @@
         tag: $RELEASE_TAG
         attachments: cnb-release/**/*
 
+.android-tag-release: &android-tag-release
+  <<: *android-release
+  env:
+    RELEASE_TAG: $CNB_BRANCH
+    RELEASE_REQUIRE_SIGNING: "true"
+
 $:
   vscode:
     - name: ZhiMeng development environment
@@ -57,6 +63,10 @@ $:
           script: |
             npm ci
             rustup component add rustfmt clippy
+
+  tag_push:
+    - name: Android tag release
+      <<: *android-tag-release
 
 main:
   push:
