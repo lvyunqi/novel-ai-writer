@@ -169,11 +169,39 @@ jobs:
           KEY_ALIAS="$ANDROID_KEY_ALIAS"
           KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
           KEYSTORE_PATH="android-signing/release.p12"
+          KEYPASS_CHECK_PATH="android-signing/keypass-check.p12"
           SIGNED_DIR="src-tauri/gen/android/app/build/outputs/apk/signed"
           BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
 
           mkdir -p android-signing "$SIGNED_DIR"
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+
+          if ! keytool -list \
+            -storetype PKCS12 \
+            -keystore "$KEYSTORE_PATH" \
+            -storepass "$KEYSTORE_PASSWORD" \
+            -alias "$KEY_ALIAS" >/dev/null 2>&1; then
+            echo "::error::Android signing preflight failed: release.p12 cannot be opened with ANDROID_KEYSTORE_PASSWORD, or ANDROID_KEY_ALIAS does not exist."
+            echo "Regenerate ANDROID_KEYSTORE_BASE64 from the release keystore, then verify ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS in GitHub Environment secrets."
+            exit 1
+          fi
+
+          if ! keytool -importkeystore \
+            -srckeystore "$KEYSTORE_PATH" \
+            -srcstoretype PKCS12 \
+            -srcstorepass "$KEYSTORE_PASSWORD" \
+            -srcalias "$KEY_ALIAS" \
+            -srckeypass "$KEY_PASSWORD" \
+            -destkeystore "$KEYPASS_CHECK_PATH" \
+            -deststoretype PKCS12 \
+            -deststorepass "android-signing-check" \
+            -destkeypass "android-signing-check" \
+            -noprompt >/dev/null 2>&1; then
+            echo "::error::Android signing preflight failed: private key password is wrong for the configured alias."
+            echo "If the key password is the same as the keystore password, leave ANDROID_KEY_PASSWORD empty. Otherwise set ANDROID_KEY_PASSWORD to the key password used when the keystore was generated."
+            exit 1
+          fi
+          rm -f "$KEYPASS_CHECK_PATH"
 
           while IFS= read -r apk; do
             base="$(basename "$apk" .apk)"
@@ -220,12 +248,22 @@ jobs:
             android-release/*.aab
 
   build-ios:
-    runs-on: macos-latest
+    runs-on: macos-15
     continue-on-error: true
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup stable Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '16.4'
+
+      - name: Show Xcode version
+        run: |
+          xcodebuild -version
+          xcode-select -p
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
