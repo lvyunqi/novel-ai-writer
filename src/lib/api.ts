@@ -14,6 +14,15 @@ export interface LoadProjectResult {
     book_title?: string;
 }
 
+export interface MobileProjectEntry {
+    name: string;
+    title: string;
+    path: string;
+    volume_count: number;
+    chapter_count: number;
+    modified_at: number;
+}
+
 /**
  * 获取LLM服务可用模型列表
  * @param endpoint LLM API 接口地址
@@ -44,6 +53,47 @@ export async function loadProject(path: string): Promise<LoadProjectResult> {
     } catch (error) {
         console.error('Load project error:', error);
         return { success: false, name: '', path: '', error: String(error) };
+    }
+}
+
+/** 获取应用内部默认项目库目录，移动端创建项目时使用 */
+export async function getDefaultProjectsDir(): Promise<string | null> {
+    try {
+        const result = await invoke<GenericResult>('get_default_projects_dir');
+        if (!result.success || !result.data) return null;
+        return result.data;
+    } catch (error) {
+        console.error('Get default projects dir error:', error);
+        return null;
+    }
+}
+
+/** 列出应用内部项目库，移动端项目管理页使用 */
+export async function listMobileProjects(): Promise<MobileProjectEntry[]> {
+    try {
+        const result = await invoke<GenericResult>('list_mobile_projects');
+        if (!result.success || !result.data) return [];
+        return JSON.parse(result.data) as MobileProjectEntry[];
+    } catch (error) {
+        console.error('List mobile projects error:', error);
+        return [];
+    }
+}
+
+/** 在应用内部项目库创建项目，返回最终项目路径 */
+export async function createAiProjectInDefaultDir(folderName: string, themeJson: string): Promise<{ path: string; name: string } | null> {
+    try {
+        const result = await invoke<GenericResult>('create_ai_project_in_default_dir', {
+            folderName,
+            themeJson,
+        });
+        if (!result.success || !result.data) {
+            throw new Error(result.error || '创建项目失败');
+        }
+        return JSON.parse(result.data) as { path: string; name: string };
+    } catch (error) {
+        console.error('Create AI project in default dir error:', error);
+        throw error;
     }
 }
 

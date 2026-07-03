@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { Sparkles, Bot, FolderOpen, Check, X, Search, RefreshCw, PenTool, AlertTriangle } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
@@ -6,6 +6,8 @@ import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useAppStore } from '../store';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
+import { createAiProjectInDefaultDir, getDefaultProjectsDir } from '../lib/api';
+import { isMobilePlatform } from '../lib/platform';
 
 type ThemeEntity = Record<string, any> & {
     name: string;
@@ -817,10 +819,12 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
     const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, setProjectPath, setBookTitle, setActivePanel } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
+    const isMobile = isMobilePlatform();
 
     // Step 1: 基础配置与灵感
     const [step, setStep] = useState<1 | 2 | 3>(1);
     const [pathInput, setPathInput] = useState('');
+    const [defaultProjectsDir, setDefaultProjectsDir] = useState('');
     const [userIdea, setUserIdea] = useState('');
 
     // Step 2: 生成中
@@ -835,8 +839,16 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
     const unlistenDoneRef = useRef<(() => void) | null>(null);
     const fullStreamTextRef = useRef('');
 
+    useEffect(() => {
+        if (!isMobile) return;
+        getDefaultProjectsDir().then(dir => {
+            if (dir) setDefaultProjectsDir(dir);
+        });
+    }, [isMobile]);
+
     // 弹窗选目录
     const handleSelectDir = async () => {
+        if (isMobile) return;
         try {
             const selected = await open({ directory: true, multiple: false });
             if (selected) {
@@ -850,7 +862,7 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
 
     // 执行生成
     const handleGenerate = async () => {
-        if (!pathInput.trim()) { alert('请指定项目保存路径'); return; }
+        if (!isMobile && !pathInput.trim()) { alert('请指定项目保存路径'); return; }
         if (!userIdea.trim()) { alert('请输入您的创作灵感'); return; }
         if (!llmApiKey) { alert('您还未配置大模型 API Key！请去设置页配置'); return; }
 
@@ -929,15 +941,28 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
         try {
             // 合成本地存储的绝对路径
             const folderName = parsedData.folder_name || 'MyNewNovel';
-            const separator = pathInput.includes('\\') ? '\\' : '/';
-            // 安全处理末尾是否已有斜杠
-            const cleanBasePath = pathInput.endsWith(separator) ? pathInput.slice(0, -1) : pathInput;
-            const fullProjectPath = `${cleanBasePath}${separator}${folderName}`;
+            let fullProjectPath = '';
+            let res: any;
 
-            const res = await invoke<any>('create_ai_project', {
-                projectPath: fullProjectPath,
-                themeJson: JSON.stringify(parsedData)
-            });
+            if (isMobile) {
+                const created = await createAiProjectInDefaultDir(folderName, JSON.stringify(parsedData));
+                if (!created) {
+                    alert('创建失败: 移动端默认项目库没有返回项目路径');
+                    return;
+                }
+                fullProjectPath = created.path;
+                res = { success: true };
+            } else {
+                const separator = pathInput.includes('\\') ? '\\' : '/';
+                // 安全处理末尾是否已有斜杠
+                const cleanBasePath = pathInput.endsWith(separator) ? pathInput.slice(0, -1) : pathInput;
+                fullProjectPath = `${cleanBasePath}${separator}${folderName}`;
+
+                res = await invoke<any>('create_ai_project', {
+                    projectPath: fullProjectPath,
+                    themeJson: JSON.stringify(parsedData)
+                });
+            }
             if (res.success) {
                 setProjectPath(fullProjectPath);
                 setBookTitle(parsedData.title || folderName);
@@ -958,13 +983,13 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
     const displayStreamText = rawStreamText.split('```json')[0].trim();
 
     return (
-        <div className="h-full w-full flex items-center justify-center p-6 relative">
+        <div className="h-full w-full flex items-center justify-center p-2 sm:p-6 relative">
             <div className="absolute inset-0 bg-background/80 backdrop-blur-md" />
 
             <motion.div
                 initial={{ opacity: 0, scale: 0.95, y: 20 }}
                 animate={{ opacity: 1, scale: 1, y: 0 }}
-                className="glass-panel w-full max-w-4xl rounded-3xl p-8 shadow-2xl relative z-10 flex flex-col max-h-[90vh]"
+                className="glass-panel w-full max-w-4xl rounded-2xl sm:rounded-3xl p-4 sm:p-8 shadow-2xl relative z-10 flex flex-col max-h-[92vh]"
             >
                 <div className="flex items-center justify-between mb-8 shrink-0 border-b border-border/50 pb-4">
                     <div className="flex items-center space-x-3">
@@ -978,27 +1003,41 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
                     )}
                 </div>
 
-                <div className="flex-1 overflow-y-auto custom-scrollbar pr-2 pb-4">
+                <div className="flex-1 overflow-y-auto custom-scrollbar pr-1 sm:pr-2 pb-4">
                     {/* 第一步：输入灵感 */}
                     {step === 1 && (
                         <div className="space-y-6 animate-in fade-in zoom-in duration-300">
                             <div className="space-y-2">
-                                <label className="text-sm font-semibold text-foreground/90 ml-1">存放小说库的父级目录在哪？(AI 会在这个目录下自动生成文件夹)</label>
-                                <div className="flex items-center gap-2">
-                                    <div className="relative flex-1">
-                                        <FolderOpen className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
-                                        <input
-                                            type="text"
-                                            value={pathInput}
-                                            onChange={e => setPathInput(e.target.value)}
-                                            placeholder="例如 C:\Projects\novels"
-                                            className="w-full bg-background border border-border rounded-xl pl-10 pr-3 py-3 text-sm focus:ring-2 focus:ring-primary/20"
-                                        />
+                                <label className="text-sm font-semibold text-foreground/90 ml-1">
+                                    {isMobile ? '项目保存位置' : '存放小说库的父级目录在哪？(AI 会在这个目录下自动生成文件夹)'}
+                                </label>
+                                {isMobile ? (
+                                    <div className="flex items-start gap-3 rounded-xl border border-primary/20 bg-primary/5 p-3 text-sm">
+                                        <FolderOpen className="mt-0.5 h-5 w-5 shrink-0 text-primary" />
+                                        <div className="min-w-0">
+                                            <div className="font-medium text-primary">保存到应用内部项目库</div>
+                                            <div className="mt-1 break-all text-xs text-muted-foreground">
+                                                {defaultProjectsDir || '正在读取默认项目库...'}
+                                            </div>
+                                        </div>
                                     </div>
-                                    <button onClick={handleSelectDir} className="p-3 bg-secondary text-secondary-foreground rounded-xl hover:bg-secondary/80">
-                                        <Search className="w-4 h-4" />
-                                    </button>
-                                </div>
+                                ) : (
+                                    <div className="flex items-center gap-2">
+                                        <div className="relative flex-1">
+                                            <FolderOpen className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+                                            <input
+                                                type="text"
+                                                value={pathInput}
+                                                onChange={e => setPathInput(e.target.value)}
+                                                placeholder="例如 C:\Projects\novels"
+                                                className="w-full bg-background border border-border rounded-xl pl-10 pr-3 py-3 text-sm focus:ring-2 focus:ring-primary/20"
+                                            />
+                                        </div>
+                                        <button onClick={handleSelectDir} className="p-3 bg-secondary text-secondary-foreground rounded-xl hover:bg-secondary/80">
+                                            <Search className="w-4 h-4" />
+                                        </button>
+                                    </div>
+                                )}
                             </div>
 
                             <div className="space-y-2">
@@ -1119,15 +1158,17 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
 
                             <div className="space-y-1">
                                 <label className="text-xs font-bold text-muted-foreground uppercase">生成的英文文件夹名 (Folder Name)</label>
-                                <div className="flex items-center">
-                                    <span className="text-sm text-muted-foreground bg-muted border border-border/60 border-r-0 rounded-l-lg px-3 py-2 select-none truncate max-w-[200px]" title={pathInput}>
-                                        {pathInput}{pathInput.endsWith('\\') || pathInput.endsWith('/') ? '' : '\\'}
+                                <div className="flex items-center max-sm:flex-col max-sm:items-stretch">
+                                    <span className="text-sm text-muted-foreground bg-muted border border-border/60 border-r-0 rounded-l-lg px-3 py-2 select-none truncate max-w-[200px] max-sm:max-w-none max-sm:rounded-b-none max-sm:rounded-t-lg max-sm:border-r max-sm:border-b-0" title={isMobile ? defaultProjectsDir : pathInput}>
+                                        {isMobile
+                                            ? '应用内部项目库/'
+                                            : `${pathInput}${pathInput.endsWith('\\') || pathInput.endsWith('/') ? '' : '\\'}`}
                                     </span>
                                     <input
                                         type="text"
                                         value={parsedData.folder_name}
                                         onChange={e => setParsedData({ ...parsedData, folder_name: e.target.value })}
-                                        className="flex-1 bg-background border border-border rounded-r-lg px-3 py-2 focus:ring-1 focus:ring-primary text-foreground font-mono text-sm"
+                                        className="flex-1 bg-background border border-border rounded-r-lg px-3 py-2 focus:ring-1 focus:ring-primary text-foreground font-mono text-sm max-sm:rounded-b-lg max-sm:rounded-t-none"
                                     />
                                 </div>
                             </div>

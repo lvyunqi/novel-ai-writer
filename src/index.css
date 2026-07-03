@@ -147,6 +147,13 @@
   body {
     @apply bg-background text-foreground transition-colors duration-300;
   }
+
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    overflow: hidden;
+  }
 }
 
 /* 玻璃拟物化通用类 - Glassmorphism utility */
@@ -199,4 +206,17 @@
 
 .dark * {
   scrollbar-color: rgba(156, 163, 175, 0.2) transparent;
+}
+
+/* 移动端 Tauri WebView 使用动态视口与安全区，避免系统手势区域挡住主操作。 */
+.mobile-app-shell {
+  min-height: 100dvh;
+  overscroll-behavior: none;
+}
+
+.mobile-app-shell input,
+.mobile-app-shell textarea,
+.mobile-app-shell select,
+.mobile-app-shell button {
+  font-size: 16px;
 }

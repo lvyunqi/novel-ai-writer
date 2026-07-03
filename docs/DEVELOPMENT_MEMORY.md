@@ -34,9 +34,11 @@
 - P3 Quality Gate structural governance is implemented: local checks can flag character-state conflicts, resolved plot-thread regressions, timeline order anomalies, custom forbidden phrases, and user-configured warning/blocking severities.
 - P5 Stage 3 global skill synthesis is implemented: style summaries now carry v2 structured fields for style portrait, pacing, emotion, character, dialogue, ending hooks, and banned-writing patterns, and context preview consumes those fields as executable directives.
 - P7 writing-page ergonomics is implemented: the right panel is split into writing preparation, generation review, and long-term memory tabs while keeping the main editor and one-click generation as the primary workflow.
+- Mobile adaptation P0 is implemented with a dedicated TODO in `docs/MOBILE_ADAPTATION_TODO.md`: Android/iOS hide desktop window chrome/sidebar, use bottom navigation, and create/list projects from the app internal projects directory instead of requiring a manual folder path.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added mobile adaptation P0: documented the mobile roadmap/TODO, added user-agent platform detection, mobile bottom navigation, safe-area app shell, internal project-library Tauri commands, mobile project listing, and mobile initialization flow that creates projects under app data without folder picking.
 - Added initialization-direction injection for writing: ContextPackV2 now carries a compact `project_bible` from `config/theme.yaml`, final/tool/frontend writing prompts treat it as whole-book direction, Write shows an "全书方向 · 已注入" preview, and project style skill creation/migration seeds concrete direction from theme.yaml instead of a generic style summary.
 - Fixed combined quality-state handling after AI review: the Write page now merges local and AI review status, blocks long-term-memory extraction when AI review still warns, and passes the AI review report plus current draft into quality-repair prompts so issues like inconsistent character names can be repaired from the original text.
 - Refined self-evolving project style skill updates: saved chapters now produce a deterministic style fingerprint and only add a new project-style sample when the chapter meaningfully differs from existing samples; duplicate/similar saves are skipped, and skill `updated_at` is refreshed only when a real sample is added.
@@ -68,9 +70,14 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Smoke test writing generation in the release app: refresh context preview for an initialized project, confirm "全书方向 · 已注入" matches theme.yaml, generate/repair one chapter, and inspect debug logs to confirm `project_bible` plus selected skills enter the request.
+- Implement mobile P1 write-page layout from `docs/MOBILE_ADAPTATION_TODO.md`: single-column writing workflow, touch-friendly context/quality/state panels, and bottom-action spacing above the mobile navigation.
 
 ## Verification Baseline
+- `npm run build` passed for mobile adaptation P0 with the existing large Vite chunk warning.
+- `cargo check --manifest-path src-tauri/Cargo.toml` passed for mobile internal-project commands.
+- `rustfmt --edition 2021 --check src-tauri\src\commands\ai_project.rs` passed for the new mobile project-library backend code.
+- `rustfmt --edition 2021 --check src-tauri\src\commands\ai_project.rs src-tauri\src\lib.rs` was blocked by pre-existing formatting noise in unrelated dirty command modules imported through `lib.rs`; those unrelated files were not changed for this slice.
+- `git diff --check -- docs/MOBILE_ADAPTATION_TODO.md src/lib/platform.ts src/components/layout/AppLayout.tsx src/components/layout/MobileNavigation.tsx src/index.css src-tauri/src/commands/ai_project.rs src-tauri/src/lib.rs src/lib/api.ts src/pages/ProjectWizard.tsx src/pages/ProjectManagement.tsx` passed with only Windows LF-to-CRLF warnings.
 - `cargo test --manifest-path src-tauri/Cargo.toml agent_context -- --nocapture` passed after project_bible injection: 10 tests.
 - `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed after theme-seeded project style summary: 17 tests.
 - `cargo test --manifest-path src-tauri/Cargo.toml agent::tests -- --nocapture` passed after final prompt project_bible rules: 4 tests.

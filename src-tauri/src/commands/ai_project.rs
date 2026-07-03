@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use super::common::GenericResult;
@@ -9,6 +9,176 @@ use super::knowledge::{
 };
 use super::outline::{OutlineData, OutlineNodeData};
 use super::project::load_project;
+use tauri::Manager;
+
+fn get_default_projects_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取 app data 目录: {}", e))?;
+    Ok(data_dir.join("projects"))
+}
+
+fn ensure_default_projects_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let root = get_default_projects_root(app)?;
+    std::fs::create_dir_all(&root).map_err(|e| format!("创建默认项目库失败: {}", e))?;
+    Ok(root)
+}
+
+fn sanitize_project_folder_name(folder_name: &str) -> String {
+    let mut output = String::new();
+    let mut last_was_dash = false;
+
+    for ch in folder_name.trim().chars() {
+        let safe = ch.is_alphanumeric() || matches!(ch, '-' | '_');
+        if safe {
+            output.push(ch);
+            last_was_dash = false;
+        } else if !last_was_dash {
+            output.push('-');
+            last_was_dash = true;
+        }
+
+        if output.chars().count() >= 64 {
+            break;
+        }
+    }
+
+    let cleaned = output
+        .trim_matches(|ch| matches!(ch, '-' | '_' | '.'))
+        .to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "novel".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn allocate_project_dir(root: &Path, folder_name: &str) -> Result<PathBuf, String> {
+    let safe_name = sanitize_project_folder_name(folder_name);
+    for index in 0..1000 {
+        let candidate_name = if index == 0 {
+            safe_name.clone()
+        } else {
+            format!("{}-{}", safe_name, index + 1)
+        };
+        let candidate = root.join(candidate_name);
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+
+    Err("无法为新项目分配可用目录名".to_string())
+}
+
+fn read_mobile_project_entry(project_dir: &Path) -> Option<serde_json::Value> {
+    if !project_dir.is_dir() {
+        return None;
+    }
+
+    let name = project_dir.file_name()?.to_string_lossy().to_string();
+    let outline_path = project_dir.join("outline.yaml");
+    let mut title = name.clone();
+    let mut volume_count = 0usize;
+    let mut chapter_count = 0usize;
+
+    if outline_path.exists() {
+        if let Ok(content) = std::fs::read_to_string(&outline_path) {
+            if let Ok(outline) = serde_yaml::from_str::<OutlineData>(&content) {
+                title = outline.title;
+                volume_count = outline.volumes.len();
+                chapter_count = outline.volumes.iter().map(|vol| vol.children.len()).sum();
+            }
+        }
+    }
+
+    let modified_at = project_dir
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+
+    Some(serde_json::json!({
+        "name": name,
+        "title": title,
+        "path": project_dir.to_string_lossy().to_string(),
+        "volume_count": volume_count,
+        "chapter_count": chapter_count,
+        "modified_at": modified_at,
+    }))
+}
+
+/// 获取应用内部默认项目库目录。移动端使用这个目录替代手动选择文件夹。
+#[tauri::command]
+pub async fn get_default_projects_dir(app: tauri::AppHandle) -> Result<GenericResult, String> {
+    let root = ensure_default_projects_root(&app)?;
+    Ok(GenericResult {
+        success: true,
+        data: Some(root.to_string_lossy().to_string()),
+        error: None,
+    })
+}
+
+/// 列出应用内部项目库。主要供 Android / iOS 项目管理页使用。
+#[tauri::command]
+pub async fn list_mobile_projects(app: tauri::AppHandle) -> Result<GenericResult, String> {
+    let root = ensure_default_projects_root(&app)?;
+    let mut projects = Vec::new();
+
+    let entries = std::fs::read_dir(&root).map_err(|e| format!("读取默认项目库失败: {}", e))?;
+    for entry in entries.flatten() {
+        if let Some(project) = read_mobile_project_entry(&entry.path()) {
+            projects.push(project);
+        }
+    }
+
+    projects.sort_by(|a, b| {
+        b.get("modified_at")
+            .and_then(|value| value.as_u64())
+            .cmp(&a.get("modified_at").and_then(|value| value.as_u64()))
+    });
+
+    Ok(GenericResult {
+        success: true,
+        data: Some(serde_json::to_string(&projects).unwrap_or_else(|_| "[]".to_string())),
+        error: None,
+    })
+}
+
+/// 在应用内部默认项目库创建 AI 项目，避免移动端暴露本地路径选择。
+#[tauri::command]
+pub async fn create_ai_project_in_default_dir(
+    app: tauri::AppHandle,
+    folder_name: String,
+    theme_json: String,
+) -> Result<GenericResult, String> {
+    let root = ensure_default_projects_root(&app)?;
+    let project_dir = allocate_project_dir(&root, &folder_name)?;
+    let project_path = project_dir.to_string_lossy().to_string();
+
+    let create_result = create_ai_project(project_path.clone(), theme_json).await?;
+    if !create_result.success {
+        return Ok(create_result);
+    }
+
+    Ok(GenericResult {
+        success: true,
+        data: Some(
+            serde_json::json!({
+                "message": "项目生成成功",
+                "path": project_path,
+                "name": project_dir
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "novel".to_string())
+            })
+            .to_string(),
+        ),
+        error: None,
+    })
+}
 
 fn json_str(value: &serde_json::Value, keys: &[&str]) -> String {
     for key in keys {
