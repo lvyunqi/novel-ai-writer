@@ -43,7 +43,7 @@ ANDROID_KEY_PASSWORD: ""
 若签名失败：
 
 - `release.p12 cannot be opened...`：检查 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`。
-- `private key password is wrong...`：检查 `ANDROID_KEY_PASSWORD`；如果与 keystore 密码相同，留空即可。
+- `Failed to obtain key with alias ... Wrong password?`：通常是 `ANDROID_KEY_PASSWORD` 与真实私钥密码不一致。CNB 脚本会依次尝试 `ANDROID_KEY_PASSWORD`、`ANDROID_KEYSTORE_PASSWORD` 和 apksigner 默认模式；如果仍失败，优先把 `ANDROID_KEY_PASSWORD` 留空重试。
 
 ## Release 产物
 

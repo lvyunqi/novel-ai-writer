@@ -43,9 +43,11 @@
 - Mobile release CI now preflights Android PKCS12 signing secrets before APK signing and pins the iOS simulator build to `macos-15` / Xcode 16.4 to avoid Xcode 26 Swift compatibility linker failures.
 - CNB is now the intended release-build home: `.cnb.yml` defines development workspace setup, main/PR verification, daily health checks, manual verification, manual Android release, and web-triggered Android release; `.cnb/web_trigger.yml` exposes the release button, and `docs/CNB_PIPELINE.md` documents CNB signing secrets and artifact expectations.
 - CNB Android release defaults to a single `aarch64` target and cleans generated JNI intermediates before release/debug builds to avoid Tauri/Gradle duplicate `libtauri_app_lib.so` resources during split-per-ABI builds.
+- CNB Android signing now retries PKCS12 private-key resolution with `ANDROID_KEY_PASSWORD`, `ANDROID_KEYSTORE_PASSWORD`, and apksigner default key-password mode to handle mismatched/blank key-password secrets more gracefully.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Hardened CNB Android signing after the server build reached `apksigner`: release APK signing now falls back across likely PKCS12 key-password modes and emits sanitized attempt logs when all candidates fail.
 - Fixed CNB Android packaging after the first server build: release generation no longer uses all-ABI `--split-per-abi`; it builds the arm64 target explicitly and cleans Android JNI intermediates before each Tauri build pass.
 - Expanded the CNB release pipeline using the AcmeCore pattern: development workspace setup, main/PR checks, daily health checks, manual verification, Android release script with signing preflight, CNB Release/attachments upload stages, web trigger button, and CNB-specific setup documentation.
 - Fixed mobile release CI diagnostics: Android signing now validates keystore password, alias, and key password before `apksigner`, while iOS simulator packaging uses a stable Xcode 16.4 toolchain instead of the runner default Xcode 26.5.

@@ -7,7 +7,6 @@ release_tag="${RELEASE_TAG:-android-$(git rev-parse --short HEAD)}"
 require_signing="${RELEASE_REQUIRE_SIGNING:-true}"
 android_target="${ANDROID_TARGET:-aarch64}"
 keystore_path="android-signing/release.p12"
-keypass_check_path="android-signing/keypass-check.p12"
 signed_dir="src-tauri/gen/android/app/build/outputs/apk/signed"
 release_dir="cnb-release"
 build_tools="$ANDROID_HOME/build-tools/35.0.0"
@@ -54,7 +53,6 @@ done
 if [ "$has_signing_secrets" = true ]; then
   keystore_password="$ANDROID_KEYSTORE_PASSWORD"
   key_alias="$ANDROID_KEY_ALIAS"
-  key_password="${ANDROID_KEY_PASSWORD:-$keystore_password}"
 
   printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$keystore_path"
 
@@ -67,35 +65,80 @@ if [ "$has_signing_secrets" = true ]; then
     exit 1
   fi
 
-  if ! keytool -importkeystore \
-    -srckeystore "$keystore_path" \
-    -srcstoretype PKCS12 \
-    -srcstorepass "$keystore_password" \
-    -srcalias "$key_alias" \
-    -srckeypass "$key_password" \
-    -destkeystore "$keypass_check_path" \
-    -deststoretype PKCS12 \
-    -deststorepass "android-signing-check" \
-    -destkeypass "android-signing-check" \
-    -noprompt >/dev/null 2>&1; then
-    echo "Android signing preflight failed: private key password is wrong for the configured alias." >&2
-    echo "If the key password equals the keystore password, leave ANDROID_KEY_PASSWORD empty." >&2
-    exit 1
+  key_password_labels=()
+  key_password_values=()
+  add_key_password_candidate() {
+    local label="$1"
+    local value="$2"
+    local existing
+    for existing in "${key_password_values[@]}"; do
+      if [ "$existing" = "$value" ]; then
+        return
+      fi
+    done
+    key_password_labels+=("$label")
+    key_password_values+=("$value")
+  }
+
+  if [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
+    add_key_password_candidate "ANDROID_KEY_PASSWORD" "$ANDROID_KEY_PASSWORD"
   fi
-  rm -f "$keypass_check_path"
+  add_key_password_candidate "ANDROID_KEYSTORE_PASSWORD" "$keystore_password"
+  add_key_password_candidate "apksigner default key password" "__APKSIGNER_DEFAULT__"
+
+  sign_aligned_apk() {
+    local aligned="$1"
+    local signed="$2"
+    local attempt_log
+    local signed_tmp
+    local i
+
+    for i in "${!key_password_values[@]}"; do
+      attempt_log="android-signing/apksigner-attempt-${i}.log"
+      signed_tmp="${signed}.tmp"
+      rm -f "$attempt_log" "$signed_tmp"
+
+      echo "Signing $(basename "$signed") with ${key_password_labels[$i]}."
+      if [ "${key_password_values[$i]}" = "__APKSIGNER_DEFAULT__" ]; then
+        if "$build_tools/apksigner" sign \
+          --ks "$keystore_path" \
+          --ks-pass "pass:$keystore_password" \
+          --ks-key-alias "$key_alias" \
+          --out "$signed_tmp" \
+          "$aligned" >"$attempt_log" 2>&1; then
+          mv "$signed_tmp" "$signed"
+          return 0
+        fi
+      else
+        if "$build_tools/apksigner" sign \
+          --ks "$keystore_path" \
+          --ks-pass "pass:$keystore_password" \
+          --ks-key-alias "$key_alias" \
+          --key-pass "pass:${key_password_values[$i]}" \
+          --out "$signed_tmp" \
+          "$aligned" >"$attempt_log" 2>&1; then
+          mv "$signed_tmp" "$signed"
+          return 0
+        fi
+      fi
+      rm -f "$signed_tmp"
+    done
+
+    echo "Android signing failed for $(basename "$aligned"). Tried ANDROID_KEY_PASSWORD, ANDROID_KEYSTORE_PASSWORD, and apksigner default key password without exposing secret values." >&2
+    for attempt_log in android-signing/apksigner-attempt-*.log; do
+      [ -f "$attempt_log" ] || continue
+      echo "--- $attempt_log ---" >&2
+      cat "$attempt_log" >&2
+    done
+    return 1
+  }
 
   while IFS= read -r apk; do
     base="$(basename "$apk" .apk)"
     signed="$signed_dir/${base%-unsigned}-signed.apk"
     aligned="android-signing/${base}-aligned.apk"
     "$build_tools/zipalign" -p -f 4 "$apk" "$aligned"
-    "$build_tools/apksigner" sign \
-      --ks "$keystore_path" \
-      --ks-pass "pass:$keystore_password" \
-      --ks-key-alias "$key_alias" \
-      --key-pass "pass:$key_password" \
-      --out "$signed" \
-      "$aligned"
+    sign_aligned_apk "$aligned" "$signed"
     "$build_tools/apksigner" verify --verbose "$signed"
   done < <(find src-tauri/gen/android/app/build/outputs -type f -name "*release-unsigned.apk")
 else
