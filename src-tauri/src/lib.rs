@@ -74,6 +74,7 @@ pub fn run() {
             commands::skill::append_project_style_sample,
             commands::skill::delete_skill,
             commands::skill::import_novel_to_skill,
+            commands::skill::import_novel_text_to_skill,
             commands::skill::start_skill_analysis,
             commands::skill::get_analysis_progress,
             commands::skill::cancel_skill_analysis,
@@ -87,6 +88,7 @@ pub fn run() {
             commands::skill::create_skill_index,
             commands::skill::query_skill_index,
             commands::skill::preview_novel_chapters,
+            commands::skill::preview_novel_text_chapters,
             commands::skill::query_model_context
         ])
         .run(tauri::generate_context!())

@@ -985,6 +985,16 @@ export async function previewNovelChapters(filePath: string, chapterPattern?: st
     }
 }
 
+/** 从已读取的小说文本预览章节解析，主要用于 Android content:// 文件 */
+export async function previewNovelTextChapters(sourceFile: string, content: string, chapterPattern?: string): Promise<Record<string, unknown> | null> {
+    try {
+        return await invoke<Record<string, unknown>>('preview_novel_text_chapters', { sourceFile, content, chapterPattern });
+    } catch (error) {
+        console.error('Preview novel text chapters error:', error);
+        return null;
+    }
+}
+
 /** 导入小说到技能 */
 export async function importNovelToSkill(
     skillId: string,
@@ -995,6 +1005,22 @@ export async function importNovelToSkill(
 ): Promise<ImportResult> {
     try {
         return await invoke<ImportResult>('import_novel_to_skill', { skillId, filePath, title, author, chapterPattern });
+    } catch (error) {
+        return { success: false, novel_id: '', total_chapters: 0, first_chapter_title: '', last_chapter_title: '', boundary_table: { schema_version: 1, novel_id: '', source_file: '', status: 'detected', detection_method: '', confidence: 0, total_chapters: 0, total_chars: 0, chapters: [], created_at: '', updated_at: '' }, error: String(error) };
+    }
+}
+
+/** 从已读取的小说文本导入技能，主要用于 Android content:// 文件 */
+export async function importNovelTextToSkill(
+    skillId: string,
+    sourceFile: string,
+    content: string,
+    title: string,
+    author: string,
+    chapterPattern?: string
+): Promise<ImportResult> {
+    try {
+        return await invoke<ImportResult>('import_novel_text_to_skill', { skillId, sourceFile, content, title, author, chapterPattern });
     } catch (error) {
         return { success: false, novel_id: '', total_chapters: 0, first_chapter_title: '', last_chapter_title: '', boundary_table: { schema_version: 1, novel_id: '', source_file: '', status: 'detected', detection_method: '', confidence: 0, total_chapters: 0, total_chars: 0, chapters: [], created_at: '', updated_at: '' }, error: String(error) };
     }

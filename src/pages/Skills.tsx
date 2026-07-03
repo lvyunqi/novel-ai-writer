@@ -14,9 +14,9 @@ import { isMobilePlatform } from '../lib/platform';
 import { cn } from '../lib/utils';
 import {
     listSkills, getSkill, createSkill, deleteSkill,
-    importNovelToSkill, startSkillAnalysis, getAnalysisProgress, cancelSkillAnalysis,
+    importNovelToSkill, importNovelTextToSkill, startSkillAnalysis, getAnalysisProgress, cancelSkillAnalysis,
     previewSkillAnalysisArtifact,
-    listSkillKBEntries, deleteSkillKBEntry, previewNovelChapters, queryModelContext,
+    listSkillKBEntries, deleteSkillKBEntry, previewNovelChapters, previewNovelTextChapters, queryModelContext,
     listSkillIndexes, querySkillIndex,
     type SkillMeta, type SkillKBEntry, type AnalysisProgress, type ImportResult,
     type ModelContextInfo, type AnalysisMode, type ChapterBoundaryTable, type SkillIndex,
@@ -80,6 +80,8 @@ export function Skills() {
     // Import wizard state
     const [importStep, setImportStep] = useState(0);
     const [importFilePath, setImportFilePath] = useState('');
+    const [importDisplayName, setImportDisplayName] = useState('');
+    const [importTextContent, setImportTextContent] = useState('');
     const [importTitle, setImportTitle] = useState('');
     const [importAuthor, setImportAuthor] = useState('');
     const [importPattern, setImportPattern] = useState('');
@@ -104,6 +106,7 @@ export function Skills() {
     const [artifactLoading, setArtifactLoading] = useState(false);
     const [artifactError, setArtifactError] = useState<string | null>(null);
     const progressTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+    const importFileInputRef = useRef<HTMLInputElement | null>(null);
 
     // Create dialog
     const [showCreateDialog, setShowCreateDialog] = useState(false);
@@ -194,16 +197,69 @@ export function Skills() {
         }
     };
 
+    const stripTxtExtension = (name: string) => name.replace(/\.txt$/i, '');
+
+    const displayNameFromPath = (path: string) => {
+        const raw = path.split(/[/?#]/).pop()?.split(/[/\\]/).pop() || path;
+        try {
+            return decodeURIComponent(raw);
+        } catch {
+            return raw;
+        }
+    };
+
+    const decodeTextFile = async (file: File) => {
+        const buffer = await file.arrayBuffer();
+        const encodings = ['utf-8', 'gb18030', 'gbk'];
+        for (const encoding of encodings) {
+            try {
+                return new TextDecoder(encoding, { fatal: encoding === 'utf-8' }).decode(buffer);
+            } catch {
+                // Try next encoding.
+            }
+        }
+        return new TextDecoder().decode(buffer);
+    };
+
+    const handleMobileFileInput = async (event: React.ChangeEvent<HTMLInputElement>) => {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        if (!file) return;
+        if (!file.name.toLowerCase().endsWith('.txt')) {
+            showToast('请选择 .txt 文本文件', 'warning');
+            return;
+        }
+        try {
+            const content = await decodeTextFile(file);
+            setImportFilePath(file.name);
+            setImportDisplayName(file.name);
+            setImportTextContent(content);
+            setPreviewData(null);
+            setImportStep(0);
+            if (!importTitle) setImportTitle(stripTxtExtension(file.name));
+            showToast(`已选择《${stripTxtExtension(file.name)}》`, 'success');
+        } catch (err) {
+            showToast(`读取文件失败：${String(err)}`, 'error');
+        }
+    };
+
     // Handle import file selection
     const handleSelectFile = async () => {
+        if (isMobile) {
+            importFileInputRef.current?.click();
+            return;
+        }
         const path = await open({
             filters: [{ name: '文本文件', extensions: ['txt'] }],
             multiple: false,
         });
         if (path && typeof path === 'string') {
             setImportFilePath(path);
+            setImportDisplayName(displayNameFromPath(path));
+            setImportTextContent('');
+            setPreviewData(null);
             // Try to extract title from filename
-            const fname = path.split(/[/\\]/).pop()?.replace('.txt', '') || '';
+            const fname = stripTxtExtension(displayNameFromPath(path));
             if (!importTitle) setImportTitle(fname);
         }
     };
@@ -212,9 +268,14 @@ export function Skills() {
     const handleImport = async () => {
         if (!selectedSkillId || !importFilePath) return;
         setImporting(true);
-        const result = await importNovelToSkill(
-            selectedSkillId, importFilePath, importTitle, importAuthor, importPattern || undefined
-        );
+        const result = importTextContent
+            ? await importNovelTextToSkill(
+                selectedSkillId, importDisplayName || importFilePath, importTextContent,
+                importTitle, importAuthor, importPattern || undefined
+            )
+            : await importNovelToSkill(
+                selectedSkillId, importFilePath, importTitle, importAuthor, importPattern || undefined
+            );
         setImporting(false);
         if (result.success) {
             setImportResult(result);
@@ -832,7 +893,9 @@ export function Skills() {
     const handlePreview = async () => {
         if (!importFilePath) return;
         setPreviewing(true);
-        const data = await previewNovelChapters(importFilePath, importPattern || undefined);
+        const data = importTextContent
+            ? await previewNovelTextChapters(importDisplayName || importFilePath, importTextContent, importPattern || undefined)
+            : await previewNovelChapters(importFilePath, importPattern || undefined);
         setPreviewing(false);
         if (data) {
             setPreviewData(data);
@@ -877,9 +940,16 @@ export function Skills() {
                     <div className="max-w-lg mx-auto space-y-6">
                         <div>
                             <label className="text-sm text-muted-foreground mb-2 block">选择小说文件 (.txt)</label>
+                            <input
+                                ref={importFileInputRef}
+                                type="file"
+                                accept=".txt,text/plain"
+                                className="hidden"
+                                onChange={handleMobileFileInput}
+                            />
                             <div className={cn("flex gap-2", isMobile && "flex-col")}>
                                 <input
-                                    type="text" value={importFilePath} readOnly
+                                    type="text" value={importDisplayName || importFilePath} readOnly
                                     placeholder="点击右侧按钮选择文件..."
                                     className="flex-1 px-3 py-2 bg-muted/50 border border-border/50 rounded-lg text-sm"
                                 />

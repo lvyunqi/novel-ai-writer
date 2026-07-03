@@ -3197,25 +3197,22 @@ fn auto_split_chapters_with_method(text: &str) -> (Vec<(String, String)>, String
 // Phase 2: Novel Import
 // ============================================================
 
-/// 诊断命令：预览文件内容和章节匹配情况
-#[tauri::command]
-pub async fn preview_novel_chapters(
-    file_path: String,
-    chapter_pattern: Option<String>,
-) -> Result<serde_json::Value, String> {
-    // Read with encoding detection
-    let bytes = std::fs::read(&file_path).map_err(|e| format!("读取文件失败: {}", e))?;
-
-    let raw = match String::from_utf8(bytes.clone()) {
+fn decode_novel_text_bytes(bytes: &[u8]) -> String {
+    match String::from_utf8(bytes.to_vec()) {
         Ok(s) => s,
         Err(_) => {
-            // Not valid UTF-8; decode as GBK (covers GB2312/GB18030 common subset).
-            // Always use GBK result — falling back to UTF-8 lossy on a GBK file produces garbage.
-            let (decoded, _, _) = encoding_rs::GBK.decode(&bytes);
+            // 移动端/旧书源常见 GBK/GB2312/GB18030 文本，统一按 GBK 兼容解码兜底。
+            let (decoded, _, _) = encoding_rs::GBK.decode(bytes);
             decoded.into_owned()
         }
-    };
+    }
+}
 
+fn build_novel_preview_value(
+    raw: &str,
+    source_file: &str,
+    chapter_pattern: Option<String>,
+) -> Result<serde_json::Value, String> {
     let total_chars = raw.chars().count();
     let total_bytes = raw.len();
 
@@ -3244,11 +3241,11 @@ pub async fn preview_novel_chapters(
     if let Some(ref custom) = chapter_pattern {
         if let Ok(re) = regex::Regex::new(custom) {
             let matches: Vec<String> = re
-                .find_iter(&raw)
+                .find_iter(raw)
                 .take(5)
                 .map(|m| m.as_str().trim().to_string())
                 .collect();
-            let count = re.find_iter(&raw).count();
+            let count = re.find_iter(raw).count();
             pattern_results.push(serde_json::json!({
                 "pattern": custom,
                 "name": "自定义",
@@ -3259,9 +3256,9 @@ pub async fn preview_novel_chapters(
     }
 
     for (name, re) in chapter_candidate_patterns() {
-        let count = re.find_iter(&raw).count();
+        let count = re.find_iter(raw).count();
         let first_5: Vec<String> = re
-            .find_iter(&raw)
+            .find_iter(raw)
             .take(5)
             .map(|m| m.as_str().trim().to_string())
             .collect();
@@ -3274,10 +3271,10 @@ pub async fn preview_novel_chapters(
     }
 
     // Auto-detect result
-    let (auto_chapters, auto_method) = auto_split_chapters_with_method(&raw);
+    let (auto_chapters, auto_method) = auto_split_chapters_with_method(raw);
     let preview_boundary_table = build_chapter_boundary_table(
         "preview",
-        &file_path,
+        source_file,
         &auto_chapters,
         &auto_method,
         "detected",
@@ -3297,11 +3294,11 @@ pub async fn preview_novel_chapters(
     }))
 }
 
-#[tauri::command]
-pub async fn import_novel_to_skill(
+fn import_novel_text_to_skill_impl(
     app: tauri::AppHandle,
     skill_id: String,
-    file_path: String,
+    source_file: String,
+    raw: String,
     title: String,
     author: String,
     chapter_pattern: Option<String>,
@@ -3311,20 +3308,6 @@ pub async fn import_novel_to_skill(
     let novel_dir = skill_dir.join("novels").join(&novel_id);
     let chapters_dir = novel_dir.join("chapters");
     std::fs::create_dir_all(&chapters_dir).map_err(|e| format!("创建小说目录失败: {}", e))?;
-
-    // Read the whole txt file, with encoding detection for GBK/GB2312/etc.
-    let raw = {
-        let bytes = std::fs::read(&file_path).map_err(|e| format!("读取文件失败: {}", e))?;
-        match String::from_utf8(bytes.clone()) {
-            Ok(s) => s,
-            Err(_) => {
-                // Not valid UTF-8; decode as GBK (covers GB2312/GB18030 common subset).
-                // Always use GBK result — falling back to UTF-8 lossy on a GBK file produces garbage.
-                let (decoded, _, _) = encoding_rs::GBK.decode(&bytes);
-                decoded.into_owned()
-            }
-        }
-    };
 
     // Chapter splitting: use user pattern or auto-detect
     let (chapters, detection_method): (Vec<(String, String)>, String) =
@@ -3349,7 +3332,7 @@ pub async fn import_novel_to_skill(
     let last_title = chapters.last().map(|(t, _)| t.clone()).unwrap_or_default();
     let boundary_table = build_chapter_boundary_table(
         &novel_id,
-        &file_path,
+        &source_file,
         &chapters,
         &detection_method,
         "confirmed",
@@ -3385,6 +3368,72 @@ pub async fn import_novel_to_skill(
         boundary_table,
         error: None,
     })
+}
+
+/// 诊断命令：预览文件内容和章节匹配情况
+#[tauri::command]
+pub async fn preview_novel_chapters(
+    file_path: String,
+    chapter_pattern: Option<String>,
+) -> Result<serde_json::Value, String> {
+    // Read with encoding detection
+    let bytes = std::fs::read(&file_path).map_err(|e| format!("读取文件失败: {}", e))?;
+    let raw = decode_novel_text_bytes(&bytes);
+    build_novel_preview_value(&raw, &file_path, chapter_pattern)
+}
+
+/// 移动端诊断命令：从前端读取到的文本内容预览章节，避免 Android content:// URI 被当成本地路径。
+#[tauri::command]
+pub async fn preview_novel_text_chapters(
+    source_file: String,
+    content: String,
+    chapter_pattern: Option<String>,
+) -> Result<serde_json::Value, String> {
+    build_novel_preview_value(&content, &source_file, chapter_pattern)
+}
+
+#[tauri::command]
+pub async fn import_novel_to_skill(
+    app: tauri::AppHandle,
+    skill_id: String,
+    file_path: String,
+    title: String,
+    author: String,
+    chapter_pattern: Option<String>,
+) -> Result<ImportResult, String> {
+    // Read the whole txt file, with encoding detection for GBK/GB2312/etc.
+    let bytes = std::fs::read(&file_path).map_err(|e| format!("读取文件失败: {}", e))?;
+    let raw = decode_novel_text_bytes(&bytes);
+    import_novel_text_to_skill_impl(
+        app,
+        skill_id,
+        file_path,
+        raw,
+        title,
+        author,
+        chapter_pattern,
+    )
+}
+
+#[tauri::command]
+pub async fn import_novel_text_to_skill(
+    app: tauri::AppHandle,
+    skill_id: String,
+    source_file: String,
+    content: String,
+    title: String,
+    author: String,
+    chapter_pattern: Option<String>,
+) -> Result<ImportResult, String> {
+    import_novel_text_to_skill_impl(
+        app,
+        skill_id,
+        source_file,
+        content,
+        title,
+        author,
+        chapter_pattern,
+    )
 }
 
 // ============================================================
