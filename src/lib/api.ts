@@ -631,6 +631,14 @@ export async function rollbackStateDeltaForChapter(
 }
 
 /** 导出整个项目为TXT文件 */
+export async function buildProjectTxt(projectPath: string): Promise<GenericResult> {
+    try {
+        return await invoke<GenericResult>('build_project_txt', { projectPath });
+    } catch (error) {
+        return { success: false, error: String(error) };
+    }
+}
+
 export async function exportProjectToTxt(projectPath: string, targetFilePath: string): Promise<GenericResult> {
     try {
         return await invoke<GenericResult>('export_project_to_txt', { projectPath, targetFilePath });

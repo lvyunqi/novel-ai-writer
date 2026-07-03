@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 use std::fs;
+use std::path::Path;
 
 use super::common::GenericResult;
 use super::outline::OutlineData;
@@ -15,9 +15,8 @@ pub struct LoadProjectResult {
     pub book_title: Option<String>,
 }
 
-#[tauri::command]
-pub async fn export_project_to_txt(project_path: String, target_file_path: String) -> Result<GenericResult, String> {
-    let outline_path = Path::new(&project_path).join("outline.yaml");
+fn build_project_txt_content(project_path: &str) -> Result<String, String> {
+    let outline_path = Path::new(project_path).join("outline.yaml");
 
     // 读取大纲文件获取章节结构和书名
     let outline_data: Option<OutlineData> = if outline_path.exists() {
@@ -32,7 +31,7 @@ pub async fn export_project_to_txt(project_path: String, target_file_path: Strin
 
     let outline = match outline_data {
         Some(data) => data,
-        None => return Ok(GenericResult { success: false, data: None, error: Some("未找到大纲文件(outline.yaml)，无法按照顺序导出".to_string()) }),
+        None => return Err("未找到大纲文件(outline.yaml)，无法按照顺序导出".to_string()),
     };
 
     let mut full_text = String::new();
@@ -40,7 +39,7 @@ pub async fn export_project_to_txt(project_path: String, target_file_path: Strin
     let mut author_name = String::new();
 
     // 尝试读取作者名（从 config.yaml）
-    let config_path = Path::new(&project_path).join("config").join("config.yaml");
+    let config_path = Path::new(project_path).join("config").join("config.yaml");
     if config_path.exists() {
         if let Ok(config_content) = fs::read_to_string(&config_path) {
             if let Ok(val) = serde_yaml::from_str::<serde_json::Value>(&config_content) {
@@ -67,7 +66,7 @@ pub async fn export_project_to_txt(project_path: String, target_file_path: Strin
         for cap in vol.children {
             // 读取实际文件
             let chapter_filename = format!("{}.md", cap.title.replace("/", "_").replace("\\", "_"));
-            let path = Path::new(&project_path)
+            let path = Path::new(project_path)
                 .join("chapters")
                 .join(&vol.title)
                 .join(&chapter_filename);
@@ -75,7 +74,8 @@ pub async fn export_project_to_txt(project_path: String, target_file_path: Strin
             if path.exists() {
                 if let Ok(content) = fs::read_to_string(path) {
                     has_written_chapters = true;
-                    volume_text.push_str(&format!("第{}章 {}\n\n", global_chapter_index, cap.title));
+                    volume_text
+                        .push_str(&format!("第{}章 {}\n\n", global_chapter_index, cap.title));
                     global_chapter_index += 1;
 
                     // 移除文件开头可能存在的 # 标题行
@@ -108,6 +108,41 @@ pub async fn export_project_to_txt(project_path: String, target_file_path: Strin
             full_text.push_str(&volume_text);
         }
     }
+
+    Ok(full_text)
+}
+
+#[tauri::command]
+pub async fn build_project_txt(project_path: String) -> Result<GenericResult, String> {
+    match build_project_txt_content(&project_path) {
+        Ok(full_text) => Ok(GenericResult {
+            success: true,
+            data: Some(full_text),
+            error: None,
+        }),
+        Err(error) => Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some(error),
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn export_project_to_txt(
+    project_path: String,
+    target_file_path: String,
+) -> Result<GenericResult, String> {
+    let full_text = match build_project_txt_content(&project_path) {
+        Ok(content) => content,
+        Err(error) => {
+            return Ok(GenericResult {
+                success: false,
+                data: None,
+                error: Some(error),
+            })
+        }
+    };
 
     match std::fs::write(&target_file_path, &full_text) {
         Ok(_) => Ok(GenericResult {

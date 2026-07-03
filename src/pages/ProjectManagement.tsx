@@ -2,8 +2,9 @@ import { useState, useEffect } from 'react';
 import { useAppStore } from '../store';
 import { motion } from 'framer-motion';
 import { FolderOpen, FileText, Plus, Database, Settings, Search, Download, Clock, BookOpen, Layers, Hash, Upload } from 'lucide-react';
-import { loadProject, exportProjectToTxt, listMobileProjects, exportMobileProjectBackup, importMobileProjectBackup, type MobileProjectEntry } from '../lib/api';
+import { loadProject, buildProjectTxt, exportProjectToTxt, listMobileProjects, exportMobileProjectBackup, importMobileProjectBackup, type MobileProjectEntry } from '../lib/api';
 import { open, save, message } from '@tauri-apps/plugin-dialog';
+import { writeTextFile } from '@tauri-apps/plugin-fs';
 import { invoke } from '@tauri-apps/api/core';
 import { ProjectWizard } from './ProjectWizard';
 import { isMobilePlatform } from '../lib/platform';
@@ -28,6 +29,7 @@ export function ProjectManagement() {
     const [projectMeta, setProjectMeta] = useState<ProjectMeta | null>(null);
     const [mobileProjects, setMobileProjects] = useState<MobileProjectEntry[]>([]);
     const [mobileBackupBusy, setMobileBackupBusy] = useState(false);
+    const [mobileTxtBusy, setMobileTxtBusy] = useState(false);
 
     // 加载项目元信息
     useEffect(() => {
@@ -92,16 +94,22 @@ export function ProjectManagement() {
 
     const handleExportTxt = async () => {
         if (!projectPath) return;
-        setLoading(true);
+        if (isMobile) setMobileTxtBusy(true);
+        else setLoading(true);
         try {
             const projectName = bookTitle || projectPath.split(/[/\\]/).pop() || '小说导出';
             const targetFilePath = await save({
-                filters: [{ name: 'Text', extensions: ['txt'] }],
+                filters: [{ name: 'Text', extensions: isMobile ? ['text/plain'] : ['txt'] }],
                 defaultPath: `《${projectName}》.txt`,
             });
             if (targetFilePath) {
-                const res = await exportProjectToTxt(projectPath, targetFilePath);
+                const res = isMobile
+                    ? await buildProjectTxt(projectPath)
+                    : await exportProjectToTxt(projectPath, targetFilePath);
                 if (res.success) {
+                    if (isMobile) {
+                        await writeTextFile(targetFilePath, res.data || '');
+                    }
                     await message('项目已成功导出为TXT文件！', { title: '导出成功', kind: 'info' });
                 } else {
                     await message(`导出失败: ${res.error}`, { title: '导出错误', kind: 'error' });
@@ -110,7 +118,8 @@ export function ProjectManagement() {
         } catch (e: any) {
             await message(`异常: ${e.message}`, { title: '导出异常', kind: 'error' });
         } finally {
-            setLoading(false);
+            if (isMobile) setMobileTxtBusy(false);
+            else setLoading(false);
         }
     };
 
@@ -230,16 +239,14 @@ export function ProjectManagement() {
                                     <FileText className="w-4 h-4 mr-2" />
                                     前往写作
                                 </button>
-                                {!isMobile && (
-                                    <button
+                                <button
                                         onClick={handleExportTxt}
-                                        disabled={loading}
-                                        className="px-6 py-2.5 bg-accent/20 text-accent-foreground border border-accent/30 rounded-xl text-sm font-medium hover:bg-accent/30 transition-all flex items-center justify-center"
+                                        disabled={isMobile ? mobileTxtBusy : loading}
+                                        className="px-6 py-2.5 bg-accent/20 text-accent-foreground border border-accent/30 rounded-xl text-sm font-medium hover:bg-accent/30 transition-all flex items-center justify-center disabled:opacity-60"
                                     >
                                         <Download className="w-4 h-4 mr-2" />
-                                        导出 TXT
-                                    </button>
-                                )}
+                                        {isMobile && mobileTxtBusy ? '处理中...' : '导出 TXT'}
+                                </button>
                                 {isMobile && (
                                     <button
                                         onClick={handleExportMobileBackup}
