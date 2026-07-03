@@ -56,9 +56,11 @@
 - Tauri JavaScript packages are pinned to exact versions matching the Rust crate minor versions to avoid Android/CNB build failures from npm semver drift.
 - Mobile TXT export now explains the system save-panel permission flow before opening the picker and gives actionable guidance when Android/iOS denies writing to the selected document URI.
 - Custom Skill coherent reading now uses a conservative token-budget planner: 1M context can batch consecutive chapters into one serial call, maxTokens is safety-clamped, batch fingerprints protect resume caches, and prompts emphasize prose/style learning over plot retelling.
+- Skill rolling memory no longer silently writes placeholder chapter summaries when model `rolling_update` is missing or incomplete; it replaces empty/placeholder summaries with deterministic source-text anchors and surfaces the fallback in analysis progress.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Fixed Skill rolling-memory placeholder degradation: missing, partial, or placeholder `rolling_update.chapter_summaries` are now detected per chapter, replaced with source-text opening/middle/ending anchors plus mood hints, and progress reports when deterministic fallback was used.
 - Added shared Gradle dependency mirror setup for Android CI: CNB and GitHub Android builds now write `~/.gradle/gradle.properties` plus an init script that prioritizes Tencent/Aliyun/Huawei Maven mirrors before official repositories, covering the reported `Remote host terminated the handshake` failure while leaving business code unchanged.
 - Optimized custom Skill reading for long-context models: coherent mode now auto-packs consecutive chapters with 20%+ safety headroom, records a Stage 0 budget plan, refreshes model context estimates, validates cache fingerprints, and focuses extraction on sentence rhythm, paragraphing, dialogue, scene, emotion, hooks, excerpts, and executable style rules.
 - Added mobile TXT export permission guidance: before export, Android/iOS users are told to choose a save location and confirm system authorization; write failures now explain how to retry with a writable location.
@@ -115,6 +117,7 @@
 - Continue real-device mobile smoke testing for pages that still use desktop-like panels, starting with any page whose bottom controls or detail panes overlap the mobile bottom navigation.
 
 ## Verification Baseline
+- `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for Skill rolling-memory fallback hardening: 26 tests.
 - YAML parsing passed for `.github/workflows/build.yml`, `.cnb.yml`, and `.cnb/web_trigger.yml` after the Android Gradle mirror setup; local `bash -n` was unavailable on this Windows host.
 - `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for long-context Skill budget planning/cache fingerprints: 23 tests.
 - `npm run build` passed for the Skill analysis UI/context-budget changes with the existing large Vite chunk warning.

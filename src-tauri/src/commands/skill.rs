@@ -450,6 +450,12 @@ struct RollingUpdate {
     pub open_questions: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollingUpdateQuality {
+    Model,
+    DeterministicFallback,
+}
+
 // ============================================================
 // Storage Helpers
 // ============================================================
@@ -1801,6 +1807,80 @@ fn rolling_memory_to_prompt(memory: &RollingMemory) -> String {
     )
 }
 
+fn normalize_whitespace_for_summary(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn compact_summary_segment(text: &str, start: usize, max_chars: usize) -> String {
+    normalize_whitespace_for_summary(&text.chars().skip(start).take(max_chars).collect::<String>())
+}
+
+fn deterministic_chapter_summary(boundary: &ChapterBoundary, text: &str) -> String {
+    let cleaned = normalize_whitespace_for_summary(text);
+    if cleaned.is_empty() {
+        return format!(
+            "第{}章《{}》正文为空或无法读取，需回源章节复查。",
+            boundary.chapter_index, boundary.title
+        );
+    }
+    let char_count = cleaned.chars().count();
+    let head = compact_summary_segment(&cleaned, 0, 90);
+    let mid_start = char_count.saturating_sub(90) / 2;
+    let mid = compact_summary_segment(&cleaned, mid_start, 90);
+    let tail_start = char_count.saturating_sub(110);
+    let tail = compact_summary_segment(&cleaned, tail_start, 110);
+    let mut parts = Vec::new();
+    if !head.is_empty() {
+        parts.push(format!("开段锚点：{}", head));
+    }
+    if !mid.is_empty() && mid != head {
+        parts.push(format!("中段推进：{}", mid));
+    }
+    if !tail.is_empty() && tail != head && tail != mid {
+        parts.push(format!("章尾落点：{}", tail));
+    }
+    format!(
+        "第{}章《{}》本地摘要：{}",
+        boundary.chapter_index,
+        boundary.title,
+        parts.join("；")
+    )
+}
+
+fn deterministic_chapter_mood(text: &str) -> String {
+    let sample = text.chars().take(1200).collect::<String>();
+    let action_hits = ["杀", "刀", "剑", "拳", "血", "冲", "战", "怒"]
+        .iter()
+        .filter(|term| sample.contains(**term))
+        .count();
+    let dialogue_hits = sample.matches('“').count() + sample.matches('"').count();
+    let suspense_hits = ["忽然", "却", "竟", "只见", "谁知", "不料"]
+        .iter()
+        .filter(|term| sample.contains(**term))
+        .count();
+    if action_hits >= 3 {
+        "动作冲突/高压推进".into()
+    } else if dialogue_hits >= 4 {
+        "对白驱动/关系试探".into()
+    } else if suspense_hits >= 2 {
+        "悬念转折/信息推进".into()
+    } else {
+        "叙事推进/风格观测".into()
+    }
+}
+
+fn is_placeholder_rolling_summary(summary: &str) -> bool {
+    let text = summary.trim();
+    text.is_empty()
+        || (text.starts_with("已读第") && text.contains("具体情节以源章节为准"))
+        || text == "本章具体情节以源章节为准"
+}
+
+fn meaningful_rolling_summary(summary: &str) -> bool {
+    let text = summary.trim();
+    !is_placeholder_rolling_summary(text) && text.chars().count() >= 18
+}
+
 fn fallback_rolling_update(
     chapters: &[(ChapterBoundary, String)],
     batch_results: &[BatchAnalysisResult],
@@ -1813,16 +1893,13 @@ fn fallback_rolling_update(
     RollingUpdate {
         chapter_summaries: chapters
             .iter()
-            .map(|(boundary, _)| RollingChapterSummary {
+            .map(|(boundary, text)| RollingChapterSummary {
                 chapter_index: boundary.chapter_index,
                 title: boundary.title.clone(),
                 source_chapter_id: boundary.chapter_id.clone(),
                 content_hash: boundary.content_hash.clone(),
-                summary: format!(
-                    "已读第{}章《{}》，本章具体情节以源章节为准。",
-                    boundary.chapter_index, boundary.title
-                ),
-                mood: String::new(),
+                summary: deterministic_chapter_summary(boundary, text),
+                mood: deterministic_chapter_mood(text),
             })
             .collect(),
         style_observations: Vec::new(),
@@ -1836,9 +1913,10 @@ fn parse_rolling_update(
     value: &serde_json::Value,
     chapters: &[(ChapterBoundary, String)],
     batch_results: &[BatchAnalysisResult],
-) -> RollingUpdate {
+) -> (RollingUpdate, RollingUpdateQuality) {
+    let fallback = fallback_rolling_update(chapters, batch_results);
     let Some(obj) = value.get("rolling_update") else {
-        return fallback_rolling_update(chapters, batch_results);
+        return (fallback, RollingUpdateQuality::DeterministicFallback);
     };
 
     let mut update = RollingUpdate {
@@ -1848,20 +1926,42 @@ fn parse_rolling_update(
         open_questions: json_string_array(obj.get("open_questions")),
         ..Default::default()
     };
+    let mut used_fallback = false;
 
     if let Some(items) = obj.get("chapter_summaries").and_then(|v| v.as_array()) {
         for (idx, item) in items.iter().enumerate() {
-            let boundary = chapters
-                .get(idx)
-                .map(|(b, _)| b)
-                .or_else(|| chapters.first().map(|(b, _)| b));
-            if let Some(boundary) = boundary {
+            let chapter_no = item
+                .get("chapter")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            let source = chapter_no
+                .and_then(|target| {
+                    chapters
+                        .iter()
+                        .find(|(boundary, _)| boundary.chapter_index == target)
+                })
+                .or_else(|| chapters.get(idx))
+                .or_else(|| chapters.first());
+            if let Some((boundary, text)) = source {
+                let parsed_summary = item
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let parsed_mood = item
+                    .get("mood")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let summary_from_model = meaningful_rolling_summary(&parsed_summary);
+                let mood_from_model = !parsed_mood.trim().is_empty();
+                if !summary_from_model || !mood_from_model {
+                    used_fallback = true;
+                }
                 update.chapter_summaries.push(RollingChapterSummary {
-                    chapter_index: item
-                        .get("chapter")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(boundary.chapter_index as u64)
-                        as usize,
+                    chapter_index: boundary.chapter_index,
                     title: item
                         .get("title")
                         .and_then(|v| v.as_str())
@@ -1869,27 +1969,51 @@ fn parse_rolling_update(
                         .to_string(),
                     source_chapter_id: boundary.chapter_id.clone(),
                     content_hash: boundary.content_hash.clone(),
-                    summary: item
-                        .get("summary")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string(),
-                    mood: item
-                        .get("mood")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
+                    summary: if summary_from_model {
+                        parsed_summary
+                    } else {
+                        deterministic_chapter_summary(boundary, text)
+                    },
+                    mood: if mood_from_model {
+                        parsed_mood
+                    } else {
+                        deterministic_chapter_mood(text)
+                    },
                 });
             }
         }
     }
 
     if update.chapter_summaries.is_empty() {
-        update.chapter_summaries =
-            fallback_rolling_update(chapters, batch_results).chapter_summaries;
+        update.chapter_summaries = fallback.chapter_summaries.clone();
+    } else {
+        let mut by_chapter: HashMap<usize, RollingChapterSummary> = update
+            .chapter_summaries
+            .into_iter()
+            .map(|summary| (summary.chapter_index, summary))
+            .collect();
+        for fallback_summary in fallback.chapter_summaries {
+            match by_chapter.get(&fallback_summary.chapter_index) {
+                Some(existing) if meaningful_rolling_summary(&existing.summary) => {}
+                _ => {
+                    used_fallback = true;
+                    by_chapter.insert(fallback_summary.chapter_index, fallback_summary);
+                }
+            }
+        }
+        update.chapter_summaries = by_chapter.into_values().collect();
+        update
+            .chapter_summaries
+            .sort_by_key(|summary| summary.chapter_index);
     }
-    update
+    (
+        update,
+        if used_fallback {
+            RollingUpdateQuality::DeterministicFallback
+        } else {
+            RollingUpdateQuality::Model
+        },
+    )
 }
 
 fn push_unique_capped(
@@ -4588,7 +4712,7 @@ pub async fn start_skill_analysis(
                     }
 
                     if active_analysis_mode == ANALYSIS_MODE_COHERENT_SERIAL {
-                        let update = parsed_value
+                        let (update, rolling_update_quality) = parsed_value
                             .as_ref()
                             .map(|value| {
                                 parse_rolling_update(
@@ -4598,9 +4722,12 @@ pub async fn start_skill_analysis(
                                 )
                             })
                             .unwrap_or_else(|| {
-                                fallback_rolling_update(
-                                    &item.chapter_texts,
-                                    &batch_results_for_memory,
+                                (
+                                    fallback_rolling_update(
+                                        &item.chapter_texts,
+                                        &batch_results_for_memory,
+                                    ),
+                                    RollingUpdateQuality::DeterministicFallback,
                                 )
                             });
                         let mut guard = rolling_memory.lock().await;
@@ -4610,6 +4737,17 @@ pub async fn start_skill_analysis(
                                 &rolling_memory_path(&skill_dir, &novel_id),
                                 memory,
                                 "滚动记忆",
+                            );
+                        }
+                        if rolling_update_quality == RollingUpdateQuality::DeterministicFallback {
+                            let mut s = state.lock().await;
+                            s.progress.phase_detail = format!(
+                                "Stage 2：Ch {}-{} 的模型 rolling_update 缺失或不完整，已用正文锚点补齐滚动记忆",
+                                start_ch, end_ch
+                            );
+                            let _ = app.emit(
+                                "skill-analysis-progress",
+                                serde_json::to_string(&s.progress).unwrap_or_default(),
                             );
                         }
                     }
@@ -5692,6 +5830,76 @@ mod tests {
         assert!(did_truncate);
         assert!(truncated.chars().count() < text.chars().count());
         assert!(truncated.contains("已按上下文预算截断"));
+    }
+
+    #[test]
+    fn rolling_update_fallback_uses_source_text_not_placeholder() {
+        let content = "猛虎扑出，刀光压住院门。众人退后，主角却反手扣住刀柄，逼得对手露出破绽。章尾酒坛碎裂，旧案线索浮出水面。";
+        let chapters = vec![(test_boundary(212, content), content.to_string())];
+
+        let update = fallback_rolling_update(&chapters, &[]);
+
+        assert_eq!(update.chapter_summaries.len(), 1);
+        assert!(!update.chapter_summaries[0]
+            .summary
+            .contains("具体情节以源章节为准"));
+        assert!(update.chapter_summaries[0].summary.contains("猛虎扑出"));
+        assert!(!update.chapter_summaries[0].mood.is_empty());
+    }
+
+    #[test]
+    fn parse_rolling_update_replaces_placeholder_summaries() {
+        let content =
+            "兔目前，街角骤然安静。刀客递出酒壶，却在壶底藏下一枚旧印，逼出王侯府的暗线。";
+        let chapters = vec![(test_boundary(213, content), content.to_string())];
+        let value = serde_json::json!({
+            "rolling_update": {
+                "chapter_summaries": [{
+                    "chapter": 213,
+                    "title": "第213章 兔目前",
+                    "summary": "已读第213章《第213章 兔目前》，本章具体情节以源章节为准。",
+                    "mood": ""
+                }]
+            }
+        });
+
+        let (update, quality) = parse_rolling_update(&value, &chapters, &[]);
+
+        assert_eq!(quality, RollingUpdateQuality::DeterministicFallback);
+        assert!(update.chapter_summaries[0].summary.contains("兔目前"));
+        assert!(!update.chapter_summaries[0]
+            .summary
+            .contains("具体情节以源章节为准"));
+    }
+
+    #[test]
+    fn parse_rolling_update_fills_missing_chapters_per_batch() {
+        let first = "第一场交锋后，主角以退为进，借酒局探出敌方的身份。";
+        let second = "第二场转入夜雨，信物被调包，章尾留下新的追杀线索。";
+        let chapters = vec![
+            (test_boundary(214, first), first.to_string()),
+            (test_boundary(215, second), second.to_string()),
+        ];
+        let value = serde_json::json!({
+            "rolling_update": {
+                "chapter_summaries": [{
+                    "chapter": 214,
+                    "title": "第214章 有刀有酒",
+                    "summary": "酒局中以退为进，试探敌方身份。",
+                    "mood": "试探推进"
+                }]
+            }
+        });
+
+        let (update, quality) = parse_rolling_update(&value, &chapters, &[]);
+
+        assert_eq!(quality, RollingUpdateQuality::DeterministicFallback);
+        assert_eq!(update.chapter_summaries.len(), 2);
+        assert!(update
+            .chapter_summaries
+            .iter()
+            .any(|summary| summary.chapter_index == 215
+                && summary.summary.contains("第二场转入夜雨")));
     }
 
     #[test]
