@@ -57,6 +57,8 @@ ANDROID_KEY_PASSWORD: ""
 - `release.p12 cannot be opened...`：检查 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`。
 - `Failed to obtain key with alias ... Wrong password?`：通常是 `ANDROID_KEY_PASSWORD` 与真实私钥密码不一致。CNB 脚本会依次尝试 `ANDROID_KEY_PASSWORD`、`ANDROID_KEYSTORE_PASSWORD` 和 apksigner 默认模式；如果仍失败，优先把 `ANDROID_KEY_PASSWORD` 留空重试。
 
+若 Gradle 在 `buildSrc` / Android assemble 阶段下载依赖失败，例如 `Remote host terminated the handshake` 或 `Could not download trove4j...`，通常是 CNB 到 Maven Central / Gradle Plugin Portal 的网络握手问题，不是 Rust/Tauri 代码编译错误。`.cnb/scripts/build-android.sh` 会先调用 `.cnb/scripts/configure-gradle-network.sh`，给 Gradle 注入腾讯云、阿里云、华为云 Maven 镜像和超时/重试配置；如仍失败，优先重跑流水线，或检查 CNB 当前网络到这些 Maven 镜像是否可达。
+
 ## Release 产物
 
 Android 发布按钮会生成：

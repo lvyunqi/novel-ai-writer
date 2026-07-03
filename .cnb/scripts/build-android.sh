@@ -25,6 +25,8 @@ echo "Android SDK: $ANDROID_HOME"
 echo "Release tag: $release_tag"
 echo "Android target: $android_target"
 
+bash .cnb/scripts/configure-gradle-network.sh
+
 npm ci
 
 if [ ! -d src-tauri/gen/android ]; then

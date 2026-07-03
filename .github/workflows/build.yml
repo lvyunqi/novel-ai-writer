@@ -130,6 +130,10 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Configure Gradle dependency mirrors
+        shell: bash
+        run: bash .cnb/scripts/configure-gradle-network.sh
+
       - name: Initialize Android project
         run: |
           if [ ! -d src-tauri/gen/android ]; then

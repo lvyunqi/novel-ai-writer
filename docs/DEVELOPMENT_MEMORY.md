@@ -46,6 +46,7 @@
 - CNB `tag_push` now creates a tag-named Android arm64 Release automatically, while the web trigger keeps the `android-latest` manual testing path.
 - CNB Android release defaults to a single `aarch64` target and cleans generated JNI intermediates before release/debug builds to avoid Tauri/Gradle duplicate `libtauri_app_lib.so` resources during split-per-ABI builds.
 - CNB Android signing now retries PKCS12 private-key resolution with `ANDROID_KEY_PASSWORD`, `ANDROID_KEYSTORE_PASSWORD`, and apksigner default key-password mode to handle mismatched/blank key-password secrets more gracefully.
+- CNB/GitHub Android builds now configure Gradle Maven mirrors and retry/timeout settings before Tauri Android packaging to reduce `trove4j`/Maven TLS handshake failures during `buildSrc` dependency resolution.
 - Outline Editor action feedback is implemented: save, add/delete structure, AI detail expansion, volume deepening, batch chapter outlines, and batch naming now show loading states plus success/failure toasts instead of silent failures or blocking alerts.
 - Mobile Skill TXT import now avoids leaking Android `content://` URIs into the UI/import parser: mobile file selection reads TXT content in the frontend, shows a decoded friendly filename/title, and sends text content to backend preview/import commands while desktop keeps path-based import.
 - Writing contract confirmation now binds to the current context-preview signature instead of forcing a fresh preview/hash comparison on every generate click, preventing false "context expired" loops on desktop and mobile.
@@ -58,6 +59,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added shared Gradle dependency mirror setup for Android CI: CNB and GitHub Android builds now write `~/.gradle/gradle.properties` plus an init script that prioritizes Tencent/Aliyun/Huawei Maven mirrors before official repositories, covering the reported `Remote host terminated the handshake` failure while leaving business code unchanged.
 - Optimized custom Skill reading for long-context models: coherent mode now auto-packs consecutive chapters with 20%+ safety headroom, records a Stage 0 budget plan, refreshes model context estimates, validates cache fingerprints, and focuses extraction on sentence rhythm, paragraphing, dialogue, scene, emotion, hooks, excerpts, and executable style rules.
 - Added mobile TXT export permission guidance: before export, Android/iOS users are told to choose a save location and confirm system authorization; write failures now explain how to retry with a writable location.
 - Fixed the CNB/Android Tauri version mismatch: `@tauri-apps/api`, `@tauri-apps/plugin-fs`, other Tauri plugins, and the Tauri CLI are exact-pinned so clean installs no longer pull incompatible newer minor releases.
@@ -113,6 +115,7 @@
 - Continue real-device mobile smoke testing for pages that still use desktop-like panels, starting with any page whose bottom controls or detail panes overlap the mobile bottom navigation.
 
 ## Verification Baseline
+- YAML parsing passed for `.github/workflows/build.yml`, `.cnb.yml`, and `.cnb/web_trigger.yml` after the Android Gradle mirror setup; local `bash -n` was unavailable on this Windows host.
 - `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for long-context Skill budget planning/cache fingerprints: 23 tests.
 - `npm run build` passed for the Skill analysis UI/context-budget changes with the existing large Vite chunk warning.
 - `git diff --check -- src-tauri/src/commands/skill.rs src/lib/api.ts src/lib/llmProviders.ts src/pages/Skills.tsx` passed with only Windows LF-to-CRLF warnings.
