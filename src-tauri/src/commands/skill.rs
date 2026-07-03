@@ -328,13 +328,6 @@ struct BatchAnalysisResult {
     pub patterns: Vec<ExtractedPattern>,
 }
 
-/// Result from a single unified analysis call (all dimensions at once)
-#[derive(Serialize, Deserialize, Debug, Clone)]
-struct UnifiedBatchResult {
-    pub batch_index: usize,
-    pub dimension_results: Vec<BatchAnalysisResult>,
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct ExtractedPattern {
     pub name: String,
