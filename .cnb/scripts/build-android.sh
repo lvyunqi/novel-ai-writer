@@ -5,17 +5,26 @@ export PATH="$HOME/.cargo/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HO
 
 release_tag="${RELEASE_TAG:-android-$(git rev-parse --short HEAD)}"
 require_signing="${RELEASE_REQUIRE_SIGNING:-true}"
+android_target="${ANDROID_TARGET:-aarch64}"
 keystore_path="android-signing/release.p12"
 keypass_check_path="android-signing/keypass-check.p12"
 signed_dir="src-tauri/gen/android/app/build/outputs/apk/signed"
 release_dir="cnb-release"
 build_tools="$ANDROID_HOME/build-tools/35.0.0"
 
+clean_android_intermediates() {
+  rm -rf \
+    src-tauri/gen/android/app/src/main/jniLibs \
+    src-tauri/gen/android/app/build/intermediates \
+    src-tauri/gen/android/app/build/tmp
+}
+
 echo "Node: $(node --version)"
 echo "npm: $(npm --version)"
 echo "Rust: $(rustc --version)"
 echo "Android SDK: $ANDROID_HOME"
 echo "Release tag: $release_tag"
+echo "Android target: $android_target"
 
 npm ci
 
@@ -25,8 +34,13 @@ else
   echo "Android project already initialized."
 fi
 
-npx tauri android build --ci --apk --aab --split-per-abi
-npx tauri android build --ci --debug --apk --target aarch64
+# Tauri/Gradle can duplicate jniLibs when all ABIs are built in one split-per-ABI
+# pass. Build the release target explicitly and clean generated JNI folders before
+# each pass so CNB releases stay reproducible.
+clean_android_intermediates
+npx tauri android build --ci --apk --aab --target "$android_target"
+clean_android_intermediates
+npx tauri android build --ci --debug --apk --target "$android_target"
 
 mkdir -p android-signing "$signed_dir" "$release_dir"
 
@@ -105,6 +119,7 @@ cat > "$release_dir/RELEASE_NOTES.md" <<EOF
 
 - Source commit: $(git rev-parse --short HEAD)
 - Release tag: $release_tag
+- Android target: $android_target
 - Signing required: $require_signing
 - Signed release APKs are generated when CNB signing secrets are available.
 EOF
