@@ -10,7 +10,7 @@ export interface LlmProviderPreset {
 
 export const DEFAULT_LLM_MAX_TOKENS = 32000
 export const LLM_MAX_TOKENS_MIN = 1
-export const LLM_MAX_TOKENS_MAX = 300000
+export const LLM_MAX_TOKENS_TRANSPORT_MAX = 4_294_967_295
 
 export const LLM_PROVIDER_PRESETS: Record<LlmProvider, LlmProviderPreset> = {
     openai: {
@@ -89,5 +89,5 @@ export function normalizeMaxTokens(value: unknown, fallback = DEFAULT_LLM_MAX_TO
     if (!Number.isFinite(numeric)) {
         return fallback
     }
-    return Math.min(LLM_MAX_TOKENS_MAX, Math.max(LLM_MAX_TOKENS_MIN, Math.floor(numeric)))
+    return Math.min(LLM_MAX_TOKENS_TRANSPORT_MAX, Math.max(LLM_MAX_TOKENS_MIN, Math.floor(numeric)))
 }

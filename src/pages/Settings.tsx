@@ -4,7 +4,7 @@ import { RefreshCw, Moon, Sun, CheckCircle2, Eye, EyeOff, Wifi, WifiOff, Loader2
 import { useAppStore } from '../store';
 import { cn } from '../lib/utils';
 import { showToast } from '../components/ui/ToastContainer';
-import { getLongContextModel, getProviderPreset, LLM_PROVIDER_PRESETS, LLM_MAX_TOKENS_MAX, LLM_MAX_TOKENS_MIN, normalizeMaxTokens, prefersLongContextModel, type LlmProvider } from '../lib/llmProviders';
+import { getLongContextModel, getProviderPreset, LLM_PROVIDER_PRESETS, LLM_MAX_TOKENS_MIN, normalizeMaxTokens, prefersLongContextModel, type LlmProvider } from '../lib/llmProviders';
 
 /**
  * 设置与偏好页面
@@ -370,14 +370,13 @@ export function Settings() {
                                 最大输出 Tokens
                             </label>
                             <p className="text-xs text-muted-foreground">
-                                写入模型请求的 max_tokens / max_completion_tokens，默认 32000；不同模型的实际上限以服务商为准。
+                                写入模型请求的 max_tokens / max_completion_tokens，默认 32000；不做固定模型上限，具体是否可用以服务商和当前上下文预算为准。
                             </p>
                         </div>
                         <input
                             type="number"
                             inputMode="numeric"
                             min={LLM_MAX_TOKENS_MIN}
-                            max={LLM_MAX_TOKENS_MAX}
                             step={1024}
                             value={maxTokens}
                             onChange={(e) => setMaxTokens(e.target.value)}
