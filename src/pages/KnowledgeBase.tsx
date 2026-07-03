@@ -5,6 +5,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
+import { isMobilePlatform } from '../lib/platform';
+import { cn } from '../lib/utils';
 
 // 与 Rust KnowledgeEntryData 对齐的类型
 interface KnowledgeEntry {
@@ -324,6 +326,7 @@ function SectionHeader({ title }: { title: string }) {
 
 export function KnowledgeBase() {
     const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmMaxTokens } = useAppStore();
+    const isMobile = isMobilePlatform();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const [activeTab, setActiveTab] = useState('character');
@@ -661,9 +664,9 @@ export function KnowledgeBase() {
     // ======================== 渲染结构化表单 ========================
 
     const renderCharacterFormFields = () => (
-        <div className="space-y-3 max-h-[60vh] overflow-y-auto pr-1 custom-scrollbar">
+        <div className={cn("space-y-3 overflow-y-auto pr-1 custom-scrollbar", isMobile ? "max-h-[68vh]" : "max-h-[60vh]")}>
             <SectionHeader title="基本信息" />
-            <div className="grid grid-cols-2 gap-3">
+            <div className={cn("grid gap-3", isMobile ? "grid-cols-1" : "grid-cols-2")}>
                 <FormField label="名称">
                     <FormInput value={charForm.name} onChange={v => setCharForm(f => ({ ...f, name: v }))} placeholder="角色名" />
                 </FormField>
@@ -682,7 +685,7 @@ export function KnowledgeBase() {
             </FormField>
 
             <SectionHeader title="外貌特征" />
-            <div className="grid grid-cols-2 gap-3">
+            <div className={cn("grid gap-3", isMobile ? "grid-cols-1" : "grid-cols-2")}>
                 <FormField label="身高体型"><FormInput value={charForm.app_height} onChange={v => setCharForm(f => ({ ...f, app_height: v }))} placeholder="修长" /></FormField>
                 <FormField label="体格"><FormInput value={charForm.app_build} onChange={v => setCharForm(f => ({ ...f, app_build: v }))} placeholder="偏瘦但筋骨分明" /></FormField>
                 <FormField label="面容"><FormInput value={charForm.app_face} onChange={v => setCharForm(f => ({ ...f, app_face: v }))} placeholder="剑眉星目" /></FormField>
@@ -694,7 +697,7 @@ export function KnowledgeBase() {
             <SectionHeader title="性格特征" />
             <FormField label="核心性格" hint="逗号分隔"><FormInput value={charForm.core_traits} onChange={v => setCharForm(f => ({ ...f, core_traits: v }))} placeholder="坚毅，重情义，偏执" /></FormField>
             <FormField label="性格缺陷" hint="逗号分隔"><FormInput value={charForm.flaws} onChange={v => setCharForm(f => ({ ...f, flaws: v }))} placeholder="过于执着，不善表达" /></FormField>
-            <div className="grid grid-cols-2 gap-3">
+            <div className={cn("grid gap-3", isMobile ? "grid-cols-1" : "grid-cols-2")}>
                 <FormField label="恐惧"><FormInput value={charForm.fears} onChange={v => setCharForm(f => ({ ...f, fears: v }))} placeholder="失去重要的人" /></FormField>
                 <FormField label="渴望"><FormInput value={charForm.desires} onChange={v => setCharForm(f => ({ ...f, desires: v }))} placeholder="为师门报仇" /></FormField>
             </div>
@@ -705,7 +708,7 @@ export function KnowledgeBase() {
             <FormField label="说话习惯"><FormInput value={charForm.speech_habits} onChange={v => setCharForm(f => ({ ...f, speech_habits: v }))} placeholder="思考时会摸剑柄" /></FormField>
 
             <SectionHeader title="人物弧光" />
-            <div className="grid grid-cols-2 gap-3">
+            <div className={cn("grid gap-3", isMobile ? "grid-cols-1" : "grid-cols-2")}>
                 <FormField label="起始状态"><FormInput value={charForm.arc_starting} onChange={v => setCharForm(f => ({ ...f, arc_starting: v }))} placeholder="满怀仇恨的少年" /></FormField>
                 <FormField label="弧光类型">
                     <FormSelect value={charForm.arc_type} onChange={v => setCharForm(f => ({ ...f, arc_type: v }))} options={[
@@ -732,7 +735,7 @@ export function KnowledgeBase() {
             <FormField label="关系名称" hint="如不填则自动生成">
                 <FormInput value={relForm.name} onChange={v => setRelForm(f => ({ ...f, name: v }))} placeholder="李青云 × 苏雪晴" />
             </FormField>
-            <div className="grid grid-cols-2 gap-3">
+            <div className={cn("grid gap-3", isMobile ? "grid-cols-1" : "grid-cols-2")}>
                 <FormField label="角色A">
                     {allCharacters.length > 0 ? (
                         <select value={relForm.source_character} onChange={e => setRelForm(f => ({ ...f, source_character: e.target.value }))}
@@ -774,7 +777,7 @@ export function KnowledgeBase() {
         <div className="space-y-3">
             <FormField label="伏笔名称"><FormInput value={plotForm.name} onChange={v => setPlotForm(f => ({ ...f, name: v }))} placeholder="师门灭亡真相" /></FormField>
             <FormField label="描述"><FormTextarea value={plotForm.description} onChange={v => setPlotForm(f => ({ ...f, description: v }))} placeholder="贯穿全书的核心悬念线" /></FormField>
-            <div className="grid grid-cols-3 gap-3">
+            <div className={cn("grid gap-3", isMobile ? "grid-cols-1" : "grid-cols-3")}>
                 <FormField label="类型">
                     <FormSelect value={plotForm.thread_type} onChange={v => setPlotForm(f => ({ ...f, thread_type: v }))} options={[
                         { value: 'mystery', label: '悬疑' }, { value: 'romance', label: '感情' },
@@ -795,7 +798,7 @@ export function KnowledgeBase() {
                     ]} />
                 </FormField>
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className={cn("grid gap-3", isMobile ? "grid-cols-1" : "grid-cols-2")}>
                 <FormField label="埋设位置"><FormInput value={plotForm.planted_at} onChange={v => setPlotForm(f => ({ ...f, planted_at: v }))} placeholder="第一卷第1章" /></FormField>
                 <FormField label="预期揭示"><FormInput value={plotForm.expected_resolution} onChange={v => setPlotForm(f => ({ ...f, expected_resolution: v }))} placeholder="第三卷" /></FormField>
             </div>
@@ -901,32 +904,35 @@ export function KnowledgeBase() {
     };
 
     return (
-        <div className="flex flex-col h-full w-full max-w-6xl mx-auto py-4 min-h-0">
+        <div className={cn("flex flex-col h-full w-full max-w-6xl mx-auto min-h-0", isMobile ? "py-2" : "py-4")}>
             {/* 顶栏 */}
-            <div className="flex justify-between items-end mb-8 flex-shrink-0">
+            <div className={cn("flex flex-shrink-0 gap-4", isMobile ? "flex-col mb-4" : "justify-between items-end mb-8")}>
                 <div>
-                    <h2 className="text-3xl font-bold mb-2">知识图谱</h2>
-                    <p className="text-muted-foreground">管理小说的世界观模型：人物、地点、伏笔与时间线。</p>
+                    <h2 className={cn("font-bold mb-2", isMobile ? "text-2xl" : "text-3xl")}>知识图谱</h2>
+                    <p className={cn("text-muted-foreground", isMobile && "text-sm")}>管理小说的世界观模型：人物、地点、伏笔与时间线。</p>
                 </div>
-                <div className="flex gap-3">
+                <div className={isMobile ? "grid grid-cols-2 gap-3" : "flex gap-3"}>
                     <button
                         onClick={handleDeduplicate}
                         disabled={isDeduplicating}
-                        className="flex items-center px-4 py-2 bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-lg hover:bg-rose-500/20 transition-colors border border-rose-500/20 disabled:opacity-50"
+                        className={cn(
+                            "flex items-center justify-center px-4 py-2 bg-rose-500/10 text-rose-600 dark:text-rose-400 rounded-lg hover:bg-rose-500/20 transition-colors border border-rose-500/20 disabled:opacity-50",
+                            isMobile && "col-span-2 text-sm"
+                        )}
                     >
                         {isDeduplicating ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <RefreshCw className="w-4 h-4 mr-2" />}
                         {isDeduplicating ? '清理中...' : '清理重复条目'}
                     </button>
                     <button
                         onClick={openRefineModal}
-                        className="flex items-center px-4 py-2 bg-amber-500/10 text-amber-600 dark:text-amber-400 rounded-lg hover:bg-amber-500/20 transition-colors border border-amber-500/20"
+                        className="flex items-center justify-center px-4 py-2 bg-amber-500/10 text-amber-600 dark:text-amber-400 rounded-lg hover:bg-amber-500/20 transition-colors border border-amber-500/20 text-sm"
                     >
                         <Sparkles className="w-4 h-4 mr-2" />
                         AI 智能精炼
                     </button>
                     <button
                         onClick={openAddModal}
-                        className="flex items-center px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors shadow-md shadow-primary/20"
+                        className="flex items-center justify-center px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors shadow-md shadow-primary/20 text-sm"
                     >
                         <Plus className="w-4 h-4 mr-2" />
                         新增词条
@@ -935,7 +941,7 @@ export function KnowledgeBase() {
             </div>
 
             {/* Tab 切换 */}
-            <div className="flex space-x-1 mb-6 border-b border-border/50 pb-px overflow-x-auto no-scrollbar flex-shrink-0">
+            <div className={cn("flex space-x-1 border-b border-border/50 pb-px overflow-x-auto no-scrollbar flex-shrink-0", isMobile ? "mb-4" : "mb-6")}>
                 {categories.map((cat) => {
                     const Icon = cat.icon;
                     const isActive = activeTab === cat.id;
@@ -943,7 +949,11 @@ export function KnowledgeBase() {
                         <button
                             key={cat.id}
                             onClick={() => setActiveTab(cat.id)}
-                            className={`relative px-4 py-3 flex items-center transition-colors whitespace-nowrap ${isActive ? 'text-foreground font-medium' : 'text-muted-foreground hover:text-foreground/80'}`}
+                            className={cn(
+                                "relative flex items-center transition-colors whitespace-nowrap",
+                                isMobile ? "px-3 py-2.5" : "px-4 py-3",
+                                isActive ? 'text-foreground font-medium' : 'text-muted-foreground hover:text-foreground/80'
+                            )}
                         >
                             <Icon className={`w-4 h-4 mr-1.5 ${cat.color} ${isActive ? 'opacity-100' : 'opacity-60'}`} />
                             <span className="text-sm">{cat.label}</span>
@@ -961,8 +971,8 @@ export function KnowledgeBase() {
             </div>
 
             {/* 搜索框 */}
-            <div className="flex items-center mb-6 flex-shrink-0">
-                <div className="relative w-full max-w-md">
+            <div className={cn("flex items-center flex-shrink-0", isMobile ? "mb-4" : "mb-6")}>
+                <div className={cn("relative w-full", !isMobile && "max-w-md")}>
                     <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
                     <input
                         type="text"
@@ -975,13 +985,13 @@ export function KnowledgeBase() {
             </div>
 
             {/* 卡片列表 */}
-            <div className="flex-1 min-h-0 overflow-y-auto pb-8 no-scrollbar">
+            <div className={cn("flex-1 min-h-0 overflow-y-auto no-scrollbar", isMobile ? "pb-3" : "pb-8")}>
             {loading ? (
                 <div className="flex items-center justify-center py-20">
                     <Loader2 className="w-8 h-8 animate-spin text-primary" />
                 </div>
             ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                <div className={cn("grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3", isMobile ? "gap-3" : "gap-6")}>
                     <AnimatePresence mode="popLayout">
                         {entries.map((item, idx) => {
                             const meta = getCardMeta(item);
@@ -994,7 +1004,7 @@ export function KnowledgeBase() {
                                     exit={{ opacity: 0, scale: 0.9 }}
                                     transition={{ delay: idx * 0.03 }}
                                     whileHover={{ y: -5, scale: 1.02 }}
-                                    className="p-6 rounded-2xl glass-panel group cursor-pointer"
+                                    className={cn("rounded-2xl glass-panel group cursor-pointer", isMobile ? "p-4" : "p-6")}
                                     onClick={() => openEditModal(item)}
                                 >
                                     <div className="flex justify-between items-start mb-3">
@@ -1018,7 +1028,10 @@ export function KnowledgeBase() {
                                     <p className="text-muted-foreground text-sm line-clamp-3 leading-relaxed">
                                         {item.description || '暂无描述'}
                                     </p>
-                                    <div className="mt-6 pt-4 border-t border-border/50 flex justify-between items-center opacity-0 group-hover:opacity-100 transition-opacity">
+                                    <div className={cn(
+                                        "mt-6 pt-4 border-t border-border/50 flex justify-between items-center transition-opacity",
+                                        isMobile ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                                    )}>
                                         <span className="text-xs text-muted-foreground">
                                             {item.last_updated ? `更新: ${item.last_updated}` : ''}
                                         </span>
@@ -1048,7 +1061,10 @@ export function KnowledgeBase() {
                         animate={{ opacity: 1 }}
                         transition={{ delay: entries.length * 0.03 }}
                         onClick={openAddModal}
-                        className="p-6 rounded-2xl border-2 border-dashed border-border/50 flex flex-col items-center justify-center text-muted-foreground hover:bg-muted/30 hover:border-primary/50 cursor-pointer transition-colors min-h-[160px]"
+                        className={cn(
+                            "rounded-2xl border-2 border-dashed border-border/50 flex flex-col items-center justify-center text-muted-foreground hover:bg-muted/30 hover:border-primary/50 cursor-pointer transition-colors",
+                            isMobile ? "p-4 min-h-[120px]" : "p-6 min-h-[160px]"
+                        )}
                     >
                         <Plus className="w-8 h-8 mb-2 opacity-50" />
                         <span>点击快速创建新设定</span>
@@ -1061,14 +1077,21 @@ export function KnowledgeBase() {
             <AnimatePresence>
                 {showModal && (
                     <motion.div
-                        className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm"
+                        className={cn(
+                            "fixed inset-0 z-50 flex bg-black/40 backdrop-blur-sm",
+                            isMobile ? "items-end justify-center p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]" : "items-center justify-center"
+                        )}
                         initial={{ opacity: 0 }}
                         animate={{ opacity: 1 }}
                         exit={{ opacity: 0 }}
                         onClick={() => setShowModal(false)}
                     >
                         <motion.div
-                            className={`bg-background border border-border rounded-2xl shadow-2xl w-full ${isStructuredCategory ? 'max-w-2xl' : 'max-w-lg'} p-6 mx-4 max-h-[90vh] overflow-hidden flex flex-col`}
+                            className={cn(
+                                "bg-background border border-border rounded-2xl shadow-2xl w-full overflow-hidden flex flex-col",
+                                isStructuredCategory ? 'max-w-2xl' : 'max-w-lg',
+                                isMobile ? "p-4 max-h-[88vh]" : "p-6 mx-4 max-h-[90vh]"
+                            )}
                             initial={{ scale: 0.9, opacity: 0 }}
                             animate={{ scale: 1, opacity: 1 }}
                             exit={{ scale: 0.9, opacity: 0 }}
@@ -1089,17 +1112,17 @@ export function KnowledgeBase() {
                                 {!isStructuredCategory && renderGenericFormFields()}
                             </div>
 
-                            <div className="flex justify-end gap-3 mt-4 pt-4 border-t border-border/50 shrink-0">
+                            <div className={cn("flex gap-3 mt-4 pt-4 border-t border-border/50 shrink-0", isMobile ? "justify-stretch" : "justify-end")}>
                                 <button
                                     onClick={() => setShowModal(false)}
-                                    className="px-4 py-2 rounded-lg border border-border hover:bg-muted transition-colors"
+                                    className={cn("px-4 py-2 rounded-lg border border-border hover:bg-muted transition-colors", isMobile && "flex-1")}
                                 >
                                     取消
                                 </button>
                                 <button
                                     onClick={handleSubmit}
                                     disabled={saving}
-                                    className="px-4 py-2 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition-colors disabled:opacity-50 flex items-center gap-2"
+                                    className={cn("px-4 py-2 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition-colors disabled:opacity-50 flex items-center justify-center gap-2", isMobile && "flex-1")}
                                 >
                                     {saving && <Loader2 className="w-4 h-4 animate-spin" />}
                                     {editingEntry ? '保存更改' : '创建词条'}
@@ -1128,10 +1151,13 @@ export function KnowledgeBase() {
                             initial={{ opacity: 0, scale: 0.95, y: 20 }}
                             animate={{ opacity: 1, scale: 1, y: 0 }}
                             exit={{ opacity: 0, scale: 0.95, y: 20 }}
-                            className="relative w-full max-w-md bg-card border border-border/50 rounded-2xl shadow-2xl overflow-hidden"
+                            className={cn(
+                                "relative w-full max-w-md bg-card border border-border/50 rounded-2xl shadow-2xl overflow-hidden",
+                                isMobile && "max-h-[88vh]"
+                            )}
                             onClick={e => e.stopPropagation()}
                         >
-                            <div className="p-6 border-b border-border/50 flex justify-between items-center bg-muted/30">
+                            <div className={cn("border-b border-border/50 flex justify-between items-center bg-muted/30", isMobile ? "p-4" : "p-6")}>
                                 <h3 className="text-xl font-bold flex items-center">
                                     <Sparkles className="w-5 h-5 mr-2 text-amber-500" />
                                     AI 智能精炼
@@ -1143,7 +1169,7 @@ export function KnowledgeBase() {
                                 )}
                             </div>
 
-                            <div className="p-6 space-y-4">
+                            <div className={cn("space-y-4 overflow-y-auto custom-scrollbar", isMobile ? "p-4 max-h-[70vh]" : "p-6")}>
                                 <p className="text-sm text-muted-foreground leading-relaxed">
                                     AI 将深度分析您勾选的大纲卷次，智能提取角色、势力、物品、地点、人物关系、伏笔和时间线等实体，并自动补全设定。
                                 </p>
@@ -1185,11 +1211,14 @@ export function KnowledgeBase() {
                                     </div>
                                 )}
 
-                                <div className="flex justify-end pt-5 mt-2">
+                                <div className={cn("flex pt-5 mt-2", isMobile ? "justify-stretch" : "justify-end")}>
                                     <button
                                         onClick={handleRefine}
                                         disabled={isRefining || selectedVolIds.length === 0}
-                                        className="px-6 py-2.5 bg-gradient-to-r from-amber-500 to-orange-500 text-white rounded-xl hover:shadow-lg hover:shadow-amber-500/25 transition-all font-bold text-sm disabled:opacity-50 disabled:cursor-not-allowed flex items-center"
+                                        className={cn(
+                                            "px-6 py-2.5 bg-gradient-to-r from-amber-500 to-orange-500 text-white rounded-xl hover:shadow-lg hover:shadow-amber-500/25 transition-all font-bold text-sm disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center",
+                                            isMobile && "w-full"
+                                        )}
                                     >
                                         {isRefining ? '精炼中...' : '开始精炼'}
                                     </button>

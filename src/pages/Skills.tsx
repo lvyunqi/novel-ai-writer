@@ -10,6 +10,8 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
+import { isMobilePlatform } from '../lib/platform';
+import { cn } from '../lib/utils';
 import {
     listSkills, getSkill, createSkill, deleteSkill,
     importNovelToSkill, startSkillAnalysis, getAnalysisProgress, cancelSkillAnalysis,
@@ -55,6 +57,7 @@ type SkillView = 'list' | 'detail' | 'import' | 'analysis';
 
 export function Skills() {
     const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmMaxTokens } = useAppStore();
+    const isMobile = isMobilePlatform();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const effectiveModel = llmModel || fallbackModel;
@@ -399,21 +402,24 @@ export function Skills() {
     const renderListView = () => (
         <div className="h-full flex flex-col">
             {/* Header */}
-            <div className="flex items-center justify-between p-6 pb-4">
+            <div className={cn("flex gap-4", isMobile ? "flex-col p-3 pb-3" : "items-center justify-between p-6 pb-4")}>
                 <div>
-                    <h1 className="text-2xl font-bold">写作技能</h1>
+                    <h1 className={cn("font-bold", isMobile ? "text-xl" : "text-2xl")}>写作技能</h1>
                     <p className="text-sm text-muted-foreground mt-1">导入优秀小说 → AI分析写作风格 → 生成可复用的写作技巧</p>
                 </div>
                 <button
                     onClick={() => setShowCreateDialog(true)}
-                    className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
+                    className={cn(
+                        "flex items-center justify-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors",
+                        isMobile && "w-full"
+                    )}
                 >
                     <Plus className="w-4 h-4" /> 创建技能
                 </button>
             </div>
 
             {/* Search */}
-            <div className="px-6 pb-4">
+            <div className={cn(isMobile ? "px-3 pb-3" : "px-6 pb-4")}>
                 <div className="relative">
                     <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
                     <input
@@ -427,7 +433,7 @@ export function Skills() {
             </div>
 
             {/* Grid */}
-            <div className="flex-1 overflow-y-auto px-6 pb-6">
+            <div className={cn("flex-1 overflow-y-auto", isMobile ? "px-3 pb-3" : "px-6 pb-6")}>
                 {loading ? (
                     <div className="flex items-center justify-center h-40">
                         <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
@@ -438,13 +444,16 @@ export function Skills() {
                         <p>暂无技能，点击"创建技能"开始</p>
                     </div>
                 ) : (
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                    <div className={cn("grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3", isMobile ? "gap-3" : "gap-4")}>
                         {filteredSkills.map(skill => (
                             <motion.div
                                 key={skill.id}
                                 initial={{ opacity: 0, y: 10 }}
                                 animate={{ opacity: 1, y: 0 }}
-                                className="glass-panel border border-border/50 rounded-xl p-5 cursor-pointer hover:border-primary/30 transition-all group"
+                                className={cn(
+                                    "glass-panel border border-border/50 rounded-xl cursor-pointer hover:border-primary/30 transition-all group",
+                                    isMobile ? "p-4" : "p-5"
+                                )}
                                 onClick={() => {
                                     loadSkillDetail(skill.id);
                                     setView('detail');
@@ -499,12 +508,18 @@ export function Skills() {
                 {showCreateDialog && (
                     <motion.div
                         initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-                        className="fixed inset-0 bg-black/50 flex items-center justify-center z-50"
+                        className={cn(
+                            "fixed inset-0 bg-black/50 flex z-50",
+                            isMobile ? "items-end justify-center p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]" : "items-center justify-center"
+                        )}
                         onClick={() => setShowCreateDialog(false)}
                     >
                         <motion.div
                             initial={{ scale: 0.95, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.95, opacity: 0 }}
-                            className="glass-panel border border-border/50 rounded-2xl p-6 w-full max-w-md"
+                            className={cn(
+                                "glass-panel border border-border/50 rounded-2xl w-full max-w-md",
+                                isMobile ? "p-4 max-h-[88vh] overflow-y-auto" : "p-6"
+                            )}
                             onClick={e => e.stopPropagation()}
                         >
                             <h2 className="text-lg font-semibold mb-4">创建新技能</h2>
@@ -535,9 +550,9 @@ export function Skills() {
                                     />
                                 </div>
                             </div>
-                            <div className="flex justify-end gap-3 mt-6">
-                                <button onClick={() => setShowCreateDialog(false)} className="px-4 py-2 text-sm text-muted-foreground hover:text-foreground transition-colors">取消</button>
-                                <button onClick={handleCreate} disabled={!newName.trim()} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90 transition-colors disabled:opacity-50">创建</button>
+                            <div className={cn("flex gap-3 mt-6", isMobile ? "justify-stretch" : "justify-end")}>
+                                <button onClick={() => setShowCreateDialog(false)} className={cn("px-4 py-2 text-sm text-muted-foreground hover:text-foreground transition-colors", isMobile && "flex-1")}>取消</button>
+                                <button onClick={handleCreate} disabled={!newName.trim()} className={cn("px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90 transition-colors disabled:opacity-50", isMobile && "flex-1")}>创建</button>
                             </div>
                         </motion.div>
                     </motion.div>
@@ -559,27 +574,30 @@ export function Skills() {
         return (
             <div className="h-full flex flex-col">
                 {/* Header */}
-                <div className="flex items-center gap-3 p-6 pb-4 border-b border-border/30">
+                <div className={cn("flex gap-3 border-b border-border/30", isMobile ? "flex-wrap items-start p-3 pb-3" : "items-center p-6 pb-4")}>
                     <button
                         onClick={() => { setView('list'); setSelectedSkillId(null); setSelectedSkill(null); }}
                         className="p-1.5 hover:bg-muted/50 rounded-lg transition-colors"
                     >
                         <ChevronLeft className="w-5 h-5" />
                     </button>
-                    <div className="flex-1">
-                        <div className="flex items-center gap-3">
-                            <h1 className="text-xl font-bold">{selectedSkill.name}</h1>
+                    <div className="flex-1 min-w-0">
+                        <div className={cn("flex gap-3", isMobile ? "items-start flex-wrap" : "items-center")}>
+                            <h1 className="text-xl font-bold truncate">{selectedSkill.name}</h1>
                             <StatusBadge status={selectedSkill.status} />
                         </div>
                         <p className="text-sm text-muted-foreground mt-0.5">{selectedSkill.description}</p>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className={cn("flex items-center gap-2", isMobile && "w-full")}>
                         <button
                             onClick={() => {
                                 setImportStep(0); setImportFilePath(''); setImportTitle(''); setImportAuthor(''); setImportResult(null);
                                 setView('import');
                             }}
-                            className="flex items-center gap-1.5 px-3 py-1.5 text-sm bg-primary/10 text-primary rounded-lg hover:bg-primary/20 transition-colors"
+                            className={cn(
+                                "flex items-center justify-center gap-1.5 px-3 py-1.5 text-sm bg-primary/10 text-primary rounded-lg hover:bg-primary/20 transition-colors",
+                                isMobile && "flex-1"
+                            )}
                         >
                             <Upload className="w-4 h-4" /> 导入小说
                         </button>
@@ -592,15 +610,18 @@ export function Skills() {
                     </div>
                 </div>
 
-                <div className="flex-1 overflow-y-auto p-6">
+                <div className={cn("flex-1 overflow-y-auto", isMobile ? "p-3" : "p-6")}>
                     {/* Source novels */}
                     {selectedSkill.source_novels.length > 0 && (
                         <div className="mb-6">
                             <h3 className="text-sm font-medium text-muted-foreground mb-3">来源小说</h3>
                             <div className="space-y-2">
                                 {selectedSkill.source_novels.map(novel => (
-                                    <div key={novel.id} className="flex items-center justify-between glass-panel border border-border/30 rounded-lg px-4 py-3">
-                                        <div>
+                                    <div key={novel.id} className={cn(
+                                        "flex gap-3 glass-panel border border-border/30 rounded-lg px-4 py-3",
+                                        isMobile ? "flex-col items-stretch" : "items-center justify-between"
+                                    )}>
+                                        <div className="min-w-0">
                                             <span className="font-medium">{novel.title}</span>
                                             <span className="text-sm text-muted-foreground ml-2">{novel.author}</span>
                                             <span className="text-xs text-muted-foreground ml-2">({novel.total_chapters} 章)</span>
@@ -621,11 +642,11 @@ export function Skills() {
                     {Object.keys(selectedSkill.capability_scores).length > 0 && (
                         <div className="mb-6">
                             <h3 className="text-sm font-medium text-muted-foreground mb-3">能力图谱</h3>
-                            <div className="grid grid-cols-2 gap-3">
+                            <div className={cn("grid gap-3", isMobile ? "grid-cols-1" : "grid-cols-2")}>
                                 {DIMENSIONS.map(dim => {
                                     const score = selectedSkill.capability_scores[dim.id] || 0;
                                     return (
-                                        <div key={dim.id} className="flex items-center gap-3">
+                                        <div key={dim.id} className="flex items-center gap-3 min-w-0">
                                             <span className={`text-xs w-20 ${dim.color}`}>{dim.name}</span>
                                             <div className="flex-1 h-2 bg-muted/30 rounded-full overflow-hidden">
                                                 <motion.div
@@ -645,7 +666,7 @@ export function Skills() {
 
                     {/* KB Browser */}
                     <div>
-                        <div className="flex items-center justify-between gap-3 mb-3">
+                        <div className={cn("flex gap-3 mb-3", isMobile ? "flex-col" : "items-center justify-between")}>
                             <h3 className="text-sm font-medium text-muted-foreground">
                                 技巧知识库 ({filteredEntries.length}/{kbEntries.length} 条)
                             </h3>
@@ -660,10 +681,10 @@ export function Skills() {
                         </div>
                         {generatedIndexes.length > 0 && (
                             <div className="mb-4 space-y-2">
-                                <div className="flex items-center justify-between">
+                                <div className={cn("flex gap-2", isMobile ? "flex-col" : "items-center justify-between")}>
                                     <span className="text-xs text-muted-foreground">执行索引</span>
                                     {selectedIndex && (
-                                        <span className="text-xs text-primary truncate max-w-[50%]">
+                                        <span className={cn("text-xs text-primary truncate", !isMobile && "max-w-[50%]")}>
                                             当前：{selectedIndex.name}
                                         </span>
                                     )}
@@ -725,11 +746,11 @@ export function Skills() {
                                         className="flex items-center justify-between px-4 py-3 cursor-pointer hover:bg-muted/30 transition-colors"
                                         onClick={() => setExpandedEntryId(expandedEntryId === entry.id ? null : entry.id)}
                                     >
-                                        <div className="flex items-center gap-3 flex-1 min-w-0">
+                                        <div className={cn("flex flex-1 min-w-0", isMobile ? "flex-col items-start gap-2" : "items-center gap-3")}>
                                             <span className={`text-xs px-2 py-0.5 rounded ${DIMENSIONS.find(d => d.id === entry.category)?.color || ''} bg-current/10`}>
                                                 {dimNameMap[entry.category] || entry.category}
                                             </span>
-                                            <span className="font-medium text-sm truncate">{entry.name}</span>
+                                            <span className="font-medium text-sm truncate max-w-full">{entry.name}</span>
                                             <div className="flex items-center gap-1">
                                                 {[1,2,3,4,5].map(i => (
                                                     <div key={i} className={`w-1.5 h-1.5 rounded-full ${i <= Math.round(entry.quality_score * 5) ? 'bg-primary' : 'bg-muted/30'}`} />
@@ -827,7 +848,7 @@ export function Skills() {
 
         return (
         <div className="h-full flex flex-col">
-            <div className="flex items-center gap-3 p-6 pb-4 border-b border-border/30">
+            <div className={cn("flex gap-3 border-b border-border/30", isMobile ? "items-start flex-wrap p-3 pb-3" : "items-center p-6 pb-4")}>
                 <button
                     onClick={() => { if (importStep > 0) setImportStep(importStep - 1); else setView('detail'); }}
                     className="p-1.5 hover:bg-muted/50 rounded-lg transition-colors"
@@ -837,7 +858,7 @@ export function Skills() {
                 <h1 className="text-xl font-bold">导入小说</h1>
                 <div className="flex-1" />
                 {/* Step indicator */}
-                <div className="flex items-center gap-2">
+                <div className={cn("flex items-center gap-2", isMobile && "w-full overflow-x-auto no-scrollbar pb-1")}>
                     {['选择文件', '预览解析', '配置分析'].map((label, i) => (
                         <div key={i} className="flex items-center gap-1">
                             <div className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-medium ${i <= importStep ? 'bg-primary text-primary-foreground' : 'bg-muted/50 text-muted-foreground'}`}>
@@ -850,19 +871,19 @@ export function Skills() {
                 </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-6">
+            <div className={cn("flex-1 overflow-y-auto", isMobile ? "p-3" : "p-6")}>
                 {/* Step 0: File selection */}
                 {importStep === 0 && (
                     <div className="max-w-lg mx-auto space-y-6">
                         <div>
                             <label className="text-sm text-muted-foreground mb-2 block">选择小说文件 (.txt)</label>
-                            <div className="flex gap-2">
+                            <div className={cn("flex gap-2", isMobile && "flex-col")}>
                                 <input
                                     type="text" value={importFilePath} readOnly
                                     placeholder="点击右侧按钮选择文件..."
                                     className="flex-1 px-3 py-2 bg-muted/50 border border-border/50 rounded-lg text-sm"
                                 />
-                                <button onClick={handleSelectFile} className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90">
+                                <button onClick={handleSelectFile} className={cn("px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90", isMobile && "w-full")}>
                                     浏览...
                                 </button>
                             </div>
@@ -892,11 +913,11 @@ export function Skills() {
                             />
                             <p className="text-xs text-muted-foreground mt-1">留空将自动尝试多种格式（第X章/节/回/篇/卷/部/集/话、数字章节等）</p>
                         </div>
-                        <div className="flex justify-end">
+                        <div className={cn("flex", isMobile ? "justify-stretch" : "justify-end")}>
                             <button
                                 onClick={handlePreview}
                                 disabled={!importFilePath || previewing}
-                                className="flex items-center gap-2 px-6 py-2 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90 disabled:opacity-50 transition-colors"
+                                className={cn("flex items-center justify-center gap-2 px-6 py-2 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90 disabled:opacity-50 transition-colors", isMobile && "w-full")}
                             >
                                 {previewing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
                                 预览解析
@@ -911,7 +932,7 @@ export function Skills() {
                         {/* File info */}
                         <div className="glass-panel border border-border/30 rounded-lg p-4">
                             <h3 className="text-sm font-medium mb-2">文件信息</h3>
-                            <div className="grid grid-cols-2 gap-2 text-xs text-muted-foreground">
+                            <div className={cn("grid gap-2 text-xs text-muted-foreground", isMobile ? "grid-cols-1" : "grid-cols-2")}>
                                 <span>总字符数: <strong className="text-foreground">{(previewData.total_chars as number)?.toLocaleString()}</strong></span>
                                 <span>行数: <strong className="text-foreground">{(previewData.line_count as number)?.toLocaleString()}</strong></span>
                                 <span>换行格式: <strong className="text-foreground">{previewData.line_ending as string}</strong></span>
@@ -924,7 +945,10 @@ export function Skills() {
                             <h3 className="text-sm font-medium mb-3">各模式匹配结果</h3>
                             <div className="space-y-2 max-h-64 overflow-y-auto">
                                 {patternResults.map((p, i) => (
-                                    <div key={i} className={`flex items-center gap-3 px-3 py-2 rounded-lg text-xs ${p.matches > 0 ? 'bg-green-500/10 border border-green-500/20' : 'bg-muted/20'}`}>
+                                    <div key={i} className={cn(
+                                        `flex gap-3 px-3 py-2 rounded-lg text-xs ${p.matches > 0 ? 'bg-green-500/10 border border-green-500/20' : 'bg-muted/20'}`,
+                                        isMobile ? "flex-col" : "items-center"
+                                    )}>
                                         <span className="font-medium w-24 flex-shrink-0">{p.name}</span>
                                         <span className={`font-mono w-16 ${p.matches > 0 ? 'text-green-400 font-bold' : 'text-muted-foreground'}`}>
                                             {p.matches} 匹配
@@ -965,10 +989,10 @@ export function Skills() {
                                 </p>
                                 <div className="mt-3 max-h-44 overflow-y-auto space-y-1">
                                     {boundaryPreview.chapters.slice(0, 12).map(ch => (
-                                        <div key={ch.chapter_id} className="grid grid-cols-[3rem_1fr_4rem] gap-2 text-xs">
+                                        <div key={ch.chapter_id} className={cn("grid gap-2 text-xs", isMobile ? "grid-cols-[3rem_1fr]" : "grid-cols-[3rem_1fr_4rem]")}>
                                             <span className="font-mono text-muted-foreground">{ch.filename}</span>
                                             <span className="truncate text-foreground">{ch.title}</span>
-                                            <span className="text-right text-muted-foreground">{ch.char_count.toLocaleString()}</span>
+                                            <span className={cn("text-right text-muted-foreground", isMobile && "hidden")}>{ch.char_count.toLocaleString()}</span>
                                         </div>
                                     ))}
                                     {boundaryPreview.chapters.length > 12 && (
@@ -1004,7 +1028,7 @@ export function Skills() {
                             </div>
                         )}
 
-                        <div className="flex justify-between">
+                        <div className={cn("flex gap-3", isMobile ? "flex-col-reverse" : "justify-between")}>
                             <button
                                 onClick={() => setImportStep(0)}
                                 className="px-4 py-2 text-sm text-muted-foreground hover:text-foreground transition-colors"
@@ -1014,7 +1038,7 @@ export function Skills() {
                             <button
                                 onClick={handleImport}
                                 disabled={!importFilePath || !importTitle || importing}
-                                className="flex items-center gap-2 px-6 py-2 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90 disabled:opacity-50 transition-colors"
+                                className={cn("flex items-center justify-center gap-2 px-6 py-2 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90 disabled:opacity-50 transition-colors", isMobile && "w-full")}
                             >
                                 {importing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
                                 确认导入 ({previewData.auto_detected_chapters as number} 章)
@@ -1044,7 +1068,7 @@ export function Skills() {
 
                         <div>
                             <label className="text-sm text-muted-foreground mb-2 block">分析模式</label>
-                            <div className="grid grid-cols-2 gap-2">
+                            <div className={cn("grid gap-2", isMobile ? "grid-cols-1" : "grid-cols-2")}>
                                 {(['coherent_serial', 'fast_parallel'] as AnalysisMode[]).map(mode => (
                                     <button
                                         key={mode}
@@ -1110,7 +1134,7 @@ export function Skills() {
 
                         <div>
                             <label className="text-sm text-muted-foreground mb-2 block">分析维度</label>
-                            <div className="grid grid-cols-2 gap-2">
+                            <div className={cn("grid gap-2", isMobile ? "grid-cols-1" : "grid-cols-2")}>
                                 {DIMENSIONS.map(dim => (
                                     <label key={dim.id} className="flex items-center gap-2 text-sm cursor-pointer">
                                         <input
@@ -1182,11 +1206,11 @@ export function Skills() {
                             )}
                         </div>
 
-                        <div className="flex justify-end">
+                        <div className={cn("flex", isMobile ? "justify-stretch" : "justify-end")}>
                             <button
                                 onClick={handleStartAnalysis}
                                 disabled={importDimensions.length === 0}
-                                className="flex items-center gap-2 px-6 py-2 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90 disabled:opacity-50 transition-colors"
+                                className={cn("flex items-center justify-center gap-2 px-6 py-2 bg-primary text-primary-foreground rounded-lg text-sm hover:bg-primary/90 disabled:opacity-50 transition-colors", isMobile && "w-full")}
                             >
                                 <Play className="w-4 h-4" /> 开始分析
                             </button>
@@ -1208,7 +1232,7 @@ export function Skills() {
 
         return (
             <div className="h-full flex flex-col">
-                <div className="flex items-center gap-3 p-6 pb-4 border-b border-border/30">
+                <div className={cn("flex gap-3 border-b border-border/30", isMobile ? "items-start flex-wrap p-3 pb-3" : "items-center p-6 pb-4")}>
                     <button
                         onClick={() => {
                             setView('detail');
@@ -1240,7 +1264,7 @@ export function Skills() {
                     {isCancelled && <span className="text-sm text-muted-foreground">已取消</span>}
                 </div>
 
-                <div className="flex-1 overflow-y-auto p-6">
+                <div className={cn("flex-1 overflow-y-auto", isMobile ? "p-3" : "p-6")}>
                     <div className="max-w-2xl mx-auto space-y-6">
                         {/* Phase detail */}
                         {p?.phase_detail && (
@@ -1276,13 +1300,13 @@ export function Skills() {
                                                 'bg-muted'
                                             }`} />
                                             <div className="min-w-0 flex-1">
-                                                <div className="flex items-center gap-2">
+                                                <div className={cn("flex gap-2", isMobile ? "flex-wrap items-start" : "items-center")}>
                                                     <span className="font-medium text-foreground">{stage.name}</span>
                                                     <span className="text-muted-foreground">{stage.status}</span>
                                                     {stage.artifact_path && stage.status !== 'pending' && stage.status !== 'skipped' && (
                                                         <button
                                                             onClick={() => handlePreviewArtifact(stage)}
-                                                            className="ml-auto px-2 py-0.5 rounded text-primary hover:bg-primary/10 transition-colors"
+                                                            className={cn("px-2 py-0.5 rounded text-primary hover:bg-primary/10 transition-colors", !isMobile && "ml-auto")}
                                                         >
                                                             预览产物
                                                         </button>
@@ -1305,7 +1329,7 @@ export function Skills() {
                                         )}
                                         {artifactPreview && selectedArtifactStageId && (
                                             <div className="space-y-3">
-                                                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                                                <div className={cn("flex gap-2 text-xs text-muted-foreground", isMobile ? "items-start flex-wrap" : "items-center")}>
                                                     <FileText className="w-3 h-3" />
                                                     <span className="truncate">{artifactPreview.path}</span>
                                                     {artifactPreview.size_bytes !== undefined && (
@@ -1321,7 +1345,7 @@ export function Skills() {
                                                 {artifactPreview.kind === 'directory' && artifactPreview.files.length > 0 && (
                                                     <div className="max-h-36 overflow-y-auto space-y-1">
                                                         {artifactPreview.files.slice(0, 20).map(file => (
-                                                            <div key={file.path} className="grid grid-cols-[1fr_5rem] gap-2 text-xs">
+                                                            <div key={file.path} className={cn("grid gap-2 text-xs", isMobile ? "grid-cols-1" : "grid-cols-[1fr_5rem]")}>
                                                                 <span className="truncate text-foreground">{file.name}</span>
                                                                 <span className="text-right font-mono text-muted-foreground">{(file.size_bytes / 1024).toFixed(1)} KB</span>
                                                             </div>
@@ -1375,7 +1399,7 @@ export function Skills() {
                                         w.status === 'retrying' ? 'border-yellow-500/30' :
                                         'border-border/30'
                                     }`}>
-                                        <div className="flex items-center gap-3">
+                                        <div className={cn("flex gap-3", isMobile ? "flex-wrap items-start" : "items-center")}>
                                             <span className="text-xs font-mono text-muted-foreground w-16">Agent {w.id + 1}</span>
                                             {w.batch_range && <span className="text-xs font-medium text-foreground">{w.batch_range}</span>}
                                             {w.dimension && <span className="text-xs px-2 py-0.5 bg-primary/10 text-primary rounded">{w.dimension}</span>}
@@ -1426,7 +1450,7 @@ export function Skills() {
                         )}
 
                         {/* Stats */}
-                        <div className="flex gap-4">
+                        <div className={cn("flex gap-4", isMobile && "flex-col")}>
                             <div className="glass-panel border border-border/30 rounded-lg p-4 flex-1">
                                 <div className="text-2xl font-bold text-primary">{p?.discovered_techniques || 0}</div>
                                 <div className="text-xs text-muted-foreground">已发现技巧</div>
@@ -1440,11 +1464,11 @@ export function Skills() {
                         </div>
 
                         {/* Cancel / Back */}
-                        <div className="flex justify-center gap-3">
+                        <div className={cn("flex justify-center gap-3", isMobile && "flex-col")}>
                             {(isCancelled || isError) && (
                                 <button
                                     onClick={handleResumeAnalysis}
-                                    className="flex items-center gap-2 px-4 py-2 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
+                                    className={cn("flex items-center justify-center gap-2 px-4 py-2 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors", isMobile && "w-full")}
                                 >
                                     <RefreshCw className="w-4 h-4" /> 继续分析（使用阶段缓存）
                                 </button>
@@ -1452,7 +1476,7 @@ export function Skills() {
                             {!isDone && !isCancelled && !isError && (
                                 <button
                                     onClick={handleCancelAnalysis}
-                                    className="flex items-center gap-2 px-4 py-2 text-sm text-red-400 hover:bg-red-500/10 rounded-lg transition-colors"
+                                    className={cn("flex items-center justify-center gap-2 px-4 py-2 text-sm text-red-400 hover:bg-red-500/10 rounded-lg transition-colors", isMobile && "w-full")}
                                 >
                                     <Square className="w-4 h-4" /> 取消分析
                                 </button>
@@ -1463,7 +1487,7 @@ export function Skills() {
                                         setView('detail');
                                         if (selectedSkillId) loadSkillDetail(selectedSkillId);
                                     }}
-                                    className="flex items-center gap-2 px-4 py-2 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
+                                    className={cn("flex items-center justify-center gap-2 px-4 py-2 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors", isMobile && "w-full")}
                                 >
                                     查看结果
                                 </button>
@@ -1476,7 +1500,7 @@ export function Skills() {
     };
 
     return (
-        <div className="h-full">
+        <div className={cn("h-full", isMobile && "overflow-hidden")}>
             {view === 'list' && renderListView()}
             {view === 'detail' && renderDetailView()}
             {view === 'import' && renderImportView()}
