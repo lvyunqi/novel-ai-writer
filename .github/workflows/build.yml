@@ -144,12 +144,61 @@ jobs:
       - name: Build signed Android debug APK for direct install
         run: npx tauri android build --ci --debug --apk --target aarch64
 
+      - name: Self-sign Android release APKs
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PASSWORD="${ANDROID_KEYSTORE_PASSWORD:-zhimeng-ci-pass}"
+          KEY_ALIAS="${ANDROID_KEY_ALIAS:-zhimeng-ci}"
+          KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+          KEYSTORE_PATH="android-signing/release.p12"
+          SIGNED_DIR="src-tauri/gen/android/app/build/outputs/apk/signed"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+
+          mkdir -p android-signing "$SIGNED_DIR"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+          else
+            keytool -genkeypair \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype PKCS12 \
+              -storepass "$KEYSTORE_PASSWORD" \
+              -alias "$KEY_ALIAS" \
+              -keypass "$KEY_PASSWORD" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=ZhiMeng CI,O=ZhiMeng,C=CN"
+          fi
+
+          while IFS= read -r apk; do
+            base="$(basename "$apk" .apk)"
+            signed="$SIGNED_DIR/${base%-unsigned}-signed.apk"
+            aligned="android-signing/${base}-aligned.apk"
+            "$BUILD_TOOLS/zipalign" -p -f 4 "$apk" "$aligned"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$KEYSTORE_PATH" \
+              --ks-pass "pass:$KEYSTORE_PASSWORD" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --key-pass "pass:$KEY_PASSWORD" \
+              --out "$signed" \
+              "$aligned"
+            "$BUILD_TOOLS/apksigner" verify --verbose "$signed"
+          done < <(find src-tauri/gen/android/app/build/outputs -type f -name "*release-unsigned.apk")
+
+          test "$(find "$SIGNED_DIR" -type f -name "*release-signed.apk" | wc -l)" -gt 0
+
       - name: Collect Android release files
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p android-release
-          find src-tauri/gen/android/app/build/outputs -type f \( -name "*.apk" -o -name "*.aab" \) -print -exec cp {} android-release/ \;
+          find src-tauri/gen/android/app/build/outputs -type f \( -name "*release-signed.apk" -o -name "*debug*.apk" -o -name "*.aab" \) -print -exec cp {} android-release/ \;
           echo "Collected Android files:"
           ls -lah android-release
           test "$(find android-release -type f \( -name "*.apk" -o -name "*.aab" \) | wc -l)" -gt 0
