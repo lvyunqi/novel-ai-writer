@@ -1,8 +1,8 @@
 import { useState, useEffect } from 'react';
 import { useAppStore } from '../store';
 import { motion } from 'framer-motion';
-import { FolderOpen, FileText, Plus, Database, Settings, Search, Download, Clock, BookOpen, Layers, Hash } from 'lucide-react';
-import { loadProject, exportProjectToTxt, listMobileProjects, type MobileProjectEntry } from '../lib/api';
+import { FolderOpen, FileText, Plus, Database, Settings, Search, Download, Clock, BookOpen, Layers, Hash, Upload } from 'lucide-react';
+import { loadProject, exportProjectToTxt, listMobileProjects, exportMobileProjectBackup, importMobileProjectBackup, type MobileProjectEntry } from '../lib/api';
 import { open, save, message } from '@tauri-apps/plugin-dialog';
 import { invoke } from '@tauri-apps/api/core';
 import { ProjectWizard } from './ProjectWizard';
@@ -27,6 +27,7 @@ export function ProjectManagement() {
     const [isWizardOpen, setIsWizardOpen] = useState(false);
     const [projectMeta, setProjectMeta] = useState<ProjectMeta | null>(null);
     const [mobileProjects, setMobileProjects] = useState<MobileProjectEntry[]>([]);
+    const [mobileBackupBusy, setMobileBackupBusy] = useState(false);
 
     // 加载项目元信息
     useEffect(() => {
@@ -110,6 +111,47 @@ export function ProjectManagement() {
             await message(`异常: ${e.message}`, { title: '导出异常', kind: 'error' });
         } finally {
             setLoading(false);
+        }
+    };
+
+    const refreshMobileProjects = async () => {
+        setMobileProjects(await listMobileProjects());
+    };
+
+    const handleExportMobileBackup = async () => {
+        if (!projectPath) return;
+        setMobileBackupBusy(true);
+        try {
+            const result = await exportMobileProjectBackup(projectPath);
+            if (result?.path) {
+                await message(`备份已生成：${result.path}`, { title: '备份成功', kind: 'info' });
+            }
+        } catch (e: any) {
+            await message(`备份失败: ${e.message || e}`, { title: '备份错误', kind: 'error' });
+        } finally {
+            setMobileBackupBusy(false);
+        }
+    };
+
+    const handleImportMobileBackup = async () => {
+        setMobileBackupBusy(true);
+        try {
+            const selected = await open({
+                multiple: false,
+                filters: [{ name: 'Project Backup', extensions: ['zip'] }],
+            });
+            if (!selected || typeof selected !== 'string') return;
+
+            const result = await importMobileProjectBackup(selected);
+            if (result?.path) {
+                await refreshMobileProjects();
+                await handleLoadProject(result.path);
+                await message(`已导入：${result.title || result.name}`, { title: '导入成功', kind: 'info' });
+            }
+        } catch (e: any) {
+            await message(`导入失败: ${e.message || e}`, { title: '导入错误', kind: 'error' });
+        } finally {
+            setMobileBackupBusy(false);
         }
     };
 
@@ -198,6 +240,16 @@ export function ProjectManagement() {
                                         导出 TXT
                                     </button>
                                 )}
+                                {isMobile && (
+                                    <button
+                                        onClick={handleExportMobileBackup}
+                                        disabled={mobileBackupBusy}
+                                        className="px-6 py-2.5 bg-accent/20 text-accent-foreground border border-accent/30 rounded-xl text-sm font-medium hover:bg-accent/30 transition-all flex items-center justify-center disabled:opacity-60"
+                                    >
+                                        <Download className="w-4 h-4 mr-2" />
+                                        {mobileBackupBusy ? '处理中...' : '导出备份'}
+                                    </button>
+                                )}
                                 <button
                                     onClick={() => setProjectPath(null)}
                                     className="px-6 py-2.5 bg-secondary text-secondary-foreground rounded-xl text-sm font-medium hover:bg-secondary/80 transition-all flex items-center justify-center"
@@ -255,7 +307,7 @@ export function ProjectManagement() {
                                 <div className="flex items-center justify-between">
                                     <div className="text-sm font-semibold text-foreground/90">应用内部项目</div>
                                     <button
-                                        onClick={async () => setMobileProjects(await listMobileProjects())}
+                                        onClick={refreshMobileProjects}
                                         className="rounded-lg bg-secondary px-3 py-2 text-xs font-medium text-secondary-foreground"
                                     >
                                         刷新
@@ -323,6 +375,16 @@ export function ProjectManagement() {
                                 <Plus className="w-5 h-5 mr-2 group-hover:rotate-90 transition-transform" />
                                 初始化新世界
                             </button>
+                            {isMobile && (
+                                <button
+                                    onClick={handleImportMobileBackup}
+                                    disabled={mobileBackupBusy}
+                                    className="w-full py-4 bg-accent/20 text-accent-foreground border border-accent/30 rounded-xl font-medium hover:bg-accent/30 hover:-translate-y-0.5 transition-all shadow-md flex items-center justify-center group disabled:opacity-60"
+                                >
+                                    <Upload className="w-5 h-5 mr-2 group-hover:-translate-y-0.5 transition-transform" />
+                                    {mobileBackupBusy ? '处理中...' : '导入备份'}
+                                </button>
+                            )}
                         </div>
 
                         {/* 最近打开的项目 */}

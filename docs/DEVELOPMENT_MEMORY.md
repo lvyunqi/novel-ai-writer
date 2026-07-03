@@ -38,9 +38,11 @@
 - Mobile writing-page P1 first pass is implemented: on Android/iOS the chapter catalog becomes a collapsible top panel, the writing assistant becomes a below-editor work panel, and the text editor keeps the main focus area with mobile status chips.
 - Mobile outline-page P1 first pass is implemented: on Android/iOS the outline tree becomes a collapsible top panel, node selection returns to a single-column detail editor, and current-node generation/edit/save actions remain scoped while desktop two-column layout is preserved.
 - Mobile knowledge/skills P1 first pass is implemented: Knowledge Base and Skills use mobile-aware headers, single-column forms/details, touch-visible actions, compact dialogs, and wrapped analysis/import progress layouts while desktop layouts are preserved.
+- Mobile project backup P2 first pass is implemented: backend zip export/import protects project structure and paths, while the mobile Project page can export the active project backup and import a valid backup into the internal project library without overwriting existing projects.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added mobile project backup/import P2 first pass: new Tauri commands export a project zip to the Downloads/app backup area, validate and import zip backups into the internal project library with zip-slip protection and rollback, and Project Management exposes mobile “导出备份” / “导入备份” actions.
 - Added mobile Knowledge Base and Skills P1 first pass: Knowledge Base now uses a mobile header/action grid, full-width search, single-column structured forms, touch-visible card actions, and bottom-safe dialogs; Skills now adapts list, detail, import wizard, and analysis dashboard layouts for narrow screens.
 - Added mobile outline-page P1 first pass: Outline Editor now has a mobile directory toggle, shows the selected volume/chapter in a compact header, collapses the tree after node selection, uses touch-friendly wrapped action buttons, and keeps continuous chapter numbering plus desktop layout unchanged.
 - Added mobile writing-page P1 first pass: Write now uses mobile-specific defaults and responsive layout classes, closes the chapter catalog after selecting a chapter, shows mobile status chips, keeps desktop sidebars unchanged, and turns the right assistant into a below-editor panel on phones.
@@ -76,9 +78,12 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Implement mobile P2 project export/import from `docs/MOBILE_ADAPTATION_TODO.md`: backup/share project files from the internal mobile library and restore valid project archives without damaging existing projects.
+- Implement mobile P3 real-device quality line from `docs/MOBILE_ADAPTATION_TODO.md`: fixed APK smoke checklist, remaining mobile layout polish, and final release tag only after P3 passes.
 
 ## Verification Baseline
+- `cargo check --manifest-path src-tauri/Cargo.toml` passed for mobile project zip backup/import.
+- `npm run build` passed for mobile Project Management backup/import controls with the existing large Vite chunk warning.
+- `git diff --check -- src-tauri/Cargo.toml src-tauri/src/commands/ai_project.rs src-tauri/src/lib.rs src/lib/api.ts src/pages/ProjectManagement.tsx docs/MOBILE_ADAPTATION_TODO.md docs/DEVELOPMENT_MEMORY.md` passed with only Windows LF-to-CRLF warnings.
 - `npm run build` passed for the mobile Knowledge Base and Skills P1 layout with the existing large Vite chunk warning.
 - `git diff --check -- src/pages/KnowledgeBase.tsx src/pages/Skills.tsx docs/MOBILE_ADAPTATION_TODO.md docs/DEVELOPMENT_MEMORY.md` passed with only Windows LF-to-CRLF warnings.
 - `npm run build` passed for the mobile Outline page P1 layout with the existing large Vite chunk warning.

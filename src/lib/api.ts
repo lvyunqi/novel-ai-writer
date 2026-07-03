@@ -23,6 +23,12 @@ export interface MobileProjectEntry {
     modified_at: number;
 }
 
+export interface ProjectBackupResult {
+    path: string;
+    name: string;
+    title?: string;
+}
+
 /**
  * 获取LLM服务可用模型列表
  * @param endpoint LLM API 接口地址
@@ -93,6 +99,39 @@ export async function createAiProjectInDefaultDir(folderName: string, themeJson:
         return JSON.parse(result.data) as { path: string; name: string };
     } catch (error) {
         console.error('Create AI project in default dir error:', error);
+        throw error;
+    }
+}
+
+/** 导出项目 zip 备份。移动端不传目标路径时由后端写入系统下载目录或应用备份目录 */
+export async function exportMobileProjectBackup(projectPath: string, targetFilePath?: string): Promise<ProjectBackupResult | null> {
+    try {
+        const result = await invoke<GenericResult>('export_mobile_project_backup', {
+            projectPath,
+            targetFilePath,
+        });
+        if (!result.success || !result.data) {
+            throw new Error(result.error || '导出备份失败');
+        }
+        return JSON.parse(result.data) as ProjectBackupResult;
+    } catch (error) {
+        console.error('Export mobile project backup error:', error);
+        throw error;
+    }
+}
+
+/** 从 zip 备份导入项目到应用内部项目库 */
+export async function importMobileProjectBackup(backupFilePath: string): Promise<ProjectBackupResult | null> {
+    try {
+        const result = await invoke<GenericResult>('import_mobile_project_backup', {
+            backupFilePath,
+        });
+        if (!result.success || !result.data) {
+            throw new Error(result.error || '导入备份失败');
+        }
+        return JSON.parse(result.data) as ProjectBackupResult;
+    } catch (error) {
+        console.error('Import mobile project backup error:', error);
         throw error;
     }
 }

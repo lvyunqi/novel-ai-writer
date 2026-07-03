@@ -47,6 +47,8 @@ pub fn run() {
             commands::outline::batch_update_chapter_titles,
             commands::ai_project::get_default_projects_dir,
             commands::ai_project::list_mobile_projects,
+            commands::ai_project::export_mobile_project_backup,
+            commands::ai_project::import_mobile_project_backup,
             commands::ai_project::create_ai_project,
             commands::ai_project::create_ai_project_in_default_dir,
             commands::ai_project::load_project_theme,

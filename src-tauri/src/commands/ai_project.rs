@@ -1,5 +1,7 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::{Read, Seek};
+use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
 use super::common::GenericResult;
@@ -10,6 +12,8 @@ use super::knowledge::{
 use super::outline::{OutlineData, OutlineNodeData};
 use super::project::load_project;
 use tauri::Manager;
+use zip::write::FileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 fn get_default_projects_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let data_dir = app
@@ -108,6 +112,357 @@ fn read_mobile_project_entry(project_dir: &Path) -> Option<serde_json::Value> {
         "chapter_count": chapter_count,
         "modified_at": modified_at,
     }))
+}
+
+fn is_valid_project_dir(project_dir: &Path) -> bool {
+    project_dir.join("outline.yaml").is_file()
+        && project_dir.join("config").is_dir()
+        && project_dir.join("chapters").is_dir()
+}
+
+fn default_backup_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    if let Ok(path) = app.path().download_dir() {
+        return Ok(path);
+    }
+    app.path()
+        .app_data_dir()
+        .map(|dir| dir.join("backups"))
+        .map_err(|e| format!("无法获取备份目录: {}", e))
+}
+
+fn safe_zip_path(path: &Path) -> Result<String, String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().to_string()),
+            Component::CurDir => {}
+            _ => return Err("备份路径包含不安全片段".to_string()),
+        }
+    }
+    if parts.is_empty() {
+        return Err("备份路径为空".to_string());
+    }
+    Ok(parts.join("/"))
+}
+
+fn add_directory_to_zip(
+    writer: &mut ZipWriter<File>,
+    root: &Path,
+    current: &Path,
+    options: FileOptions,
+) -> Result<(), String> {
+    let mut entries = std::fs::read_dir(current)
+        .map_err(|e| format!("读取项目目录失败 {}: {}", current.display(), e))?
+        .filter_map(Result::ok)
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|entry| entry.path());
+
+    for entry in entries {
+        let path = entry.path();
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|e| format!("计算备份相对路径失败: {}", e))?;
+        let mut zip_path = safe_zip_path(relative)?;
+
+        if path.is_dir() {
+            zip_path.push('/');
+            writer
+                .add_directory(zip_path, options)
+                .map_err(|e| format!("写入目录到备份失败: {}", e))?;
+            add_directory_to_zip(writer, root, &path, options)?;
+        } else if path.is_file() {
+            writer
+                .start_file(zip_path, options)
+                .map_err(|e| format!("写入文件到备份失败: {}", e))?;
+            let mut file = File::open(&path)
+                .map_err(|e| format!("读取项目文件失败 {}: {}", path.display(), e))?;
+            std::io::copy(&mut file, writer).map_err(|e| format!("写入备份文件内容失败: {}", e))?;
+        }
+    }
+
+    Ok(())
+}
+
+fn archive_contains_project_structure<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+) -> Result<Option<String>, String> {
+    let mut candidates: HashMap<String, (bool, bool, bool)> = HashMap::new();
+
+    for index in 0..archive.len() {
+        let file = archive
+            .by_index(index)
+            .map_err(|e| format!("读取备份条目失败: {}", e))?;
+        let name = file.name().replace('\\', "/");
+        let parts = name
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
+        if parts.is_empty() {
+            continue;
+        }
+
+        let roots = if parts.len() >= 2 {
+            vec![parts[0].to_string(), String::new()]
+        } else {
+            vec![String::new()]
+        };
+
+        for root in roots {
+            let rest = if root.is_empty() {
+                &parts[..]
+            } else if parts.first() == Some(&root.as_str()) {
+                &parts[1..]
+            } else {
+                continue;
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            let entry = candidates.entry(root).or_insert((false, false, false));
+            if rest[0] == "outline.yaml" {
+                entry.0 = true;
+            }
+            if rest[0] == "config" {
+                entry.1 = true;
+            }
+            if rest[0] == "chapters" {
+                entry.2 = true;
+            }
+        }
+    }
+
+    Ok(candidates
+        .into_iter()
+        .find_map(|(root, (outline, config, chapters))| {
+            if outline && config && chapters {
+                Some(root)
+            } else {
+                None
+            }
+        }))
+}
+
+fn safe_archive_output_path(
+    target_root: &Path,
+    root_prefix: &str,
+    entry_name: &str,
+) -> Option<PathBuf> {
+    let normalized = entry_name.replace('\\', "/");
+    let mut parts = normalized
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+
+    if !root_prefix.is_empty() {
+        if parts.first().copied() != Some(root_prefix) {
+            return None;
+        }
+        parts.remove(0);
+    }
+
+    let mut output = target_root.to_path_buf();
+    for part in parts {
+        if part == "." || part == ".." || part.contains(':') {
+            return None;
+        }
+        output.push(part);
+    }
+
+    if output.starts_with(target_root) {
+        Some(output)
+    } else {
+        None
+    }
+}
+
+/// 将当前项目导出为 zip 备份。移动端默认写入系统下载目录，桌面端可传入目标路径。
+#[tauri::command]
+pub async fn export_mobile_project_backup(
+    app: tauri::AppHandle,
+    project_path: String,
+    target_file_path: Option<String>,
+) -> Result<GenericResult, String> {
+    let project_dir = PathBuf::from(&project_path);
+    if !is_valid_project_dir(&project_dir) {
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some("当前目录不是有效小说项目，无法备份".to_string()),
+        });
+    }
+
+    let project_name = project_dir
+        .file_name()
+        .map(|name| sanitize_project_folder_name(&name.to_string_lossy()))
+        .unwrap_or_else(|| "novel".to_string());
+    let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let backup_filename = format!("{}-backup-{}.zip", project_name, timestamp);
+    let has_explicit_target = target_file_path.is_some();
+    let mut target_path = target_file_path.map(PathBuf::from).unwrap_or_else(|| {
+        default_backup_dir(&app)
+            .unwrap_or_else(|_| project_dir.clone())
+            .join(&backup_filename)
+    });
+
+    let create_backup_file = |path: &Path| -> Result<File, String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建备份目录失败: {}", e))?;
+        }
+        File::create(path).map_err(|e| format!("创建备份文件失败: {}", e))
+    };
+
+    let file = match create_backup_file(&target_path) {
+        Ok(file) => file,
+        Err(err) if !has_explicit_target => {
+            let fallback_path = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("无法获取应用备份目录: {}", e))?
+                .join("backups")
+                .join(&backup_filename);
+            let file = create_backup_file(&fallback_path).map_err(|fallback_err| {
+                format!("{}；退回应用备份目录仍失败: {}", err, fallback_err)
+            })?;
+            target_path = fallback_path;
+            file
+        }
+        Err(err) => return Err(err),
+    };
+    let mut writer = ZipWriter::new(file);
+    let options = FileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .unix_permissions(0o644);
+    add_directory_to_zip(&mut writer, &project_dir, &project_dir, options)?;
+    writer
+        .finish()
+        .map_err(|e| format!("完成备份写入失败: {}", e))?;
+
+    Ok(GenericResult {
+        success: true,
+        data: Some(
+            serde_json::json!({
+                "path": target_path.to_string_lossy().to_string(),
+                "name": target_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "project-backup.zip".to_string())
+            })
+            .to_string(),
+        ),
+        error: None,
+    })
+}
+
+/// 从 zip 备份恢复项目到应用内部项目库。导入前校验项目结构，并自动避让重名。
+#[tauri::command]
+pub async fn import_mobile_project_backup(
+    app: tauri::AppHandle,
+    backup_file_path: String,
+) -> Result<GenericResult, String> {
+    let backup_path = PathBuf::from(&backup_file_path);
+    if !backup_path.is_file() {
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some("备份文件不存在".to_string()),
+        });
+    }
+
+    let root = ensure_default_projects_root(&app)?;
+    let source_name = backup_path
+        .file_stem()
+        .map(|name| name.to_string_lossy().replace("-backup", ""))
+        .unwrap_or_else(|| "imported-novel".to_string());
+    let project_dir = allocate_project_dir(&root, &source_name)?;
+
+    let file = File::open(&backup_path).map_err(|e| format!("打开备份文件失败: {}", e))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("读取 zip 备份失败: {}", e))?;
+    let root_prefix = match archive_contains_project_structure(&mut archive)? {
+        Some(prefix) => prefix,
+        None => {
+            return Ok(GenericResult {
+                success: false,
+                data: None,
+                error: Some(
+                    "备份包缺少 outline.yaml、config/ 或 chapters/，不是有效小说项目".to_string(),
+                ),
+            });
+        }
+    };
+
+    std::fs::create_dir_all(&project_dir).map_err(|e| format!("创建导入项目目录失败: {}", e))?;
+
+    let extraction_result = (|| -> Result<(), String> {
+        for index in 0..archive.len() {
+            let mut file = archive
+                .by_index(index)
+                .map_err(|e| format!("读取备份条目失败: {}", e))?;
+            let Some(output_path) =
+                safe_archive_output_path(&project_dir, &root_prefix, file.name())
+            else {
+                continue;
+            };
+            if file.name().ends_with('/') {
+                std::fs::create_dir_all(&output_path)
+                    .map_err(|e| format!("创建导入目录失败 {}: {}", output_path.display(), e))?;
+            } else {
+                if let Some(parent) = output_path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("创建导入父目录失败: {}", e))?;
+                }
+                let mut output_file = File::create(&output_path)
+                    .map_err(|e| format!("创建导入文件失败 {}: {}", output_path.display(), e))?;
+                std::io::copy(&mut file, &mut output_file)
+                    .map_err(|e| format!("写入导入文件失败: {}", e))?;
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = extraction_result {
+        let _ = std::fs::remove_dir_all(&project_dir);
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some(err),
+        });
+    }
+
+    if !is_valid_project_dir(&project_dir) {
+        let _ = std::fs::remove_dir_all(&project_dir);
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some("导入后项目结构校验失败，已回滚".to_string()),
+        });
+    }
+
+    let loaded = load_project(project_dir.to_string_lossy().to_string()).await?;
+    if !loaded.success {
+        let _ = std::fs::remove_dir_all(&project_dir);
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: loaded.error,
+        });
+    }
+
+    Ok(GenericResult {
+        success: true,
+        data: Some(
+            serde_json::json!({
+                "message": "项目导入成功",
+                "path": project_dir.to_string_lossy().to_string(),
+                "name": project_dir
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "novel".to_string()),
+                "title": loaded.book_title.unwrap_or(loaded.name)
+            })
+            .to_string(),
+        ),
+        error: None,
+    })
 }
 
 /// 获取应用内部默认项目库目录。移动端使用这个目录替代手动选择文件夹。
