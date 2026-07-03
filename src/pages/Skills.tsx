@@ -45,6 +45,15 @@ const analysisModeLabel: Record<AnalysisMode, string> = {
     fast_parallel: '快速并行',
 };
 
+const SKILL_LONG_CONTEXT_HINT_TOKENS = 1_000_000;
+const SKILL_DEFAULT_CONTEXT_TOKENS = 128_000;
+const SKILL_MIN_INPUT_BUDGET_TOKENS = 8_000;
+const SKILL_PROMPT_BASE_RESERVED_TOKENS = 24_000;
+const SKILL_PROMPT_PER_DIMENSION_TOKENS = 2_000;
+const SKILL_MIN_SAFETY_MARGIN_TOKENS = 16_000;
+const SKILL_SAFETY_MARGIN_RATIO = 0.2;
+const SKILL_AUTO_MAX_CHAPTERS_PER_BATCH = 10_000;
+
 const indexTypeLabel: Record<string, string> = {
     scene: '场景',
     emotion: '情绪',
@@ -56,7 +65,7 @@ const indexTypeLabel: Record<string, string> = {
 type SkillView = 'list' | 'detail' | 'import' | 'analysis';
 
 export function Skills() {
-    const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmMaxTokens } = useAppStore();
+    const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmMaxTokens, llmLongContextEnabled } = useAppStore();
     const isMobile = isMobilePlatform();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
@@ -87,7 +96,7 @@ export function Skills() {
     const [importPattern, setImportPattern] = useState('');
     const [importResult, setImportResult] = useState<ImportResult | null>(null);
     const [importAnalysisMode, setImportAnalysisMode] = useState<AnalysisMode>('coherent_serial');
-    const [importBatchSize, setImportBatchSize] = useState(1);
+    const [importBatchSize, setImportBatchSize] = useState(15);
     const [importWorkers, setImportWorkers] = useState(1);
     const [importDimensions, setImportDimensions] = useState<string[]>(DIMENSIONS.map(d => d.id));
     const [importing, setImporting] = useState(false);
@@ -107,6 +116,7 @@ export function Skills() {
     const [artifactError, setArtifactError] = useState<string | null>(null);
     const progressTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
     const importFileInputRef = useRef<HTMLInputElement | null>(null);
+    const modelContextKeyRef = useRef('');
 
     // Create dialog
     const [showCreateDialog, setShowCreateDialog] = useState(false);
@@ -297,14 +307,15 @@ export function Skills() {
         const result = await startSkillAnalysis(
             selectedSkillId, importResult.novel_id,
             fallbackEndpoint, llmApiKey, effectiveModel,
-            importAnalysisMode === 'coherent_serial' ? 1 : importBatchSize,
+            importAnalysisMode === 'coherent_serial' ? undefined : importBatchSize,
             importAnalysisMode === 'coherent_serial' ? 1 : importWorkers,
             importDimensions,
             importAnalysisMode,
-            modelContext?.context,
+            llmLongContextEnabled ? SKILL_LONG_CONTEXT_HINT_TOKENS : modelContext?.context,
             llmProxyEnabled,
             llmProxyUrl,
-            normalizeMaxTokens(llmMaxTokens)
+            normalizeMaxTokens(llmMaxTokens),
+            llmLongContextEnabled
         );
         if (result.success) {
             setActiveAnalysisNovelId(importResult.novel_id);
@@ -334,10 +345,12 @@ export function Skills() {
         const result = await startSkillAnalysis(
             selectedSkillId, novelId,
             fallbackEndpoint, llmApiKey, effectiveModel,
-            undefined, undefined, undefined, undefined, undefined,
+            undefined, undefined, undefined, undefined,
+            llmLongContextEnabled ? SKILL_LONG_CONTEXT_HINT_TOKENS : modelContext?.context,
             llmProxyEnabled,
             llmProxyUrl,
-            normalizeMaxTokens(llmMaxTokens)
+            normalizeMaxTokens(llmMaxTokens),
+            llmLongContextEnabled
         );
         if (result.success) {
             setActiveAnalysisNovelId(novelId);
@@ -408,34 +421,76 @@ export function Skills() {
 
     // Auto-query model context when entering analysis config step
     useEffect(() => {
-        if (importStep === 2 && effectiveModel && !modelContext) {
-            setModelContextLoading(true);
-            queryModelContext(effectiveModel, llmProxyEnabled, llmProxyUrl).then(info => {
+        if (importStep !== 2 || !effectiveModel) return;
+        const queryKey = `${effectiveModel}|${llmProxyEnabled ? '1' : '0'}|${llmProxyUrl || ''}`;
+        if (modelContextKeyRef.current === queryKey) return;
+
+        modelContextKeyRef.current = queryKey;
+        setModelContext(null);
+        setModelContextLoading(true);
+        let cancelled = false;
+        queryModelContext(effectiveModel, llmProxyEnabled, llmProxyUrl).then(info => {
+            if (!cancelled) {
                 setModelContext(info);
                 setModelContextLoading(false);
-            }).catch(() => setModelContextLoading(false));
+            }
+        }).catch(() => {
+            if (!cancelled) {
+                setModelContextLoading(false);
+            }
+        });
+        return () => {
+            cancelled = true;
         }
-    }, [importStep, effectiveModel, modelContext, llmProxyEnabled, llmProxyUrl]);
+    }, [importStep, effectiveModel, llmProxyEnabled, llmProxyUrl]);
 
-    // Helper: calculate batch char budget from context tokens
-    const calcBatchCharBudget = (contextTokens: number) => {
-        const tokensForText = contextTokens / 2;
-        const chars = Math.floor(tokensForText / 1.5);
-        return Math.max(10000, Math.min(200000, chars));
+    const getEffectiveContextTokens = () => {
+        const detected = modelContext?.context || SKILL_DEFAULT_CONTEXT_TOKENS;
+        return llmLongContextEnabled
+            ? Math.max(detected, SKILL_LONG_CONTEXT_HINT_TOKENS)
+            : Math.max(detected, SKILL_MIN_INPUT_BUDGET_TOKENS * 4);
+    };
+
+    const getSkillInputBudgetTokens = () => {
+        const contextTokens = getEffectiveContextTokens();
+        let promptReserved = SKILL_PROMPT_BASE_RESERVED_TOKENS + importDimensions.length * SKILL_PROMPT_PER_DIMENSION_TOKENS;
+        let safetyMargin = Math.max(SKILL_MIN_SAFETY_MARGIN_TOKENS, Math.ceil(contextTokens * SKILL_SAFETY_MARGIN_RATIO));
+        if (promptReserved + safetyMargin + SKILL_MIN_INPUT_BUDGET_TOKENS >= contextTokens) {
+            safetyMargin = Math.max(4000, Math.floor(contextTokens / 10));
+            promptReserved = Math.max(
+                4000,
+                contextTokens - safetyMargin - SKILL_MIN_INPUT_BUDGET_TOKENS - 4000
+            );
+        }
+        const outputTokens = Math.min(
+            normalizeMaxTokens(llmMaxTokens),
+            Math.max(1, contextTokens - promptReserved - safetyMargin - SKILL_MIN_INPUT_BUDGET_TOKENS)
+        );
+        const availableInputTokens = Math.max(
+            SKILL_MIN_INPUT_BUDGET_TOKENS,
+            contextTokens - outputTokens - promptReserved - safetyMargin
+        );
+        return { contextTokens, outputTokens, promptReserved, safetyMargin, availableInputTokens };
+    };
+
+    // Helper: calculate batch char budget from conservative token budget
+    const calcBatchCharBudget = () => {
+        const { availableInputTokens } = getSkillInputBudgetTokens();
+        return Math.floor(availableInputTokens / 1.6);
     };
 
     // Helper: estimate batch count based on model context
     const estimateBatchCount = () => {
         if (!importResult) return 0;
-        const effectiveBatchSize = importAnalysisMode === 'coherent_serial' ? 1 : importBatchSize;
+        const effectiveBatchSize = importAnalysisMode === 'coherent_serial'
+            ? SKILL_AUTO_MAX_CHAPTERS_PER_BATCH
+            : importBatchSize;
         if (!previewData) return Math.ceil(importResult.total_chapters / effectiveBatchSize);
         const totalChars = (previewData as Record<string, unknown>).total_chars as number || 0;
         const avgCharsPerChapter = importResult.total_chapters > 0 ? totalChars / importResult.total_chapters : 3000;
-        const budget = modelContext ? calcBatchCharBudget(modelContext.context) : 60000;
+        const budget = calcBatchCharBudget();
         // Estimate how many chapters fit per batch
-        const chaptersPerBatch = importAnalysisMode === 'coherent_serial'
-            ? 1
-            : Math.max(1, Math.min(effectiveBatchSize, Math.floor(budget / avgCharsPerChapter)));
+        const chaptersPerBatch = Math.max(1, Math.min(effectiveBatchSize, Math.floor(budget / avgCharsPerChapter)));
         return Math.ceil(importResult.total_chapters / chaptersPerBatch);
     };
 
@@ -1146,7 +1201,6 @@ export function Skills() {
                                         onClick={() => {
                                             setImportAnalysisMode(mode);
                                             if (mode === 'coherent_serial') {
-                                                setImportBatchSize(1);
                                                 setImportWorkers(1);
                                             } else {
                                                 setImportBatchSize(prev => Math.max(prev, 15));
@@ -1162,7 +1216,7 @@ export function Skills() {
                                         <div className="text-sm font-medium">{analysisModeLabel[mode]}</div>
                                         <div className="text-xs text-muted-foreground mt-1">
                                             {mode === 'coherent_serial'
-                                                ? '默认逐章串行，保留全书连续性'
+                                                ? '按上下文自动装入连续多章，单 Agent 串行滚动记忆'
                                                 : '高级旧流程，多批次并行提速'}
                                         </div>
                                     </button>
@@ -1171,18 +1225,22 @@ export function Skills() {
                         </div>
 
                         <div>
-                            <label className="text-sm text-muted-foreground mb-2 block">每批章节数</label>
+                            <label className="text-sm text-muted-foreground mb-2 block">
+                                {importAnalysisMode === 'coherent_serial' ? '每批章节数' : '每批章节数上限'}
+                            </label>
                             <div className="flex items-center gap-3">
                                 <input
-                                    type="range" min={importAnalysisMode === 'coherent_serial' ? 1 : 5} max={30} value={importAnalysisMode === 'coherent_serial' ? 1 : importBatchSize}
+                                    type="range" min={5} max={30} value={importBatchSize}
                                     onChange={e => setImportBatchSize(Number(e.target.value))}
                                     disabled={importAnalysisMode === 'coherent_serial'}
                                     className="flex-1"
                                 />
-                                <span className="text-sm font-mono w-8 text-right">{importAnalysisMode === 'coherent_serial' ? 1 : importBatchSize}</span>
+                                <span className="text-sm font-mono w-16 text-right">
+                                    {importAnalysisMode === 'coherent_serial' ? '自动' : importBatchSize}
+                                </span>
                             </div>
                             {importAnalysisMode === 'coherent_serial' && (
-                                <p className="text-xs text-muted-foreground mt-1">连贯读文固定每次 1 章，便于后续接入滚动记忆。</p>
+                                <p className="text-xs text-muted-foreground mt-1">连贯读文由模型上下文、maxTokens、提示词和安全余量自动装箱；仍按章节边界连续串行读取。</p>
                             )}
                         </div>
 
@@ -1231,6 +1289,10 @@ export function Skills() {
                                 <Brain className="w-4 h-4" />
                                 <span className="text-sm font-medium">模型上下文</span>
                             </div>
+                            {(() => {
+                                const budget = getSkillInputBudgetTokens();
+                                return (
+                                    <div className="space-y-1">
                             {modelContextLoading ? (
                                 <p className="text-xs text-muted-foreground flex items-center gap-1.5">
                                     <Loader2 className="w-3 h-3 animate-spin" /> 正在查询模型信息...
@@ -1245,16 +1307,24 @@ export function Skills() {
                                         上下文窗口: <strong className="text-foreground">{(modelContext.context / 1000).toFixed(0)}K</strong> tokens
                                         {modelContext.output > 0 && <> · 最大输出: <strong className="text-foreground">{(modelContext.output / 1000).toFixed(0)}K</strong> tokens</>}
                                     </p>
-                                    <p className="text-xs text-muted-foreground">
-                                        每批文本预算: ~<strong className="text-foreground">{(calcBatchCharBudget(modelContext.context) / 10000).toFixed(1)}万</strong>字符
-                                        （使用50%上下文窗口）
-                                    </p>
                                 </div>
                             ) : (
                                 <p className="text-xs text-muted-foreground">
-                                    未查询到模型信息，将使用默认预算（~6万字符/批）
+                                    未查询到模型信息，将按默认 128K 上下文估算
                                 </p>
                             )}
+                                        <p className="text-xs text-muted-foreground">
+                                            有效上下文: <strong className="text-foreground">{(budget.contextTokens / 1000).toFixed(0)}K</strong> tokens
+                                            {llmLongContextEnabled && <span className="ml-1 text-primary">（1M 长上下文优先）</span>}
+                                        </p>
+                                        <p className="text-xs text-muted-foreground">
+                                            每批正文预算: ~<strong className="text-foreground">{(calcBatchCharBudget() / 10000).toFixed(1)}万</strong>字符
+                                            · 输出上限 <strong className="text-foreground">{(budget.outputTokens / 1000).toFixed(0)}K</strong>
+                                            · 安全余量 <strong className="text-foreground">{(budget.safetyMargin / 1000).toFixed(0)}K</strong>
+                                        </p>
+                                    </div>
+                                );
+                            })()}
                         </div>
 
                         {/* Cost estimate */}
@@ -1271,7 +1341,7 @@ export function Skills() {
                             </p>
                             {modelContext && (
                                 <p className="text-xs text-muted-foreground mt-1">
-                                    批次数根据模型上下文窗口（{(modelContext.context / 1000).toFixed(0)}K tokens）动态计算
+                                    批次数根据有效上下文、maxTokens、提示词和安全余量动态计算
                                 </p>
                             )}
                         </div>

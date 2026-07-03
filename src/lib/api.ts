@@ -1048,10 +1048,11 @@ export async function startSkillAnalysis(
     contextLength?: number,
     proxyEnabled?: boolean,
     proxyUrl?: string,
-    maxTokens?: number
+    maxTokens?: number,
+    longContextEnabled?: boolean
 ): Promise<GenericResult> {
     try {
-        return await invoke<GenericResult>('start_skill_analysis', { skillId, novelId, batchSize, maxWorkers, dimensions, analysisMode, endpoint, apiKey, model, contextLength, proxyEnabled, proxyUrl, maxTokens });
+        return await invoke<GenericResult>('start_skill_analysis', { skillId, novelId, batchSize, maxWorkers, dimensions, analysisMode, endpoint, apiKey, model, contextLength, proxyEnabled, proxyUrl, maxTokens, longContextEnabled });
     } catch (error) {
         return { success: false, error: String(error) };
     }

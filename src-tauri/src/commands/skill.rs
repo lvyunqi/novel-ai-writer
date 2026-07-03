@@ -88,6 +88,14 @@ impl Default for AnalysisConfig {
 
 const ANALYSIS_MODE_COHERENT_SERIAL: &str = "coherent_serial";
 const ANALYSIS_MODE_FAST_PARALLEL: &str = "fast_parallel";
+const SKILL_LONG_CONTEXT_HINT_TOKENS: usize = 1_000_000;
+const SKILL_DEFAULT_CONTEXT_TOKENS: usize = 128_000;
+const SKILL_MIN_INPUT_BUDGET_TOKENS: usize = 8_000;
+const SKILL_PROMPT_BASE_RESERVED_TOKENS: usize = 24_000;
+const SKILL_PROMPT_PER_DIMENSION_TOKENS: usize = 2_000;
+const SKILL_MIN_SAFETY_MARGIN_TOKENS: usize = 16_000;
+const SKILL_SAFETY_MARGIN_RATIO: f64 = 0.20;
+const SKILL_AUTO_MAX_CHAPTERS_PER_BATCH: usize = 10_000;
 
 fn default_analysis_schema_version() -> u32 {
     2
@@ -319,13 +327,60 @@ struct AnalysisState {
 struct WorkItem {
     batch_index: usize,
     chapter_texts: Vec<(ChapterBoundary, String)>,
+    fingerprint: String,
+    estimated_text_tokens: usize,
+    estimated_total_request_tokens: usize,
+    input_budget_tokens: usize,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct BatchAnalysisResult {
     pub batch_index: usize,
+    #[serde(default)]
+    pub batch_fingerprint: String,
+    #[serde(default)]
+    pub start_chapter: usize,
+    #[serde(default)]
+    pub end_chapter: usize,
+    #[serde(default)]
+    pub chapter_hashes: Vec<String>,
     pub dimension: String,
     pub patterns: Vec<ExtractedPattern>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+struct SkillAnalysisBudgetPlan {
+    pub schema_version: u32,
+    pub novel_id: String,
+    pub analysis_mode: String,
+    pub long_context_enabled: bool,
+    pub context_tokens: usize,
+    pub output_tokens: usize,
+    pub prompt_reserved_tokens: usize,
+    pub safety_margin_tokens: usize,
+    pub available_input_tokens: usize,
+    pub max_chapters_per_batch: usize,
+    pub estimated_total_text_tokens: usize,
+    pub batches: Vec<SkillAnalysisBatchPlan>,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+struct SkillAnalysisBatchPlan {
+    pub batch_index: usize,
+    pub start_chapter: usize,
+    pub end_chapter: usize,
+    pub chapter_count: usize,
+    pub estimated_text_tokens: usize,
+    pub estimated_total_request_tokens: usize,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone)]
+struct WorkItemSignature {
+    pub batch_index: usize,
+    pub fingerprint: String,
+    pub chapter_hashes: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -922,6 +977,10 @@ fn thin_read_path(skill_dir: &Path, novel_id: &str) -> PathBuf {
     analysis_stage_path(skill_dir, novel_id, "stage_1_thin_read.yaml")
 }
 
+fn budget_plan_path(skill_dir: &Path, novel_id: &str) -> PathBuf {
+    analysis_stage_path(skill_dir, novel_id, "stage_0_budget_plan.yaml")
+}
+
 fn rolling_memory_path(skill_dir: &Path, novel_id: &str) -> PathBuf {
     analysis_stage_path(skill_dir, novel_id, "stage_2_rolling_memory.yaml")
 }
@@ -938,8 +997,8 @@ fn build_stage_statuses(mode: &str, skill_dir: &Path, novel_id: &str) -> Vec<Ana
             id: "stage_0_boundaries".into(),
             name: "Stage 0 章节边界".into(),
             status: "done".into(),
-            detail: "已生成或读取章节边界表".into(),
-            artifact_path: boundary_table_path(skill_dir, novel_id)
+            detail: "已生成章节边界与安全预算计划".into(),
+            artifact_path: budget_plan_path(skill_dir, novel_id)
                 .to_string_lossy()
                 .to_string(),
         },
@@ -2548,6 +2607,11 @@ fn build_unified_analysis_prompt(dimensions: &[AnalysisDimension]) -> String {
 
 ## 分析要求
 - 每个维度提取2-5个最有价值的模式，优先挑选独特、有学习价值的技巧
+- 本任务的核心是“学习文笔和写法”，剧情摘要只作为定位依据；不要把人物设定、剧情复述当成 Skill 成果
+- 优先抽取句式节奏、断句/段落习惯、标点密度、对白来回、场景铺陈、情绪递进、爽点/转折落点、章尾钩子等可复用写法
+- 范文摘录要服务于写法学习：摘出最能体现句法、节奏、意象、对白或情绪技法的短段，并说明如何迁移到后续写作
+- 每个 execution_instruction_template 必须写成“写作时如何执行”的具体规则，包含视角、句长、段落、情绪推进或对白策略，禁止泛泛评价
+- 记录风险写法：若发现模板腔、注水复述、机械解释、人物口吻混乱、段落过长等问题，请在相关模式描述中明确“避免方式”
 - 范文摘录必须是原文中的实际文字，不要编造
 - 范文摘录每段不超过180字，优先存锚点和技法说明，不要整段搬运长文本
 - 每个模式必须给出本章执行指令模板，供写作模型直接照着执行
@@ -3555,16 +3619,236 @@ async fn fetch_models_dev(proxy_config: &LlmProxyConfig) -> Result<serde_json::V
         .map_err(|e| format!("解析 models.dev 响应失败: {}", e))
 }
 
-/// Calculate batch char budget from model context window.
-/// Rule: use 50% of context for input text (rest for prompt template + response).
-/// 1 Chinese char ≈ 1.5 tokens on average.
-fn calc_batch_char_budget(context_tokens: usize) -> usize {
-    // Reserve 50% of context for chapter text, rest for prompt + response
-    let tokens_for_text = context_tokens / 2;
-    // 1 Chinese char ≈ 1.5 tokens → chars = tokens / 1.5
-    let chars = (tokens_for_text as f64 / 1.5) as usize;
-    // Clamp to reasonable range: min 10K, max 200K
-    chars.clamp(10_000, 200_000)
+/// Conservative token estimator for Skill reading batches.
+fn estimate_skill_text_tokens(text: &str) -> usize {
+    // 中文网文、标点和换行混合时，chars*1.6 比常见 tokenizer 更保守。
+    ((text.chars().count() as f64) * 1.6).ceil() as usize
+}
+
+fn normalize_skill_context_tokens(
+    context_length: Option<usize>,
+    long_context_enabled: bool,
+) -> usize {
+    let detected = context_length.unwrap_or(SKILL_DEFAULT_CONTEXT_TOKENS);
+    if long_context_enabled {
+        detected.max(SKILL_LONG_CONTEXT_HINT_TOKENS)
+    } else {
+        detected.max(SKILL_MIN_INPUT_BUDGET_TOKENS * 4)
+    }
+}
+
+fn skill_prompt_reserved_tokens(dimension_count: usize) -> usize {
+    SKILL_PROMPT_BASE_RESERVED_TOKENS + dimension_count * SKILL_PROMPT_PER_DIMENSION_TOKENS
+}
+
+fn skill_safety_margin_tokens(context_tokens: usize) -> usize {
+    (((context_tokens as f64) * SKILL_SAFETY_MARGIN_RATIO).ceil() as usize)
+        .max(SKILL_MIN_SAFETY_MARGIN_TOKENS)
+}
+
+fn calc_skill_input_budget_tokens(
+    context_length: Option<usize>,
+    long_context_enabled: bool,
+    max_tokens: u32,
+    dimension_count: usize,
+) -> (usize, usize, usize, usize, usize) {
+    let context_tokens = normalize_skill_context_tokens(context_length, long_context_enabled);
+    let mut prompt_reserved = skill_prompt_reserved_tokens(dimension_count);
+    let mut safety_margin = skill_safety_margin_tokens(context_tokens);
+
+    // 小窗口模型无法同时容纳完整提示、长输出和大输入，预算层先降级保守估算。
+    if prompt_reserved
+        .saturating_add(safety_margin)
+        .saturating_add(SKILL_MIN_INPUT_BUDGET_TOKENS)
+        >= context_tokens
+    {
+        safety_margin = (context_tokens / 10).max(4_000);
+        prompt_reserved = context_tokens
+            .saturating_sub(safety_margin)
+            .saturating_sub(SKILL_MIN_INPUT_BUDGET_TOKENS)
+            .saturating_sub(4_000)
+            .max(4_000);
+    }
+
+    let max_safe_output = context_tokens
+        .saturating_sub(prompt_reserved)
+        .saturating_sub(safety_margin)
+        .saturating_sub(SKILL_MIN_INPUT_BUDGET_TOKENS)
+        .max(1);
+    let output_tokens = (max_tokens as usize).max(1).min(max_safe_output);
+    let reserved = output_tokens
+        .saturating_add(prompt_reserved)
+        .saturating_add(safety_margin);
+    let available_input = context_tokens
+        .saturating_sub(reserved)
+        .max(SKILL_MIN_INPUT_BUDGET_TOKENS);
+    (
+        context_tokens,
+        output_tokens,
+        prompt_reserved,
+        safety_margin.min(context_tokens),
+        available_input,
+    )
+}
+
+fn chapter_batch_fingerprint(batch_index: usize, chapters: &[(ChapterBoundary, String)]) -> String {
+    let mut source = format!("batch:{}|count:{}", batch_index, chapters.len());
+    for (boundary, text) in chapters {
+        source.push_str(&format!(
+            "|{}:{}:{}:{}",
+            boundary.chapter_index,
+            boundary.chapter_id,
+            boundary.content_hash,
+            stable_content_hash(text)
+        ));
+    }
+    stable_content_hash(&source)
+}
+
+fn batch_chapter_hashes(chapters: &[(ChapterBoundary, String)]) -> Vec<String> {
+    chapters
+        .iter()
+        .map(|(boundary, text)| {
+            if boundary.content_hash.trim().is_empty() {
+                stable_content_hash(text)
+            } else {
+                boundary.content_hash.clone()
+            }
+        })
+        .collect()
+}
+
+fn truncate_to_estimated_tokens(text: &str, max_tokens: usize) -> (String, bool) {
+    let max_chars = ((max_tokens as f64) / 1.6).floor() as usize;
+    if max_chars == 0 || text.chars().count() <= max_chars {
+        return (text.to_string(), false);
+    }
+    let mut truncated = text.chars().take(max_chars).collect::<String>();
+    truncated.push_str("\n\n[系统提示：本章因单章长度超过安全预算，已按上下文预算截断。]");
+    (truncated, true)
+}
+
+fn build_skill_analysis_budget_plan(
+    novel_id: &str,
+    analysis_mode: &str,
+    chapter_texts: &[(ChapterBoundary, String)],
+    context_length: Option<usize>,
+    long_context_enabled: bool,
+    max_tokens: u32,
+    dimension_count: usize,
+    max_chapters_per_batch: usize,
+) -> (SkillAnalysisBudgetPlan, Vec<WorkItem>) {
+    let (context_tokens, output_tokens, prompt_reserved, safety_margin, available_input) =
+        calc_skill_input_budget_tokens(
+            context_length,
+            long_context_enabled,
+            max_tokens,
+            dimension_count,
+        );
+    let chapter_limit = max_chapters_per_batch.max(1);
+    let packing_input_budget = ((available_input as f64) * 0.90).floor() as usize;
+    let packing_input_budget = packing_input_budget.max(SKILL_MIN_INPUT_BUDGET_TOKENS);
+    let mut batches: Vec<Vec<(ChapterBoundary, String)>> = Vec::new();
+    let mut current_batch: Vec<(ChapterBoundary, String)> = Vec::new();
+    let mut current_tokens: usize = 0;
+
+    for (boundary, text) in chapter_texts {
+        let chapter_tokens = estimate_skill_text_tokens(text);
+        let would_exceed_budget =
+            !current_batch.is_empty() && current_tokens + chapter_tokens > packing_input_budget;
+        let would_exceed_count = !current_batch.is_empty() && current_batch.len() >= chapter_limit;
+        if would_exceed_budget || would_exceed_count {
+            batches.push(std::mem::take(&mut current_batch));
+            current_tokens = 0;
+        }
+
+        current_tokens = current_tokens.saturating_add(chapter_tokens);
+        current_batch.push((boundary.clone(), text.clone()));
+    }
+
+    if !current_batch.is_empty() {
+        batches.push(current_batch);
+    }
+
+    let mut work_items = Vec::new();
+    let mut batch_plans = Vec::new();
+    let mut estimated_total_text_tokens = 0usize;
+    for (batch_index, batch) in batches.into_iter().enumerate() {
+        let estimated_text_tokens = batch
+            .iter()
+            .map(|(_, text)| estimate_skill_text_tokens(text))
+            .sum::<usize>();
+        estimated_total_text_tokens =
+            estimated_total_text_tokens.saturating_add(estimated_text_tokens);
+        let estimated_total_request_tokens = estimated_text_tokens
+            .saturating_add(prompt_reserved)
+            .saturating_add(output_tokens);
+        let start_chapter = batch
+            .first()
+            .map(|(boundary, _)| boundary.chapter_index)
+            .unwrap_or(0);
+        let end_chapter = batch
+            .last()
+            .map(|(boundary, _)| boundary.chapter_index)
+            .unwrap_or(0);
+        let fingerprint = chapter_batch_fingerprint(batch_index, &batch);
+        batch_plans.push(SkillAnalysisBatchPlan {
+            batch_index,
+            start_chapter,
+            end_chapter,
+            chapter_count: batch.len(),
+            estimated_text_tokens,
+            estimated_total_request_tokens,
+            fingerprint: fingerprint.clone(),
+        });
+        work_items.push(WorkItem {
+            batch_index,
+            chapter_texts: batch,
+            fingerprint,
+            estimated_text_tokens,
+            estimated_total_request_tokens,
+            input_budget_tokens: packing_input_budget,
+        });
+    }
+
+    (
+        SkillAnalysisBudgetPlan {
+            schema_version: 1,
+            novel_id: novel_id.to_string(),
+            analysis_mode: analysis_mode.to_string(),
+            long_context_enabled,
+            context_tokens,
+            output_tokens,
+            prompt_reserved_tokens: prompt_reserved,
+            safety_margin_tokens: safety_margin,
+            available_input_tokens: available_input,
+            max_chapters_per_batch: chapter_limit,
+            estimated_total_text_tokens,
+            batches: batch_plans,
+            created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        },
+        work_items,
+    )
+}
+
+fn work_item_signature(item: &WorkItem) -> WorkItemSignature {
+    WorkItemSignature {
+        batch_index: item.batch_index,
+        fingerprint: item.fingerprint.clone(),
+        chapter_hashes: batch_chapter_hashes(&item.chapter_texts),
+    }
+}
+
+fn cached_batch_matches_signature(
+    result: &BatchAnalysisResult,
+    signature: &WorkItemSignature,
+) -> bool {
+    if result.batch_fingerprint.trim().is_empty() {
+        return false;
+    }
+    result.batch_index == signature.batch_index
+        && result.batch_fingerprint == signature.fingerprint
+        && result.chapter_hashes == signature.chapter_hashes
 }
 
 // ============================================================
@@ -3587,9 +3871,11 @@ pub async fn start_skill_analysis(
     proxy_enabled: Option<bool>,
     proxy_url: Option<String>,
     max_tokens: Option<u32>,
+    long_context_enabled: Option<bool>,
 ) -> Result<GenericResult, String> {
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
-    let output_max_tokens = max_tokens.unwrap_or(DEFAULT_LLM_MAX_TOKENS);
+    let requested_output_max_tokens = max_tokens.unwrap_or(DEFAULT_LLM_MAX_TOKENS);
+    let long_context_enabled = long_context_enabled.unwrap_or(false);
     let skill_dir = get_skill_dir(&app, &skill_id)?;
     let mut meta = read_skill_meta(&skill_dir)?;
 
@@ -3608,8 +3894,13 @@ pub async fn start_skill_analysis(
                 .clamp(1, 5),
         )
     } else {
-        // 连贯读文模式必须按章节顺序串行处理，避免并发 batch 丢失全书连续感。
-        (1, 1)
+        // 连贯读文保持单 worker 串行，但每个 batch 的章节数由上下文预算自动装箱。
+        (
+            batch_size
+                .unwrap_or(SKILL_AUTO_MAX_CHAPTERS_PER_BATCH)
+                .max(1),
+            1,
+        )
     };
 
     // Get selected dimensions
@@ -3714,39 +4005,22 @@ pub async fn start_skill_analysis(
         chapter_texts.push((boundary, text));
     }
 
-    // Dynamic batching: group chapters so each batch's total char count stays
-    // under a budget. This avoids both truncation and context window overflow.
-    // If context_length is provided (from models.dev), calculate budget dynamically;
-    // otherwise fall back to 60K chars (~40K tokens, safe for most 128K models).
-    // batch_sz is used as the *max* chapters per batch (upper bound).
-    let batch_char_budget = context_length
-        .map(|ctx| calc_batch_char_budget(ctx))
-        .unwrap_or(60_000);
-    let batches: Vec<Vec<(ChapterBoundary, String)>> = {
-        let mut result: Vec<Vec<(ChapterBoundary, String)>> = Vec::new();
-        let mut current_batch: Vec<(ChapterBoundary, String)> = Vec::new();
-        let mut current_chars: usize = 0;
-
-        for (boundary, text) in &chapter_texts {
-            let ch_chars = text.chars().count();
-
-            // If adding this chapter would exceed budget AND batch is non-empty, start a new batch
-            if !current_batch.is_empty()
-                && (current_chars + ch_chars > batch_char_budget || current_batch.len() >= batch_sz)
-            {
-                result.push(std::mem::take(&mut current_batch));
-                current_chars = 0;
-            }
-
-            current_chars += ch_chars;
-            current_batch.push((boundary.clone(), text.clone()));
-        }
-
-        if !current_batch.is_empty() {
-            result.push(current_batch);
-        }
-        result
-    };
+    let (budget_plan, planned_work_items) = build_skill_analysis_budget_plan(
+        &novel_id,
+        &active_analysis_mode,
+        &chapter_texts,
+        context_length,
+        long_context_enabled,
+        requested_output_max_tokens,
+        selected_dims.len(),
+        batch_sz,
+    );
+    let output_max_tokens = budget_plan.output_tokens as u32;
+    let _ = write_yaml_file(
+        &budget_plan_path(&skill_dir, &novel_id),
+        &budget_plan,
+        "读文预算计划",
+    );
 
     let dim_ids: Vec<String> = selected_dims.iter().map(|d| d.id.clone()).collect();
 
@@ -3755,6 +4029,10 @@ pub async fn start_skill_analysis(
     let _ = std::fs::create_dir_all(&analysis_dir);
     let mut cached_results: Vec<BatchAnalysisResult> = Vec::new();
     let mut cached_batch_dims: HashMap<usize, Vec<String>> = HashMap::new(); // batch_index -> completed dim_ids
+    let current_work_by_index: HashMap<usize, WorkItemSignature> = planned_work_items
+        .iter()
+        .map(|item| (item.batch_index, work_item_signature(item)))
+        .collect();
 
     if let Ok(entries) = std::fs::read_dir(&analysis_dir) {
         for entry in entries.flatten() {
@@ -3766,7 +4044,11 @@ pub async fn start_skill_analysis(
                 if let Ok(content) = std::fs::read_to_string(&path) {
                     if let Ok(result) = serde_yaml::from_str::<BatchAnalysisResult>(&content) {
                         // Only count results for dimensions we're analyzing
-                        if dim_ids.contains(&result.dimension) {
+                        let matches_current_batch = current_work_by_index
+                            .get(&result.batch_index)
+                            .map(|signature| cached_batch_matches_signature(&result, signature))
+                            .unwrap_or(false);
+                        if dim_ids.contains(&result.dimension) && matches_current_batch {
                             cached_batch_dims
                                 .entry(result.batch_index)
                                 .or_default()
@@ -3795,16 +4077,13 @@ pub async fn start_skill_analysis(
 
     // Build work queue: skip batches that have cached results for all dimensions
     let mut work_items: VecDeque<WorkItem> = VecDeque::new();
-    for (batch_idx, batch) in batches.iter().enumerate() {
-        if !completed_batches.contains(&batch_idx) {
-            work_items.push_back(WorkItem {
-                batch_index: batch_idx,
-                chapter_texts: batch.clone(),
-            });
+    for item in planned_work_items {
+        if !completed_batches.contains(&item.batch_index) {
+            work_items.push_back(item);
         }
     }
 
-    let total_tasks = batches.len(); // total = all batches (including cached)
+    let total_tasks = budget_plan.batches.len(); // total = all batches (including cached)
     let cancelled = Arc::new(AtomicBool::new(false));
 
     let initial_workers: Vec<WorkerStatus> = (0..workers)
@@ -4015,6 +4294,15 @@ pub async fn start_skill_analysis(
                         .map(|(b, _)| b.chapter_index)
                         .unwrap_or(0);
                     let ch_count = item.chapter_texts.len();
+                    let read_timeout_secs = if item.estimated_total_request_tokens > 500_000 {
+                        420
+                    } else if item.estimated_total_request_tokens > 250_000 {
+                        300
+                    } else if item.estimated_text_tokens > 100_000 {
+                        180
+                    } else {
+                        120
+                    };
 
                     // Update worker status
                     {
@@ -4032,7 +4320,16 @@ pub async fn start_skill_analysis(
 
                     // Build chapter text
                     let mut chapters_text = String::new();
+                    let mut remaining_input_tokens = item.input_budget_tokens;
+                    let mut request_truncated = false;
                     for (boundary, text) in &item.chapter_texts {
+                        let chapter_tokens = estimate_skill_text_tokens(text);
+                        let (text_for_request, truncated) =
+                            truncate_to_estimated_tokens(text, remaining_input_tokens);
+                        request_truncated = request_truncated || truncated;
+                        remaining_input_tokens = remaining_input_tokens.saturating_sub(
+                            chapter_tokens.min(remaining_input_tokens),
+                        );
                         chapters_text.push_str(&format!(
                             "\n\n--- 第{}章 | {} | file={} | chapter_id={} | hash={} ---\n{}",
                             boundary.chapter_index,
@@ -4040,9 +4337,14 @@ pub async fn start_skill_analysis(
                             boundary.filename,
                             boundary.chapter_id,
                             boundary.content_hash,
-                            text
+                            text_for_request
                         ));
                     }
+                    let truncation_note = if request_truncated {
+                        "注意：本批至少一章因单章过长被预算层安全截断，请只基于可见原文学习写法，不要补全不可见内容。"
+                    } else {
+                        ""
+                    };
 
                     let rolling_context = if active_analysis_mode == ANALYSIS_MODE_COHERENT_SERIAL
                     {
@@ -4067,7 +4369,7 @@ pub async fn start_skill_analysis(
                         model.clone(),
                         serde_json::json!([
                             {"role": "system", "content": unified_prompt},
-                            {"role": "user", "content": format!("请分析以下章节内容（第{}章 到 第{}章，共{}章），以json格式输出：\n{}", start_ch, end_ch, ch_count, chapters_text)}
+                            {"role": "user", "content": format!("请分析以下章节内容（第{}章 到 第{}章，共{}章），以json格式输出：\n{}\n{}", start_ch, end_ch, ch_count, truncation_note, chapters_text)}
                         ]),
                         0.3,
                         output_max_tokens,
@@ -4116,7 +4418,7 @@ pub async fn start_skill_analysis(
                                 // Stream SSE chunks
                                 let mut stream = r.bytes_stream();
                                 let mut buffer = String::new();
-                                let read_timeout = std::time::Duration::from_secs(120);
+                                let read_timeout = std::time::Duration::from_secs(read_timeout_secs);
                                 let mut last_progress_emit = std::time::Instant::now();
                                 let mut stream_error: Option<String> = None;
 
@@ -4129,7 +4431,7 @@ pub async fn start_skill_analysis(
                                         Err(_) => {
                                             // Timeout
                                             if accumulated_content.is_empty() {
-                                                stream_error = Some("流式响应超时(120s无数据)".into());
+                                                stream_error = Some(format!("流式响应超时({}s无数据)", read_timeout_secs));
                                             }
                                             break 'stream_loop;
                                         }
@@ -4262,6 +4564,10 @@ pub async fn start_skill_analysis(
 
                                 let batch_result = BatchAnalysisResult {
                                     batch_index: item.batch_index,
+                                    batch_fingerprint: item.fingerprint.clone(),
+                                    start_chapter: start_ch,
+                                    end_chapter: end_ch,
+                                    chapter_hashes: batch_chapter_hashes(&item.chapter_texts),
                                     dimension: dim_id.clone(),
                                     patterns,
                                 };
@@ -5228,6 +5534,31 @@ pub fn get_writing_style_guide_internal(
 mod tests {
     use super::*;
 
+    fn test_boundary(chapter_index: usize, content: &str) -> ChapterBoundary {
+        ChapterBoundary {
+            chapter_id: format!("ch_{:04}", chapter_index),
+            filename: format!("{:03}.txt", chapter_index),
+            chapter_index,
+            title: format!("第{}章", chapter_index),
+            char_count: content.chars().count(),
+            start_offset: 0,
+            end_offset: content.chars().count(),
+            confidence: 1.0,
+            content_hash: stable_content_hash(content),
+        }
+    }
+
+    fn test_chapters(char_counts: &[usize]) -> Vec<(ChapterBoundary, String)> {
+        char_counts
+            .iter()
+            .enumerate()
+            .map(|(index, count)| {
+                let content = "风".repeat(*count);
+                (test_boundary(index + 1, &content), content)
+            })
+            .collect()
+    }
+
     fn test_kb_entry(
         dimension: &str,
         name: &str,
@@ -5250,6 +5581,117 @@ mod tests {
             quality_score: score,
             created_at: String::new(),
         }
+    }
+
+    #[test]
+    fn skill_budget_uses_long_context_with_large_output_and_headroom() {
+        let (context, output, prompt, safety, input) =
+            calc_skill_input_budget_tokens(Some(128_000), true, 300_000, 10);
+
+        assert_eq!(context, 1_000_000);
+        assert_eq!(output, 300_000);
+        assert!(safety >= 200_000);
+        assert!(prompt >= 44_000);
+        assert!(input < 500_000);
+        assert!(input > 400_000);
+        assert!(output + prompt + safety + input <= context);
+    }
+
+    #[test]
+    fn skill_budget_clamps_output_for_small_context() {
+        let (context, output, prompt, safety, input) =
+            calc_skill_input_budget_tokens(Some(32_000), false, 300_000, 10);
+
+        assert_eq!(context, 32_000);
+        assert!(output < 300_000);
+        assert!(input >= SKILL_MIN_INPUT_BUDGET_TOKENS);
+        assert!(output + prompt + safety + input <= context);
+    }
+
+    #[test]
+    fn skill_planner_packs_multiple_chapters_when_budget_allows() {
+        let chapters = test_chapters(&[5_000, 5_000, 5_000, 5_000, 5_000]);
+        let (plan, work_items) = build_skill_analysis_budget_plan(
+            "novel-1",
+            ANALYSIS_MODE_COHERENT_SERIAL,
+            &chapters,
+            Some(1_000_000),
+            true,
+            32_000,
+            3,
+            SKILL_AUTO_MAX_CHAPTERS_PER_BATCH,
+        );
+
+        assert_eq!(plan.batches.len(), 1);
+        assert_eq!(work_items.len(), 1);
+        assert_eq!(plan.batches[0].start_chapter, 1);
+        assert_eq!(plan.batches[0].end_chapter, 5);
+        assert_eq!(work_items[0].chapter_texts.len(), 5);
+    }
+
+    #[test]
+    fn skill_planner_starts_new_batch_before_budget_overflow() {
+        let chapters = test_chapters(&[11_000, 11_000, 11_000]);
+        let (plan, work_items) = build_skill_analysis_budget_plan(
+            "novel-1",
+            ANALYSIS_MODE_COHERENT_SERIAL,
+            &chapters,
+            Some(96_000),
+            false,
+            12_000,
+            2,
+            SKILL_AUTO_MAX_CHAPTERS_PER_BATCH,
+        );
+
+        assert!(plan.batches.len() >= 2);
+        assert_eq!(work_items.first().unwrap().chapter_texts.len(), 1);
+        assert!(plan.batches.iter().all(|batch| batch.estimated_text_tokens
+            <= work_items[batch.batch_index].input_budget_tokens
+            || batch.chapter_count == 1));
+    }
+
+    #[test]
+    fn skill_cache_requires_matching_batch_fingerprint() {
+        let chapters = test_chapters(&[1_000, 1_200]);
+        let (_, work_items) = build_skill_analysis_budget_plan(
+            "novel-1",
+            ANALYSIS_MODE_COHERENT_SERIAL,
+            &chapters,
+            Some(128_000),
+            false,
+            32_000,
+            2,
+            SKILL_AUTO_MAX_CHAPTERS_PER_BATCH,
+        );
+        let item = &work_items[0];
+        let matching = BatchAnalysisResult {
+            batch_index: item.batch_index,
+            batch_fingerprint: item.fingerprint.clone(),
+            start_chapter: 1,
+            end_chapter: 2,
+            chapter_hashes: batch_chapter_hashes(&item.chapter_texts),
+            dimension: "narrative_voice".into(),
+            patterns: Vec::new(),
+        };
+        let stale = BatchAnalysisResult {
+            batch_fingerprint: "old".into(),
+            ..matching.clone()
+        };
+
+        let signature = work_item_signature(item);
+
+        assert!(cached_batch_matches_signature(&matching, &signature));
+        assert!(!cached_batch_matches_signature(&stale, &signature));
+    }
+
+    #[test]
+    fn truncate_to_estimated_tokens_leaves_visible_headroom() {
+        let text = "段".repeat(1_000);
+        let (truncated, did_truncate) = truncate_to_estimated_tokens(&text, 160);
+
+        assert!(did_truncate);
+        assert!(truncated.chars().count() < text.chars().count());
+        assert!(truncated.contains("已按上下文预算截断"));
     }
 
     #[test]

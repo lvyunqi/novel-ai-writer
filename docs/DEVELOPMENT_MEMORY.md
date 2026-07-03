@@ -54,9 +54,11 @@
 - Mobile pages now hide WebView scrollbar chrome inside the mobile app shell while preserving scrolling, and About uses a more compact phone layout.
 - Tauri JavaScript packages are pinned to exact versions matching the Rust crate minor versions to avoid Android/CNB build failures from npm semver drift.
 - Mobile TXT export now explains the system save-panel permission flow before opening the picker and gives actionable guidance when Android/iOS denies writing to the selected document URI.
+- Custom Skill coherent reading now uses a conservative token-budget planner: 1M context can batch consecutive chapters into one serial call, maxTokens is safety-clamped, batch fingerprints protect resume caches, and prompts emphasize prose/style learning over plot retelling.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Optimized custom Skill reading for long-context models: coherent mode now auto-packs consecutive chapters with 20%+ safety headroom, records a Stage 0 budget plan, refreshes model context estimates, validates cache fingerprints, and focuses extraction on sentence rhythm, paragraphing, dialogue, scene, emotion, hooks, excerpts, and executable style rules.
 - Added mobile TXT export permission guidance: before export, Android/iOS users are told to choose a save location and confirm system authorization; write failures now explain how to retry with a writable location.
 - Fixed the CNB/Android Tauri version mismatch: `@tauri-apps/api`, `@tauri-apps/plugin-fs`, other Tauri plugins, and the Tauri CLI are exact-pinned so clean installs no longer pull incompatible newer minor releases.
 - Hid mobile page scrollbars and tightened the About page: Android/iOS keep touch scrolling but no longer show right-side scrollbar chrome, and the About header/cards/timer use smaller phone spacing.
@@ -111,6 +113,9 @@
 - Continue real-device mobile smoke testing for pages that still use desktop-like panels, starting with any page whose bottom controls or detail panes overlap the mobile bottom navigation.
 
 ## Verification Baseline
+- `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for long-context Skill budget planning/cache fingerprints: 23 tests.
+- `npm run build` passed for the Skill analysis UI/context-budget changes with the existing large Vite chunk warning.
+- `git diff --check -- src-tauri/src/commands/skill.rs src/lib/api.ts src/lib/llmProviders.ts src/pages/Skills.tsx` passed with only Windows LF-to-CRLF warnings.
 - `npm run build` passed for mobile TXT export permission guidance with the existing large Vite chunk warning.
 - `git diff --check -- src/pages/ProjectManagement.tsx` passed for mobile TXT export permission guidance with only Windows LF-to-CRLF warnings.
 - `npm run build` passed after Tauri package pinning with the existing large Vite chunk warning.

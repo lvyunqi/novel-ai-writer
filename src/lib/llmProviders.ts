@@ -10,7 +10,7 @@ export interface LlmProviderPreset {
 
 export const DEFAULT_LLM_MAX_TOKENS = 32000
 export const LLM_MAX_TOKENS_MIN = 1
-export const LLM_MAX_TOKENS_MAX = 200000
+export const LLM_MAX_TOKENS_MAX = 300000
 
 export const LLM_PROVIDER_PRESETS: Record<LlmProvider, LlmProviderPreset> = {
     openai: {
