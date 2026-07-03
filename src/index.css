@@ -220,6 +220,19 @@
   --mobile-nav-bottom-padding: calc(0.25rem + var(--mobile-safe-bottom));
 }
 
+.mobile-app-shell,
+.mobile-app-shell * {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.mobile-app-shell::-webkit-scrollbar,
+.mobile-app-shell *::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}
+
 .mobile-app-shell input,
 .mobile-app-shell textarea,
 .mobile-app-shell select,
