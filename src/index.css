@@ -212,6 +212,12 @@
 .mobile-app-shell {
   min-height: 100dvh;
   overscroll-behavior: none;
+  --mobile-safe-top: max(env(safe-area-inset-top), 18px);
+  --mobile-safe-bottom: env(safe-area-inset-bottom);
+  --mobile-nav-height: calc(3.35rem + var(--mobile-safe-bottom));
+  --mobile-content-top: calc(var(--mobile-safe-top) + 0.65rem);
+  --mobile-content-bottom: calc(var(--mobile-nav-height) + 0.7rem);
+  --mobile-nav-bottom-padding: calc(0.25rem + var(--mobile-safe-bottom));
 }
 
 .mobile-app-shell input,
@@ -219,4 +225,9 @@
 .mobile-app-shell select,
 .mobile-app-shell button {
   font-size: 16px;
+}
+
+.mobile-page {
+  min-height: 0;
+  padding-bottom: 0.25rem;
 }

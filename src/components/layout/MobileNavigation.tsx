@@ -57,16 +57,16 @@ export function MobileNavigation() {
             {moreOpen && (
                 <button
                     aria-label="关闭更多菜单"
-                    className="fixed inset-0 bottom-[calc(4.5rem+env(safe-area-inset-bottom))] bg-background/40 backdrop-blur-sm"
+                    className="fixed inset-0 bottom-[var(--mobile-nav-height)] bg-background/40 backdrop-blur-sm"
                     onClick={() => setMoreOpen(false)}
                 />
             )}
 
             {moreOpen && (
-                <div className="mx-3 mb-2 rounded-2xl border border-border/70 bg-background/95 p-3 shadow-2xl backdrop-blur-xl">
+                <div className="mx-3 mb-2 rounded-xl border border-border/70 bg-background/95 p-2.5 shadow-2xl backdrop-blur-xl">
                     {bookTitle && (
-                        <div className="mb-2 flex items-center gap-2 rounded-xl bg-primary/5 px-3 py-2 text-xs font-medium text-primary">
-                            <Layers className="h-4 w-4 shrink-0" />
+                        <div className="mb-2 flex items-center gap-2 rounded-lg bg-primary/5 px-3 py-2 text-xs font-medium text-primary">
+                            <Layers className="h-[18px] w-[18px] shrink-0" />
                             <span className="truncate">{bookTitle}</span>
                         </div>
                     )}
@@ -79,13 +79,13 @@ export function MobileNavigation() {
                                     key={item.id}
                                     onClick={() => selectPanel(item.id as ActivePanel)}
                                     className={cn(
-                                        'flex min-h-14 flex-col items-center justify-center gap-1 rounded-xl border text-xs transition-colors',
+                                        'flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-lg border text-xs transition-colors',
                                         isActive
                                             ? 'border-primary/30 bg-primary/10 text-primary'
                                             : 'border-border/50 bg-muted/20 text-muted-foreground hover:bg-muted/50 hover:text-foreground'
                                     )}
                                 >
-                                    <Icon className="h-5 w-5" />
+                                    <Icon className="h-[18px] w-[18px]" />
                                     <span>{item.label}</span>
                                 </button>
                             )
@@ -94,7 +94,7 @@ export function MobileNavigation() {
                 </div>
             )}
 
-            <nav className="border-t border-border/70 bg-background/95 px-2 pb-[calc(0.45rem+env(safe-area-inset-bottom))] pt-2 shadow-[0_-12px_30px_rgba(0,0,0,0.18)] backdrop-blur-xl">
+            <nav className="border-t border-border/70 bg-background/95 px-2 pb-[var(--mobile-nav-bottom-padding)] pt-1.5 shadow-[0_-8px_24px_rgba(0,0,0,0.16)] backdrop-blur-xl">
                 <div className="grid grid-cols-5 gap-1">
                     {primaryItems.map((item) => {
                         const Icon = item.icon
@@ -111,13 +111,13 @@ export function MobileNavigation() {
                                     selectPanel(item.id as ActivePanel)
                                 }}
                                 className={cn(
-                                    'flex min-h-14 flex-col items-center justify-center gap-1 rounded-xl text-[11px] font-medium transition-colors',
+                                    'flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-medium transition-colors',
                                     isActive
                                         ? 'bg-primary text-primary-foreground'
                                         : 'text-muted-foreground hover:bg-muted hover:text-foreground'
                                 )}
                             >
-                                <Icon className="h-5 w-5" />
+                                <Icon className="h-[18px] w-[18px]" />
                                 <span>{item.label}</span>
                             </button>
                         )

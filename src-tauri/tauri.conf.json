@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "ZhiMeng",
+  "productName": "织梦",
   "version": "0.2.0",
   "identifier": "com.administrator.tauri-app",
   "build": {

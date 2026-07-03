@@ -60,13 +60,13 @@ export function AppLayout({ children }: AppLayoutProps) {
                 <motion.main
                     className={cn(
                         "flex-1 overflow-y-auto overflow-x-hidden relative",
-                        isMobile && "pb-[calc(4.9rem+env(safe-area-inset-bottom))]"
+                        isMobile && "pb-[var(--mobile-content-bottom)]"
                     )}
                     initial={{ opacity: 0, scale: 0.98 }}
                     animate={{ opacity: 1, scale: 1 }}
                     transition={{ duration: 0.4, ease: "easeOut" }}
                 >
-                    <div className={cn("h-full w-full", isMobile ? "p-3 pt-[calc(0.75rem+env(safe-area-inset-top))]" : "p-6")}>
+                    <div className={cn("h-full w-full", isMobile ? "mobile-page p-3 pt-[var(--mobile-content-top)]" : "p-6")}>
                         {children}
                     </div>
                 </motion.main>

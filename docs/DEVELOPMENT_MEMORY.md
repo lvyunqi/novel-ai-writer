@@ -40,6 +40,7 @@
 - Mobile knowledge/skills P1 first pass is implemented: Knowledge Base and Skills use mobile-aware headers, single-column forms/details, touch-visible actions, compact dialogs, and wrapped analysis/import progress layouts while desktop layouts are preserved.
 - Mobile project backup P2 first pass is implemented: backend zip export/import protects project structure and paths, while the mobile Project page can export the active project backup and import a valid backup into the internal project library without overwriting existing projects.
 - Mobile P3 release quality line is documented in `docs/MOBILE_RELEASE_CHECKLIST.md`, covering fixed real-device checks for first launch, model settings, initialization, outline, writing, quality review, save/restart persistence, backup/import, orientation, keyboard, and desktop regression.
+- Mobile UI polish is implemented for safe-area layout: top content uses a larger status-bar offset, bottom navigation is shorter, mobile pages reserve consistent bottom space, and the Inspiration assistant uses a single-column mobile chat layout with compact template chips.
 - Mobile release CI now preflights Android PKCS12 signing secrets before APK signing and pins the iOS simulator build to `macos-15` / Xcode 16.4 to avoid Xcode 26 Swift compatibility linker failures.
 - CNB is now the intended release-build home: `.cnb.yml` defines development workspace setup, main/PR verification, daily health checks, manual verification, manual Android release, and web-triggered Android release; `.cnb/web_trigger.yml` exposes the release button, and `docs/CNB_PIPELINE.md` documents CNB signing secrets and artifact expectations.
 - CNB Android release defaults to a single `aarch64` target and cleans generated JNI intermediates before release/debug builds to avoid Tauri/Gradle duplicate `libtauri_app_lib.so` resources during split-per-ABI builds.
@@ -47,6 +48,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Polished mobile shell and Inspiration layout: added viewport-fit safe-area handling, reduced bottom nav height, moved the mobile Inspiration page to a compact single-column chat flow, and changed app/browser product naming to Chinese `织梦`.
 - Hardened CNB Android signing after the server build reached `apksigner`: release APK signing now falls back across likely PKCS12 key-password modes and emits sanitized attempt logs when all candidates fail.
 - Fixed CNB Android packaging after the first server build: release generation no longer uses all-ABI `--split-per-abi`; it builds the arm64 target explicitly and cleans Android JNI intermediates before each Tauri build pass.
 - Expanded the CNB release pipeline using the AcmeCore pattern: development workspace setup, main/PR checks, daily health checks, manual verification, Android release script with signing preflight, CNB Release/attachments upload stages, web trigger button, and CNB-specific setup documentation.
@@ -91,6 +93,7 @@
 - Push `main` to CNB, configure the private CNB signing-secret import, then run the “构建 Android 发布包” web trigger and inspect `android-latest` artifacts.
 
 ## Verification Baseline
+- `npm run build` passed for mobile shell/Inspiration layout and app naming polish with the existing large Vite chunk warning.
 - YAML/script review passed locally for the CNB pipeline files; full CNB validation requires pushing to CNB and running the web trigger because CNB syntax and attachments are evaluated server-side.
 - `git diff --check -- .github/workflows/build.yml` passed for the mobile CI signing/Xcode fix with only Windows LF-to-CRLF warnings.
 - `npm run build` passed for mobile P3 documentation-only completion with the existing large Vite chunk warning.

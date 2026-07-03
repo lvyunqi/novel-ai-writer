@@ -28,6 +28,7 @@ import { useAppStore } from '../store'
 import { cn } from '../lib/utils'
 import { showToast } from '../components/ui/ToastContainer'
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders'
+import { isMobilePlatform } from '../lib/platform'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import './Inspiration.css'
@@ -67,6 +68,7 @@ const INSPIRATION_SYSTEM_PROMPT = `你是一个知识渊博、富有创造力的
 你的目标是成为作者大脑的延伸，不仅提供答案，更要激发灵感。`;
 
 export function Inspiration() {
+    const isMobile = isMobilePlatform()
     const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, setLlmModel } = useAppStore()
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint)
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint)
@@ -77,7 +79,7 @@ export function Inspiration() {
     const [isStreaming, setIsStreaming] = useState(false)
     const [availableModels, setAvailableModels] = useState<string[]>([])
     const [isFetchingModels, setIsFetchingModels] = useState(false)
-    const [isSidebarOpen, setIsSidebarOpen] = useState(true)
+    const [isSidebarOpen, setIsSidebarOpen] = useState(!isMobile)
     const [agentActions, setAgentActions] = useState<string[]>([])
 
     const messagesContainerRef = useRef<HTMLDivElement>(null)
@@ -90,8 +92,8 @@ export function Inspiration() {
         const el = textareaRef.current
         if (!el) return
         el.style.height = 'auto'
-        el.style.height = Math.min(el.scrollHeight, 144) + 'px' // max ~6 lines
-    }, [])
+        el.style.height = Math.min(el.scrollHeight, isMobile ? 112 : 144) + 'px'
+    }, [isMobile])
 
     // 获取并载入会话
     const loadSessions = async () => {
@@ -169,6 +171,12 @@ export function Inspiration() {
     useEffect(() => {
         loadSessions()
     }, [projectPath])
+
+    useEffect(() => {
+        if (isMobile) {
+            setIsSidebarOpen(false)
+        }
+    }, [isMobile])
 
     useEffect(() => {
         currentMessagesRef.current = messages
@@ -307,116 +315,170 @@ export function Inspiration() {
     }, [input, isStreaming, messages, fallbackEndpoint, llmApiKey, llmModel, fallbackModel, llmProxyEnabled, llmProxyUrl, llmLongContextEnabled, llmMaxTokens, projectPath, sessions, currentSessionId])
 
     return (
-        <div className="h-full flex gap-4 overflow-hidden">
+        <div className={cn("h-full min-h-0 flex overflow-hidden", isMobile ? "flex-col gap-3" : "gap-4")}>
             {/* Sidebar: Session History */}
-            <motion.div
-                initial={false}
-                animate={{ width: isSidebarOpen ? 260 : 0, opacity: isSidebarOpen ? 1 : 0 }}
-                className="flex flex-col gap-4 overflow-hidden"
-            >
-                <div className="glass-panel rounded-2xl border-primary/10 shadow-lg flex flex-col h-full overflow-hidden">
-                    <div className="p-4 border-b border-border/50 flex items-center justify-between shrink-0">
-                        <div className="flex items-center gap-2">
-                            <History className="w-4 h-4 text-primary" />
-                            <span className="text-xs font-bold font-mono tracking-tighter uppercase">会话历史</span>
-                        </div>
-                        <button
-                            onClick={createNewSession}
-                            className="p-1.5 hover:bg-primary/10 text-primary rounded-lg transition-colors"
-                            title="新建会话"
-                        >
-                            <Plus className="w-4 h-4" />
-                        </button>
-                    </div>
-
-                    <div className="flex-1 overflow-y-auto p-2 space-y-1 scrollbar-hide">
-                        {sessions.map(s => (
-                            <div
-                                key={s.id}
-                                onClick={() => {
-                                    setCurrentSessionId(s.id)
-                                    setMessages(s.messages)
-                                }}
-                                className={cn(
-                                    "group relative p-3 rounded-xl cursor-pointer transition-all border border-transparent",
-                                    currentSessionId === s.id
-                                        ? "bg-primary/10 border-primary/20 text-primary"
-                                        : "hover:bg-muted/50 text-muted-foreground hover:text-foreground"
-                                )}
-                            >
-                                <div className="text-xs font-medium truncate pr-16">{s.title}</div>
-                                <div className="text-[10px] opacity-50 mt-1 font-mono">{new Date(s.updated_at).toLocaleDateString()}</div>
-
-                                <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                                    <button
-                                        onClick={(e) => renameSession(s.id, e)}
-                                        className="p-1 hover:bg-primary/20 rounded text-primary"
-                                    >
-                                        <Edit2 className="w-3 h-3" />
-                                    </button>
-                                    <button
-                                        onClick={(e) => deleteSession(s.id, e)}
-                                        className="p-1 hover:bg-rose-500/20 rounded text-rose-500"
-                                    >
-                                        <Trash2 className="w-3 h-3" />
-                                    </button>
-                                </div>
+            {!isMobile && (
+                <motion.div
+                    initial={false}
+                    animate={{ width: isSidebarOpen ? 260 : 0, opacity: isSidebarOpen ? 1 : 0 }}
+                    className="flex flex-col gap-4 overflow-hidden"
+                >
+                    <div className="glass-panel rounded-2xl border-primary/10 shadow-lg flex flex-col h-full overflow-hidden">
+                        <div className="p-4 border-b border-border/50 flex items-center justify-between shrink-0">
+                            <div className="flex items-center gap-2">
+                                <History className="w-4 h-4 text-primary" />
+                                <span className="text-xs font-bold font-mono tracking-tighter uppercase">会话历史</span>
                             </div>
-                        ))}
-                    </div>
-                </div>
-            </motion.div>
+                            <button
+                                onClick={createNewSession}
+                                className="p-1.5 hover:bg-primary/10 text-primary rounded-lg transition-colors"
+                                title="新建会话"
+                            >
+                                <Plus className="w-4 h-4" />
+                            </button>
+                        </div>
 
-            <button
-                onClick={() => setIsSidebarOpen(!isSidebarOpen)}
-                className="self-center p-1 rounded-full hover:bg-muted transition-colors text-muted-foreground z-10"
-            >
-                {isSidebarOpen ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
-            </button>
+                        <div className="flex-1 overflow-y-auto p-2 space-y-1 scrollbar-hide">
+                            {sessions.map(s => (
+                                <div
+                                    key={s.id}
+                                    onClick={() => {
+                                        setCurrentSessionId(s.id)
+                                        setMessages(s.messages)
+                                    }}
+                                    className={cn(
+                                        "group relative p-3 rounded-xl cursor-pointer transition-all border border-transparent",
+                                        currentSessionId === s.id
+                                            ? "bg-primary/10 border-primary/20 text-primary"
+                                            : "hover:bg-muted/50 text-muted-foreground hover:text-foreground"
+                                    )}
+                                >
+                                    <div className="text-xs font-medium truncate pr-16">{s.title}</div>
+                                    <div className="text-[10px] opacity-50 mt-1 font-mono">{new Date(s.updated_at).toLocaleDateString()}</div>
+
+                                    <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                                        <button
+                                            onClick={(e) => renameSession(s.id, e)}
+                                            className="p-1 hover:bg-primary/20 rounded text-primary"
+                                        >
+                                            <Edit2 className="w-3 h-3" />
+                                        </button>
+                                        <button
+                                            onClick={(e) => deleteSession(s.id, e)}
+                                            className="p-1 hover:bg-rose-500/20 rounded text-rose-500"
+                                        >
+                                            <Trash2 className="w-3 h-3" />
+                                        </button>
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                </motion.div>
+            )}
+
+            {!isMobile && (
+                <button
+                    onClick={() => setIsSidebarOpen(!isSidebarOpen)}
+                    className="self-center p-1 rounded-full hover:bg-muted transition-colors text-muted-foreground z-10"
+                >
+                    {isSidebarOpen ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                </button>
+            )}
 
             {/* Main Content */}
-            <div className="flex-1 flex flex-col space-y-4 overflow-hidden">
+            <div className={cn("flex-1 min-h-0 flex flex-col overflow-hidden", isMobile ? "gap-3" : "space-y-4")}>
                 {/* Header */}
-                <div className="flex items-center justify-between glass-panel p-4 rounded-2xl border-primary/10 shadow-lg flex-shrink-0">
-                    <div className="flex items-center gap-3">
-                        <div className="p-2 bg-primary/10 rounded-lg">
-                            <Lightbulb className="w-5 h-5 text-primary" />
+                <div className={cn(
+                    "glass-panel border-primary/10 shadow-lg flex-shrink-0",
+                    isMobile ? "rounded-xl p-3" : "rounded-2xl p-4"
+                )}>
+                    <div className={cn("flex gap-3", isMobile ? "items-start justify-between" : "items-center justify-between")}>
+                        <div className="flex min-w-0 items-center gap-3">
+                            <div className={cn("bg-primary/10 rounded-lg shrink-0", isMobile ? "p-2" : "p-2")}>
+                                <Lightbulb className="w-5 h-5 text-primary" />
+                            </div>
+                            <div className="min-w-0">
+                                <h2 className={cn("font-bold truncate", isMobile ? "text-base" : "text-lg")}>灵感辅助</h2>
+                                {!isMobile && <p className="text-[10px] text-muted-foreground uppercase tracking-widest">Inspiration Brainstorming Assistant</p>}
+                                {isMobile && <p className="text-xs text-muted-foreground truncate">AI 对话 · 剧情与设定推演</p>}
+                            </div>
                         </div>
-                        <div>
-                            <h2 className="text-lg font-bold">灵感辅助</h2>
-                            <p className="text-[10px] text-muted-foreground uppercase tracking-widest">Inspiration Brainstorming Assistant</p>
+
+                        <div className={cn("flex items-center gap-2", isMobile && "shrink-0")}>
+                            {!isMobile && (
+                                <div className="relative group">
+                                    <select
+                                        value={llmModel}
+                                        onChange={(e) => setLlmModel(e.target.value)}
+                                        className="appearance-none bg-muted/30 border border-border/50 rounded-lg px-4 py-1.5 pr-8 text-xs font-medium focus:outline-none focus:ring-1 focus:ring-primary/50 cursor-pointer min-w-[160px]"
+                                    >
+                                        {!llmModel && <option value="">选择模型...</option>}
+                                        {availableModels.map(m => (
+                                            <option key={m} value={m}>{m}</option>
+                                        ))}
+                                    </select>
+                                    <ChevronDown className="absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground pointer-events-none" />
+                                </div>
+                            )}
+                            <button
+                                onClick={createNewSession}
+                                className="p-2 rounded-lg hover:bg-primary/10 text-primary transition-colors"
+                                title="新建会话"
+                            >
+                                <Plus className="w-4 h-4" />
+                            </button>
+                            <button
+                                onClick={fetchModels}
+                                disabled={isFetchingModels}
+                                className="p-2 rounded-lg hover:bg-muted transition-colors text-muted-foreground"
+                                title="刷新模型列表"
+                            >
+                                <RefreshCcw className={cn("w-4 h-4", isFetchingModels && "animate-spin")} />
+                            </button>
                         </div>
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    {isMobile && (
                         <div className="relative group">
                             <select
                                 value={llmModel}
                                 onChange={(e) => setLlmModel(e.target.value)}
-                                className="appearance-none bg-muted/30 border border-border/50 rounded-lg px-4 py-1.5 pr-8 text-xs font-medium focus:outline-none focus:ring-1 focus:ring-primary/50 cursor-pointer min-w-[160px]"
+                                className="mt-3 w-full appearance-none bg-muted/30 border border-border/50 rounded-lg px-3 py-2 pr-8 text-xs font-medium focus:outline-none focus:ring-1 focus:ring-primary/50 cursor-pointer"
                             >
                                 {!llmModel && <option value="">选择模型...</option>}
                                 {availableModels.map(m => (
                                     <option key={m} value={m}>{m}</option>
                                 ))}
                             </select>
-                            <ChevronDown className="absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground pointer-events-none" />
+                            <ChevronDown className="absolute right-2 bottom-2.5 w-3.5 h-3.5 text-muted-foreground pointer-events-none" />
                         </div>
-                        <button
-                            onClick={fetchModels}
-                            disabled={isFetchingModels}
-                            className="p-1.5 rounded-lg hover:bg-muted transition-colors text-muted-foreground"
-                            title="刷新模型列表"
-                        >
-                            <RefreshCcw className={cn("w-4 h-4", isFetchingModels && "animate-spin")} />
-                        </button>
-                    </div>
+                    )}
                 </div>
 
-                <div className="flex-1 flex gap-4 overflow-hidden">
+                {isMobile && (
+                    <div className="flex shrink-0 gap-2 overflow-x-auto no-scrollbar pb-0.5">
+                        {INSPIRATION_TEMPLATES.map(tpl => (
+                            <button
+                                key={tpl.id}
+                                onClick={() => handleSubmit(tpl.prompt)}
+                                disabled={isStreaming}
+                                className="flex min-w-[7.2rem] items-center gap-2 rounded-xl border border-border/50 bg-muted/10 px-3 py-2 text-left transition-colors disabled:opacity-50"
+                            >
+                                <tpl.icon className="h-4 w-4 shrink-0 text-primary/70" />
+                                <span className="text-xs font-semibold">{tpl.label}</span>
+                            </button>
+                        ))}
+                    </div>
+                )}
+
+                <div className={cn("flex-1 min-h-0 flex overflow-hidden", isMobile ? "gap-0" : "gap-4")}>
                     {/* Chat Window */}
-                    <div className="flex-1 glass-panel rounded-2xl border-primary/5 shadow-xl flex flex-col overflow-hidden relative">
-                        <div ref={messagesContainerRef} className="flex-1 overflow-y-auto p-6 space-y-6 scroll-smooth">
+                    <div className={cn(
+                        "flex-1 glass-panel border-primary/5 shadow-xl flex flex-col overflow-hidden relative",
+                        isMobile ? "rounded-xl" : "rounded-2xl"
+                    )}>
+                        <div ref={messagesContainerRef} className={cn("flex-1 overflow-y-auto space-y-6 scroll-smooth", isMobile ? "p-3" : "p-6")}>
                             <AnimatePresence initial={false}>
                                 {messages.map((msg, i) => (
                                     <motion.div
@@ -424,7 +486,8 @@ export function Inspiration() {
                                         initial={{ opacity: 0, y: 10 }}
                                         animate={{ opacity: 1, y: 0 }}
                                         className={cn(
-                                            "flex gap-4 max-w-[90%]",
+                                            "flex gap-4",
+                                            isMobile ? "max-w-[96%]" : "max-w-[90%]",
                                             msg.role === 'user' ? "ml-auto flex-row-reverse" : "mr-auto"
                                         )}
                                     >
@@ -439,7 +502,8 @@ export function Inspiration() {
                                             msg.role === 'user' ? "items-end" : "items-start"
                                         )}>
                                             <div className={cn(
-                                                "px-4 py-2.5 rounded-2xl text-sm leading-loose",
+                                                "rounded-2xl text-sm leading-loose",
+                                                isMobile ? "px-3 py-2" : "px-4 py-2.5",
                                                 msg.role === 'user'
                                                     ? "bg-primary text-primary-foreground rounded-tr-sm shadow-md"
                                                     : "bg-muted/40 text-foreground/90 border border-border/50 rounded-tl-sm"
@@ -515,7 +579,7 @@ export function Inspiration() {
                         </div>
 
                         {/* Input Area */}
-                        <div className="p-4 border-t border-border/50 bg-background/50 backdrop-blur-md">
+                        <div className={cn("border-t border-border/50 bg-background/50 backdrop-blur-md", isMobile ? "p-3" : "p-4")}>
                             <form
                                 onSubmit={(e) => { e.preventDefault(); handleSubmit() }}
                                 className="relative flex items-end gap-2"
@@ -537,7 +601,10 @@ export function Inspiration() {
                                                 handleSubmit()
                                             }
                                         }}
-                                        className="w-full bg-muted/30 border border-border/50 rounded-xl pl-4 pr-12 py-3 focus:outline-none focus:ring-1 focus:ring-primary/40 text-sm resize-none min-h-[48px] max-h-36 transition-all scrollbar-hide"
+                                        className={cn(
+                                            "w-full bg-muted/30 border border-border/50 rounded-xl pl-4 pr-12 focus:outline-none focus:ring-1 focus:ring-primary/40 text-sm resize-none transition-all scrollbar-hide",
+                                            isMobile ? "min-h-[44px] max-h-28 py-2.5" : "min-h-[48px] max-h-36 py-3"
+                                        )}
                                     />
                                     <button
                                         type="submit"
@@ -552,7 +619,7 @@ export function Inspiration() {
                     </div>
 
                     {/* Right: Templates */}
-                    <div className="w-64 flex flex-col gap-3 shrink-0">
+                    {!isMobile && <div className="w-64 flex flex-col gap-3 shrink-0">
                         <div className="text-[10px] font-bold text-muted-foreground tracking-widest px-1 uppercase">灵感快捷模板</div>
                         {INSPIRATION_TEMPLATES.map(tpl => (
                             <button
@@ -576,7 +643,7 @@ export function Inspiration() {
                                 助手已获取项目查询权限，它在建议时会参考你的已有章节、大纲及知识库设定。
                             </p>
                         </div>
-                    </div>
+                    </div>}
                 </div>
             </div>
         </div>
