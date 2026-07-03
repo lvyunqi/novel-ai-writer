@@ -48,9 +48,11 @@
 - CNB Android signing now retries PKCS12 private-key resolution with `ANDROID_KEY_PASSWORD`, `ANDROID_KEYSTORE_PASSWORD`, and apksigner default key-password mode to handle mismatched/blank key-password secrets more gracefully.
 - Outline Editor action feedback is implemented: save, add/delete structure, AI detail expansion, volume deepening, batch chapter outlines, and batch naming now show loading states plus success/failure toasts instead of silent failures or blocking alerts.
 - Mobile Skill TXT import now avoids leaking Android `content://` URIs into the UI/import parser: mobile file selection reads TXT content in the frontend, shows a decoded friendly filename/title, and sends text content to backend preview/import commands while desktop keeps path-based import.
+- Writing contract confirmation now binds to the current context-preview signature instead of forcing a fresh preview/hash comparison on every generate click, preventing false "context expired" loops on desktop and mobile.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Fixed writing contract false-expiry loops: confirmed contracts now store a preview signature and remain valid until the user refreshes context, edits contract fields, changes chapter/skills/context mode, or otherwise changes the current preview state.
 - Fixed mobile custom Skill TXT import: Android now displays friendly filenames instead of `content://...`, auto-fills readable book titles, previews/imports from file content, and backend Skill import has shared text-content parsing commands for mobile.
 - Added Outline Editor action feedback: AI/generation actions now swap icons to loading spinners, save/structure buttons show in-progress labels, and success/failure/warning outcomes are surfaced through Toast messages.
 - Added a CNB `tag_push` Android release entry so pushing `vX.Y.Z` to CNB builds signed arm64 APK/AAB artifacts and uploads them to the matching CNB Release.

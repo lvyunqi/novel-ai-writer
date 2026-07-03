@@ -230,6 +230,8 @@ export function Write() {
         endingHook: '',
     });
     const [isContractConfirmed, setIsContractConfirmed] = useState(false);
+    const [confirmedContextSignature, setConfirmedContextSignature] = useState<string | null>(null);
+    const [confirmedContractAt, setConfirmedContractAt] = useState<string | null>(null);
     const [qualityReport, setQualityReport] = useState<QualityReport | null>(null);
     const [isCheckingQuality, setIsCheckingQuality] = useState(false);
     const [qualityError, setQualityError] = useState('');
@@ -251,6 +253,7 @@ export function Write() {
     const activeSkills = effectiveActiveSkillIds
         .map(id => availableSkills.find(skill => skill.id === id))
         .filter((skill): skill is SkillMeta => Boolean(skill));
+    const activeSkillSignature = effectiveActiveSkillIds.join('|');
 
     // 自动保存 + dirty 标记
     const [isDirty, setIsDirty] = useState(false);
@@ -402,12 +405,16 @@ export function Write() {
             endingHook: contract?.ending_hook || '',
         });
         setIsContractConfirmed(false);
+        setConfirmedContextSignature(null);
+        setConfirmedContractAt(null);
         setContextPreviewStale(false);
     }, []);
 
     const updateContractDraft = useCallback((patch: Partial<typeof contractDraft>) => {
         setContractDraft(prev => ({ ...prev, ...patch }));
         setIsContractConfirmed(false);
+        setConfirmedContextSignature(null);
+        setConfirmedContractAt(null);
     }, []);
 
     const buildConfirmedContextPack = useCallback((): ChapterContextPreview | null => {
@@ -429,10 +436,42 @@ export function Write() {
             source_refs: {
                 ...(contextPreview.source_refs || {}),
                 writing_prompt_version: WRITING_PROMPT_VERSION,
-                contract_confirmed_at: new Date().toISOString(),
+                contract_confirmed_at: confirmedContractAt || new Date().toISOString(),
             },
         };
-    }, [contextPreview, contractDraft]);
+    }, [contextPreview, contractDraft, confirmedContractAt]);
+
+    const buildContextConfirmationSignature = useCallback((preview: ChapterContextPreview | null = contextPreview) => {
+        if (!preview || !selectedChapter) return '';
+        return JSON.stringify({
+            chapter_id: selectedChapter.chapId,
+            volume_id: selectedChapter.volId,
+            context_hash: preview.budget?.hash || '',
+            context_version: preview.context_pack_version,
+            prompt_version: WRITING_PROMPT_VERSION,
+            long_context: llmLongContextEnabled,
+            active_skill_ids: activeSkillSignature,
+        });
+    }, [activeSkillSignature, contextPreview, llmLongContextEnabled, selectedChapter]);
+
+    const isCurrentContractConfirmed = Boolean(
+        isContractConfirmed
+        && confirmedContextSignature
+        && confirmedContextSignature === buildContextConfirmationSignature()
+    );
+
+    const handleConfirmContract = useCallback(() => {
+        const signature = buildContextConfirmationSignature();
+        if (!signature) {
+            showToast('请先刷新上下文预览，再确认本章契约', 'warning');
+            return;
+        }
+        setConfirmedContractAt(new Date().toISOString());
+        setConfirmedContextSignature(signature);
+        setIsContractConfirmed(true);
+        setContextPreviewStale(false);
+        showToast('本章契约已确认，生成时将作为最高上下文写入请求', 'success');
+    }, [buildContextConfirmationSignature]);
 
     const handleCopyContextPreview = useCallback(async () => {
         const pack = buildConfirmedContextPack();
@@ -826,6 +865,8 @@ export function Write() {
         setContextPreviewError('');
         setContextPreviewStale(false);
         setIsContractConfirmed(false);
+        setConfirmedContextSignature(null);
+        setConfirmedContractAt(null);
         setContractDraft({
             targetWords: '',
             sceneFunction: '',
@@ -1189,37 +1230,15 @@ export function Write() {
             return null;
         }
 
-        if (!isContractConfirmed) {
+        if (!isCurrentContractConfirmed) {
             setRightPanelMode('review');
             showToast('请先确认本章契约，避免模型读取未确认的上下文', 'warning');
             return null;
         }
 
-        const previewChapIndex = getSelectedVolumeChapterIndex();
-        const freshPreview = await previewChapterContext(
-            projectPath,
-            selectedChapter.volTitle,
-            selectedChapter.volTitle.replace(/[\\/:*?"<>|]/g, '_'),
-            selectedChapter.node.title,
-            selectedChapter.chapId,
-            chapterFilename(selectedChapter.node.title),
-            previewChapIndex,
-            selectedChapter.node.characters_involved || [],
-            llmLongContextEnabled,
-            effectiveActiveSkillIds
-        );
-        if (!freshPreview) {
-            showToast('上下文过期检查失败，请重新刷新上下文预览', 'error');
-            return null;
-        }
-        const currentHash = contextPreview.budget?.hash;
-        const freshHash = freshPreview.budget?.hash;
-        if (currentHash && freshHash && currentHash !== freshHash) {
-            setContextPreview(freshPreview);
-            setContextPreviewStale(true);
-            setIsContractConfirmed(false);
+        if (contextPreviewStale) {
             setRightPanelMode('review');
-            showToast('项目内容已变化，上下文预览已过期，请复核契约后再生成', 'warning');
+            showToast('上下文预览已标记为过期，请刷新并重新确认契约后再生成', 'warning');
             return null;
         }
 
@@ -1908,7 +1927,7 @@ export function Write() {
                                                     项目文件已变化，请复核并重新确认契约后再生成。
                                                 </div>
                                             )}
-                                            <div className={`rounded-lg border p-3 space-y-3 ${isContractConfirmed ? 'border-green-500/25 bg-green-500/10' : 'border-border/50 bg-muted/25'}`}>
+                                            <div className={`rounded-lg border p-3 space-y-3 ${isCurrentContractConfirmed ? 'border-green-500/25 bg-green-500/10' : 'border-border/50 bg-muted/25'}`}>
                                                 <div className="flex items-center justify-between text-[11px] text-muted-foreground">
                                                     <span>
                                                         v{contextPreview.context_pack_version} · {WRITING_PROMPT_VERSION} · {contextPreview.budget?.estimated_tokens || 0} tokens / {contextPreview.budget?.estimated_chars || 0} chars
@@ -1947,8 +1966,8 @@ export function Write() {
                                                 )}
                                                 <div className="flex items-center justify-between">
                                                     <div className="text-xs font-semibold text-foreground">本章契约</div>
-                                                    <span className={`text-[10px] ${isContractConfirmed ? 'text-green-500' : 'text-amber-500'}`}>
-                                                        {isContractConfirmed ? '已确认' : '待确认'}
+                                                    <span className={`text-[10px] ${isCurrentContractConfirmed ? 'text-green-500' : 'text-amber-500'}`}>
+                                                        {isCurrentContractConfirmed ? '已确认' : '待确认'}
                                                     </span>
                                                 </div>
                                                 <div className="grid grid-cols-[4.5rem_1fr] gap-2 items-center">
@@ -2010,11 +2029,7 @@ export function Write() {
                                                     />
                                                 </div>
                                                 <button
-                                                    onClick={() => {
-                                                        setIsContractConfirmed(true);
-                                                        setContextPreviewStale(false);
-                                                        showToast('本章契约已确认，生成时将作为最高上下文写入请求', 'success');
-                                                    }}
+                                                    onClick={handleConfirmContract}
                                                     className="w-full flex items-center justify-center px-3 py-1.5 bg-primary/10 text-primary rounded-md hover:bg-primary/20 transition-colors text-[11px] font-medium"
                                                 >
                                                     <Check className="w-3 h-3 mr-1" />
