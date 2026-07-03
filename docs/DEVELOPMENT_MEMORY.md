@@ -35,9 +35,11 @@
 - P5 Stage 3 global skill synthesis is implemented: style summaries now carry v2 structured fields for style portrait, pacing, emotion, character, dialogue, ending hooks, and banned-writing patterns, and context preview consumes those fields as executable directives.
 - P7 writing-page ergonomics is implemented: the right panel is split into writing preparation, generation review, and long-term memory tabs while keeping the main editor and one-click generation as the primary workflow.
 - Mobile adaptation P0 is implemented with a dedicated TODO in `docs/MOBILE_ADAPTATION_TODO.md`: Android/iOS hide desktop window chrome/sidebar, use bottom navigation, and create/list projects from the app internal projects directory instead of requiring a manual folder path.
+- Mobile writing-page P1 first pass is implemented: on Android/iOS the chapter catalog becomes a collapsible top panel, the writing assistant becomes a below-editor work panel, and the text editor keeps the main focus area with mobile status chips.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added mobile writing-page P1 first pass: Write now uses mobile-specific defaults and responsive layout classes, closes the chapter catalog after selecting a chapter, shows mobile status chips, keeps desktop sidebars unchanged, and turns the right assistant into a below-editor panel on phones.
 - Added mobile adaptation P0: documented the mobile roadmap/TODO, added user-agent platform detection, mobile bottom navigation, safe-area app shell, internal project-library Tauri commands, mobile project listing, and mobile initialization flow that creates projects under app data without folder picking.
 - Added initialization-direction injection for writing: ContextPackV2 now carries a compact `project_bible` from `config/theme.yaml`, final/tool/frontend writing prompts treat it as whole-book direction, Write shows an "全书方向 · 已注入" preview, and project style skill creation/migration seeds concrete direction from theme.yaml instead of a generic style summary.
 - Fixed combined quality-state handling after AI review: the Write page now merges local and AI review status, blocks long-term-memory extraction when AI review still warns, and passes the AI review report plus current draft into quality-repair prompts so issues like inconsistent character names can be repaired from the original text.
@@ -70,9 +72,11 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Implement mobile P1 write-page layout from `docs/MOBILE_ADAPTATION_TODO.md`: single-column writing workflow, touch-friendly context/quality/state panels, and bottom-action spacing above the mobile navigation.
+- Implement mobile P1 outline-page layout from `docs/MOBILE_ADAPTATION_TODO.md`: foldable volume tree, touch-friendly chapter detail editing, and generation actions scoped to the selected volume/chapter.
 
 ## Verification Baseline
+- `npm run build` passed for the mobile Write page P1 layout with the existing large Vite chunk warning.
+- `git diff --check -- src/pages/Write.tsx` passed with only Windows LF-to-CRLF warnings.
 - `npm run build` passed for mobile adaptation P0 with the existing large Vite chunk warning.
 - `cargo check --manifest-path src-tauri/Cargo.toml` passed for mobile internal-project commands.
 - `rustfmt --edition 2021 --check src-tauri\src\commands\ai_project.rs` passed for the new mobile project-library backend code.

@@ -8,6 +8,8 @@ import { showToast } from '../components/ui/ToastContainer';
 import { aiReviewWriteQuality, appendProjectStyleSample, applyStateDelta, checkStateDeltaSync, checkWriteQuality, ensureProjectStyleSkill, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, type AiQualityReviewReport, type ChapterContextPreview, type QualityContext, type QualityReport, type QualityStatus, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 import { buildQualityRevisionUserPrompt, buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION } from '../lib/writingPrompt';
+import { isMobilePlatform } from '../lib/platform';
+import { cn } from '../lib/utils';
 
 // 借用大纲页面的类型定义，也可将其抽取为公共类型
 interface OutlineNode {
@@ -189,13 +191,14 @@ export function Write() {
     const { projectPath, bookTitle, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, qualityRuleConfig, writingSkillInjectionEnabled, projectStyleSkillEnabled, projectStyleSkillAutoUpdate, setWritingSkillInjectionEnabled, setProjectStyleSkillEnabled, setProjectStyleSkillAutoUpdate, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds, addLlmDebugLog } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
+    const isMobile = isMobilePlatform();
 
     // 状态管理
     const [content, setContent] = useState('');
     const [outline, setOutline] = useState<OutlineNode[]>([]);
     const [selectedChapter, setSelectedChapter] = useState<{ volId: string, chapId: string, node: OutlineNode, volTitle: string } | null>(null);
-    const [isSidebarOpen, setIsSidebarOpen] = useState(true);     // 右侧边栏 AI
-    const [isLeftSidebarOpen, setIsLeftSidebarOpen] = useState(true); // 左侧边栏 目录
+    const [isSidebarOpen, setIsSidebarOpen] = useState(!isMobile);     // 右侧边栏 AI
+    const [isLeftSidebarOpen, setIsLeftSidebarOpen] = useState(!isMobile); // 左侧边栏 目录
     const [isGenerating, setIsGenerating] = useState(false);
     const [generationMode, setGenerationMode] = useState<'write' | 'quality-repair'>('write');
     const [isSaving, setIsSaving] = useState(false);
@@ -847,6 +850,9 @@ export function Write() {
         setStateDeltaSyncStatus(null);
         setStateDeltaRollbackReport(null);
         setIsDirty(false);
+        if (isMobile) {
+            setIsLeftSidebarOpen(false);
+        }
         if (!projectPath) return;
 
         try {
@@ -1530,21 +1536,38 @@ export function Write() {
                 : 'text-muted-foreground bg-muted/30 border-border/50';
 
     return (
-        <div className="h-full flex overflow-hidden w-full relative">
+        <div className={cn(
+            "h-full w-full relative",
+            isMobile ? "flex flex-col gap-3 overflow-y-auto pb-3" : "flex overflow-hidden"
+        )}>
 
             {/* 左侧边栏 - 章节列表 */}
             <AnimatePresence>
                 {isLeftSidebarOpen && (
                     <motion.div
-                        initial={{ width: 0, opacity: 0 }}
-                        animate={{ width: 260, opacity: 1 }}
-                        exit={{ width: 0, opacity: 0 }}
+                        initial={isMobile ? { height: 0, opacity: 0 } : { width: 0, opacity: 0 }}
+                        animate={isMobile ? { height: 'min(55vh, 30rem)', opacity: 1 } : { width: 260, opacity: 1 }}
+                        exit={isMobile ? { height: 0, opacity: 0 } : { width: 0, opacity: 0 }}
                         transition={{ type: "spring", stiffness: 300, damping: 30 }}
-                        className="h-full flex-shrink-0 border-r border-border/50 bg-background/30 backdrop-blur-sm mr-4 rounded-r-2xl overflow-hidden shadow-lg shadow-black/5 flex flex-col"
+                        className={cn(
+                            "flex flex-col overflow-hidden shadow-lg shadow-black/5",
+                            isMobile
+                                ? "w-full flex-shrink-0 rounded-2xl border border-border/50 bg-background/80 backdrop-blur-sm"
+                                : "h-full flex-shrink-0 border-r border-border/50 bg-background/30 backdrop-blur-sm mr-4 rounded-r-2xl"
+                        )}
                     >
                         <div className="h-14 font-bold text-sm flex items-center px-4 border-b border-border/50 shrink-0">
                             <FileText className="w-4 h-4 mr-2 text-primary" />
                             章节目录
+                            {isMobile && (
+                                <button
+                                    onClick={() => setIsLeftSidebarOpen(false)}
+                                    className="ml-auto rounded-lg p-2 text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+                                    title="收起章节目录"
+                                >
+                                    <X className="w-4 h-4" />
+                                </button>
+                            )}
                         </div>
                         <div className="flex-1 overflow-y-auto p-2 custom-scrollbar">
                             {outline.length === 0 ? (
@@ -1596,38 +1619,45 @@ export function Write() {
             </AnimatePresence>
 
             {/* 中央编辑器主体 */}
-            <div className={`flex-1 flex flex-col transition-all duration-300 ${isSidebarOpen ? 'pr-6' : ''}`}>
+            <div className={cn(
+                "flex-1 flex flex-col transition-all duration-300 min-w-0",
+                !isMobile && isSidebarOpen && "pr-6",
+                isMobile && "min-h-[70vh]"
+            )}>
 
                 {/* 工具栏 */}
-                <div className="h-14 flex items-center justify-between px-4 mb-4 glass-panel rounded-2xl shrink-0">
-                    <div className="flex items-center space-x-2 text-muted-foreground">
-                        <button onClick={() => setIsLeftSidebarOpen(!isLeftSidebarOpen)} className="p-2 hover:bg-muted/50 rounded-lg transition-colors" title="切换左边栏">
+                <div className={cn(
+                    "flex items-center justify-between gap-3 glass-panel rounded-2xl shrink-0",
+                    isMobile ? "min-h-14 px-3 py-2 mb-3" : "h-14 px-4 mb-4"
+                )}>
+                    <div className="flex min-w-0 flex-1 items-center space-x-2 text-muted-foreground">
+                        <button onClick={() => setIsLeftSidebarOpen(!isLeftSidebarOpen)} className="p-2 hover:bg-muted/50 rounded-lg transition-colors shrink-0" title="切换左边栏">
                             <AlignLeft className="w-4 h-4" />
                         </button>
-                        <div className="w-px h-4 bg-border mx-2" />
-                        <span className="text-sm font-medium text-foreground">
+                        <div className="w-px h-4 bg-border mx-1 sm:mx-2 shrink-0" />
+                        <span className="min-w-0 truncate text-sm font-medium text-foreground">
                             {selectedChapter ? `${selectedChapter.volTitle} / ${selectedChapter.node.title}` : '当前未选择章节'}
                         </span>
-                        <span className="text-xs ml-4 opacity-60">
+                        <span className={cn("text-xs opacity-60 shrink-0", isMobile ? "hidden" : "ml-4")}>
                             本章: {content.replace(/\s/g, '').length} 字
                         </span>
-                        {isDirty && <span className="text-xs ml-2 text-amber-500 font-medium">未保存</span>}
-                        {autoSaveStatus === 'saved' && <span className="text-xs ml-2 text-green-500 font-medium">已自动保存（手动保存以更新知识库）</span>}
-                        {autoSaveStatus === 'saving' && <span className="text-xs ml-2 text-primary font-medium animate-pulse">自动保存中...</span>}
-                        {qualityReport && (
+                        {isDirty && <span className={cn("text-xs text-amber-500 font-medium shrink-0", isMobile ? "hidden" : "ml-2")}>未保存</span>}
+                        {autoSaveStatus === 'saved' && <span className={cn("text-xs text-green-500 font-medium shrink-0", isMobile ? "hidden" : "ml-2")}>已自动保存（手动保存以更新知识库）</span>}
+                        {autoSaveStatus === 'saving' && <span className={cn("text-xs text-primary font-medium animate-pulse shrink-0", isMobile ? "hidden" : "ml-2")}>自动保存中...</span>}
+                        {qualityReport && !isMobile && (
                             <span className={`text-xs ml-2 px-2 py-0.5 rounded-md border font-medium ${qualityStatusClass}`}>
                                 {qualityStatusText}{isQualityStale ? ' · 已过期' : ''}
                             </span>
                         )}
                     </div>
-                    <div className="flex items-center space-x-2">
+                    <div className="flex items-center space-x-2 shrink-0">
                         <button onClick={() => setIsSidebarOpen(!isSidebarOpen)} className="p-2 hover:bg-muted/50 rounded-lg transition-colors text-muted-foreground" title="切换右侧 AI 助手面板">
                             {isSidebarOpen ? <PanelRightClose className="w-5 h-5" /> : <PanelRightOpen className="w-5 h-5" />}
                         </button>
                         <button
                             onClick={handleSave}
                             disabled={isSaving || !selectedChapter}
-                            className="flex items-center px-4 py-1.5 bg-primary/10 text-primary hover:bg-primary/20 rounded-lg transition-colors font-medium text-sm disabled:opacity-50"
+                            className="flex items-center px-3 sm:px-4 py-2 sm:py-1.5 bg-primary/10 text-primary hover:bg-primary/20 rounded-lg transition-colors font-medium text-sm disabled:opacity-50"
                         >
                             <Check className="w-4 h-4 mr-1.5" />
                             {isSaving ? '保存中...' : '保存'}
@@ -1635,8 +1665,27 @@ export function Write() {
                     </div>
                 </div>
 
+                {isMobile && (
+                    <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                        <span className="rounded-full border border-border/50 bg-muted/30 px-2.5 py-1">
+                            {content.replace(/\s/g, '').length} 字
+                        </span>
+                        {isDirty && <span className="rounded-full border border-amber-500/20 bg-amber-500/10 px-2.5 py-1 text-amber-500">未保存</span>}
+                        {autoSaveStatus === 'saved' && <span className="rounded-full border border-green-500/20 bg-green-500/10 px-2.5 py-1 text-green-500">已自动保存</span>}
+                        {autoSaveStatus === 'saving' && <span className="rounded-full border border-primary/20 bg-primary/10 px-2.5 py-1 text-primary">自动保存中</span>}
+                        {qualityReport && (
+                            <span className={`rounded-full border px-2.5 py-1 font-medium ${qualityStatusClass}`}>
+                                {qualityStatusText}{isQualityStale ? ' · 已过期' : ''}
+                            </span>
+                        )}
+                    </div>
+                )}
+
                 {/* 沉浸式文本输入区 */}
-                <div className="flex-1 glass-panel rounded-2xl overflow-hidden shadow-xl shadow-black/5 dark:shadow-black/20 relative">
+                <div className={cn(
+                    "flex-1 glass-panel rounded-2xl overflow-hidden shadow-xl shadow-black/5 dark:shadow-black/20 relative",
+                    isMobile && "min-h-[58vh]"
+                )}>
                     {!selectedChapter ? (
                         <div className="absolute inset-0 flex items-center justify-center text-muted-foreground/60 text-sm">
                             请在左侧目录列表中选择一个章节开始创作
@@ -1645,7 +1694,10 @@ export function Write() {
                         <textarea
                             value={content}
                             onChange={(e) => handleContentChange(e.target.value)}
-                            className="w-full h-full resize-none bg-transparent p-8 md:px-12 focus:outline-none text-lg leading-loose font-serif text-foreground/90 custom-scrollbar"
+                            className={cn(
+                                "w-full h-full resize-none bg-transparent focus:outline-none leading-loose font-serif text-foreground/90 custom-scrollbar",
+                                isMobile ? "p-4 text-base" : "p-8 md:px-12 text-lg"
+                            )}
                             placeholder="在此输入您的故事..."
                             spellCheck={false}
                         />
@@ -1721,13 +1773,16 @@ export function Write() {
             <AnimatePresence>
                 {isSidebarOpen && selectedChapter && (
                     <motion.div
-                        initial={{ width: 0, opacity: 0 }}
-                        animate={{ width: 380, opacity: 1 }}
-                        exit={{ width: 0, opacity: 0 }}
+                        initial={isMobile ? { height: 0, opacity: 0 } : { width: 0, opacity: 0 }}
+                        animate={isMobile ? { height: 'auto', opacity: 1 } : { width: 380, opacity: 1 }}
+                        exit={isMobile ? { height: 0, opacity: 0 } : { width: 0, opacity: 0 }}
                         transition={{ type: "spring", stiffness: 300, damping: 30 }}
-                        className="h-full flex-shrink-0"
+                        className={cn("flex-shrink-0 overflow-hidden", isMobile ? "w-full" : "h-full")}
                     >
-                        <div className="h-full w-[380px] glass-panel rounded-2xl flex flex-col overflow-hidden border-primary/10 shadow-xl shadow-black/5">
+                        <div className={cn(
+                            "glass-panel rounded-2xl flex flex-col overflow-hidden border-primary/10 shadow-xl shadow-black/5",
+                            isMobile ? "w-full max-h-[78vh]" : "h-full w-[380px]"
+                        )}>
                             {/* 边栏头部标签页 */}
                             <div className="h-12 border-b border-border/50 flex flex-shrink-0 p-1 gap-1">
                                 {([
@@ -1746,10 +1801,19 @@ export function Write() {
                                         {label}
                                     </button>
                                 ))}
+                                {isMobile && (
+                                    <button
+                                        onClick={() => setIsSidebarOpen(false)}
+                                        className="rounded-lg px-2 text-muted-foreground hover:bg-muted/40 hover:text-foreground"
+                                        title="收起写作助手"
+                                    >
+                                        <X className="w-4 h-4" />
+                                    </button>
+                                )}
                             </div>
 
                             {/* 边栏内容区 */}
-                            <div className="flex-1 p-5 overflow-y-auto custom-scrollbar text-sm">
+                            <div className={cn("flex-1 overflow-y-auto custom-scrollbar text-sm", isMobile ? "p-4" : "p-5")}>
 
                                 <div className={`space-y-6 ${showDraftPanel ? '' : 'hidden'}`}>
                                 <div className="space-y-2">
@@ -2564,7 +2628,10 @@ export function Write() {
                             </div>
 
                             {/* 生成按钮区 */}
-                            <div className="p-4 border-t border-border/50 bg-background/50 backdrop-blur-sm">
+                            <div className={cn(
+                                "p-4 border-t border-border/50 bg-background/50 backdrop-blur-sm",
+                                isMobile && "pb-[calc(1rem+env(safe-area-inset-bottom))]"
+                            )}>
                                 <button
                                     className="w-full flex items-center justify-center py-3 bg-primary text-primary-foreground rounded-xl shadow-md shadow-primary/20 hover:bg-primary/90 transition-all font-bold text-sm disabled:opacity-50"
                                     onClick={handleGenerate}
