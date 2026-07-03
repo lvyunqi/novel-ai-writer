@@ -1,12 +1,13 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { motion } from 'framer-motion';
-import { Save, FileEdit, GripVertical, Settings2, Plus, CornerDownRight, FileText, Loader2, Package, Sparkles } from 'lucide-react';
+import { Save, FileEdit, GripVertical, Settings2, Plus, CornerDownRight, FileText, Loader2, Package, Sparkles, X } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
+import { isMobilePlatform } from '../lib/platform';
 
 /**
  * 健壮的 JSON 数组解析器：多策略容错
@@ -364,12 +365,14 @@ function ensureUniqueChapterTitle(raw: any, usedTitles: Set<string>, chapterInde
 
 export function OutlineEditor() {
     const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, setActivePanel, setPendingChapterId } = useAppStore();
+    const isMobile = isMobilePlatform();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const [outline, setOutline] = useState<OutlineNode[]>([]);
     const [outlineMeta, setOutlineMeta] = useState({ title: '小说大纲', total_target_chapters: 100 });
     const [projectTheme, setProjectTheme] = useState<ProjectThemeData | null>(null);
     const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+    const [isOutlineTreeOpen, setIsOutlineTreeOpen] = useState(() => !isMobile);
     const [loading, setLoading] = useState(false);
     const [saving, setSaving] = useState(false);
 
@@ -440,6 +443,22 @@ export function OutlineEditor() {
     }, [loadOutline, loadProjectTheme]);
 
     const selectedNode = validateAndGetSelectedNode(outline, selectedNodeId);
+    const selectedChapterNumber = selectedNode?.level === 2 ? getGlobalChapterIndex(outline, selectedNode.id) : 0;
+    const selectedDisplayTitle = selectedNode
+        ? selectedNode.level === 2 && selectedChapterNumber > 0
+            ? `第${selectedChapterNumber}章 ${selectedNode.title}`
+            : selectedNode.title
+        : '';
+    const selectedNodeTypeLabel = selectedNode
+        ? selectedNode.level === 1 ? 'Volume 卷' : selectedNode.level === 2 ? 'Chapter 章' : 'Section 节'
+        : '未选择';
+
+    const handleSelectNode = (nodeId: string) => {
+        setSelectedNodeId(nodeId);
+        if (isMobile) {
+            setIsOutlineTreeOpen(false);
+        }
+    };
 
     // 同步选中的节点数据到编辑表单
     useEffect(() => {
@@ -1076,6 +1095,7 @@ ${chapterList}
         setOutline(newOutline);
         saveFullOutline(newOutline);
         setSelectedNodeId(newVol.id);
+        if (isMobile) setIsOutlineTreeOpen(false);
     };
 
     const handleAddChildNode = () => {
@@ -1115,6 +1135,7 @@ ${chapterList}
         setOutline(newOutline);
         saveFullOutline(newOutline);
         setSelectedNodeId(newNode.id);
+        if (isMobile) setIsOutlineTreeOpen(false);
     };
 
     const handleDeleteNode = () => {
@@ -1134,6 +1155,7 @@ ${chapterList}
         setOutline(newOutline);
         saveFullOutline(newOutline);
         setSelectedNodeId(null);
+        if (isMobile) setIsOutlineTreeOpen(true);
     };
 
     // 递归渲染的大纲树组件
@@ -1144,7 +1166,7 @@ ${chapterList}
             return (
                 <div key={node.id} className="w-full">
                     <button
-                        onClick={() => setSelectedNodeId(node.id)}
+                        onClick={() => handleSelectNode(node.id)}
                         className={cn(
                             "w-full text-left flex items-center px-2 py-2.5 rounded-lg transition-colors group cursor-pointer",
                             selectedNodeId === node.id
@@ -1216,7 +1238,7 @@ ${chapterList}
     }
 
     return (
-        <div className="h-full flex flex-col gap-4">
+        <div className={cn("h-full flex flex-col gap-4 min-h-0", isMobile && "overflow-y-auto pb-3")}>
             {/* 顶部全局进度条 */}
             {(isBatchGenerating || isBatchNaming) && (
                 <div className="glass-panel rounded-2xl p-4 flex items-center gap-4 shrink-0 border border-primary/20">
@@ -1241,10 +1263,34 @@ ${chapterList}
                 </div>
             )}
 
-            <div className="flex-1 flex space-x-6 min-h-0">
+            {isMobile && (
+                <div className="glass-panel rounded-2xl border border-border/50 p-3 flex items-center gap-3 shrink-0">
+                    <button
+                        onClick={() => setIsOutlineTreeOpen(open => !open)}
+                        className="h-10 px-3 rounded-xl bg-primary/10 text-primary border border-primary/20 text-xs font-bold flex items-center gap-2 shrink-0"
+                    >
+                        <FileText className="w-4 h-4" />
+                        {isOutlineTreeOpen ? '收起目录' : '大纲目录'}
+                    </button>
+                    <div className="min-w-0 flex-1">
+                        <div className="text-[10px] uppercase tracking-widest text-muted-foreground font-bold">
+                            {selectedNodeTypeLabel}
+                        </div>
+                        <div className="text-sm font-semibold truncate">
+                            {selectedDisplayTitle || '选择一个卷或章节'}
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            <div className={cn("flex-1 min-h-0", isMobile ? "flex flex-col gap-3" : "flex space-x-6")}>
             {/* 左侧大纲树容器 */}
-            <div className="w-80 h-full flex flex-col glass-panel rounded-2xl overflow-hidden border border-border/50 shadow-lg">
-                <div className="p-4 border-b border-border/50 bg-muted/20 flex justify-between items-center shrink-0">
+            {(!isMobile || isOutlineTreeOpen) && (
+            <div className={cn(
+                "flex flex-col glass-panel rounded-2xl overflow-hidden border border-border/50 shadow-lg shrink-0",
+                isMobile ? "w-full max-h-[55vh]" : "w-80 h-full"
+            )}>
+                <div className="p-4 border-b border-border/50 bg-muted/20 flex justify-between items-center gap-3 shrink-0">
                     <h3 className="font-semibold text-foreground flex items-center">
                         <FileText className="w-4 h-4 mr-2 text-primary" />
                         结构大纲
@@ -1253,6 +1299,15 @@ ${chapterList}
                         <button onClick={handleAddVolume} className="p-1.5 rounded-md hover:bg-muted text-muted-foreground transition-colors" title="添加新卷">
                             <Plus className="w-4 h-4" />
                         </button>
+                        {isMobile && (
+                            <button
+                                onClick={() => setIsOutlineTreeOpen(false)}
+                                className="p-1.5 rounded-md hover:bg-muted text-muted-foreground transition-colors"
+                                title="收起目录"
+                            >
+                                <X className="w-4 h-4" />
+                            </button>
+                        )}
                     </div>
                 </div>
 
@@ -1273,26 +1328,45 @@ ${chapterList}
                     )}
                 </div>
             </div>
+            )}
 
             {/* 右侧节点编辑容器 */}
-            <div className="flex-1 h-full glass-panel rounded-2xl overflow-hidden border border-border/50 shadow-lg flex flex-col items-center">
+            <div className={cn(
+                "glass-panel rounded-2xl overflow-hidden border border-border/50 shadow-lg flex flex-col items-center",
+                isMobile ? "w-full min-h-[70vh] flex-none" : "flex-1 h-full"
+            )}>
                 {selectedNode ? (
-                    <div className="w-full max-w-3xl flex-1 flex flex-col p-8 overflow-y-auto no-scrollbar">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between mb-8 pb-4 border-b border-border/30 gap-4">
+                    <div className={cn(
+                        "w-full max-w-3xl flex-1 flex flex-col overflow-y-auto no-scrollbar",
+                        isMobile ? "p-4" : "p-8"
+                    )}>
+                        <div className={cn(
+                            "flex flex-col justify-between border-b border-border/30",
+                            isMobile ? "mb-5 pb-4 gap-3" : "sm:flex-row sm:items-center mb-8 pb-4 gap-4"
+                        )}>
                             <div className="flex items-center space-x-3 shrink-0">
                                 <span className="px-3 py-1 bg-primary/10 text-primary text-[10px] font-bold rounded-full uppercase tracking-widest border border-primary/20">
-                                    {selectedNode.level === 1 ? 'Volume 卷' : selectedNode.level === 2 ? 'Chapter 章' : 'Section 节'}
+                                    {selectedNodeTypeLabel}
                                 </span>
                             </div>
 
-                            <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+                            <div className={cn(
+                                "flex flex-wrap items-center gap-2",
+                                isMobile ? "w-full" : "sm:justify-end"
+                            )}>
                                 {/* AI Action Group */}
                                 {selectedNode.level === 1 && (
-                                    <div className="flex items-center gap-2 mr-2 pr-2 border-r border-border/50">
+                                    <div className={cn(
+                                        "flex items-center gap-2",
+                                        isMobile ? "w-full flex-wrap pb-2 border-b border-border/40" : "mr-2 pr-2 border-r border-border/50"
+                                    )}>
                                         <button
                                             onClick={handleVolumeDeepen}
                                             disabled={isGeneratingAI || isBatchGenerating}
-                                            className="h-9 flex items-center px-4 bg-purple-500/10 text-purple-500 border border-purple-500/20 rounded-xl hover:bg-purple-500/20 transition-all text-xs font-bold disabled:opacity-50 group shrink-0"
+                                            className={cn(
+                                                "h-9 flex items-center justify-center px-4 bg-purple-500/10 text-purple-500 border border-purple-500/20 rounded-xl hover:bg-purple-500/20 transition-all text-xs font-bold disabled:opacity-50 group shrink-0",
+                                                isMobile && "flex-1 min-w-[8rem]"
+                                            )}
                                             title="AI 深化卷剧情，并自动提取名词入知识库"
                                         >
                                             <Sparkles className="w-3.5 h-3.5 mr-2 group-hover:scale-110 transition-transform" />
@@ -1301,7 +1375,10 @@ ${chapterList}
                                         <button
                                             onClick={handleBatchGenerateChapters}
                                             disabled={isGeneratingAI || isBatchGenerating}
-                                            className="relative overflow-hidden h-9 flex items-center px-4 bg-indigo-500/10 text-indigo-500 border border-indigo-500/20 rounded-xl hover:bg-indigo-500/20 transition-all text-xs font-bold disabled:opacity-50 group shrink-0"
+                                            className={cn(
+                                                "relative overflow-hidden h-9 flex items-center justify-center px-4 bg-indigo-500/10 text-indigo-500 border border-indigo-500/20 rounded-xl hover:bg-indigo-500/20 transition-all text-xs font-bold disabled:opacity-50 group shrink-0",
+                                                isMobile && "flex-1 min-w-[8rem]"
+                                            )}
                                             title="分批生成本卷下所有章节的简要大纲"
                                         >
                                             {isBatchGenerating && batchProgress.total > 0 && (
@@ -1318,7 +1395,10 @@ ${chapterList}
                                         <button
                                             onClick={handleBatchGenerateChapterTitles}
                                             disabled={isGeneratingAI || isBatchGenerating || isBatchNaming}
-                                            className="relative overflow-hidden h-9 flex items-center px-4 bg-teal-500/10 text-teal-500 border border-teal-500/20 rounded-xl hover:bg-teal-500/20 transition-all text-xs font-bold disabled:opacity-50 group shrink-0"
+                                            className={cn(
+                                                "relative overflow-hidden h-9 flex items-center justify-center px-4 bg-teal-500/10 text-teal-500 border border-teal-500/20 rounded-xl hover:bg-teal-500/20 transition-all text-xs font-bold disabled:opacity-50 group shrink-0",
+                                                isMobile && "flex-1 min-w-[8rem]"
+                                            )}
                                             title="根据章纲摘要批量生成富有悬念感的章节名"
                                         >
                                             {isBatchNaming && namingProgress.total > 0 && (
@@ -1350,7 +1430,10 @@ ${chapterList}
                                 {selectedNode.level === 2 && (
                                     <button
                                         onClick={() => { setPendingChapterId(selectedNode.id); setActivePanel('write'); }}
-                                        className="h-9 flex items-center px-4 bg-muted hover:bg-muted/80 text-foreground/80 border border-border/50 rounded-xl transition-all text-xs font-bold shrink-0"
+                                        className={cn(
+                                            "h-9 flex items-center justify-center px-4 bg-muted hover:bg-muted/80 text-foreground/80 border border-border/50 rounded-xl transition-all text-xs font-bold shrink-0",
+                                            isMobile && "flex-1 min-w-[7rem]"
+                                        )}
                                     >
                                         <FileEdit className="w-3.5 h-3.5 mr-2" />
                                         <span className="hidden sm:inline">前往创作</span>正文
@@ -1360,7 +1443,10 @@ ${chapterList}
                                 {selectedNode.level < 3 && (
                                     <button
                                         onClick={handleAddChildNode}
-                                        className="h-9 flex items-center px-4 bg-muted hover:bg-muted/80 text-foreground/80 border border-border/50 rounded-xl transition-all text-xs font-bold shrink-0"
+                                        className={cn(
+                                            "h-9 flex items-center justify-center px-4 bg-muted hover:bg-muted/80 text-foreground/80 border border-border/50 rounded-xl transition-all text-xs font-bold shrink-0",
+                                            isMobile && "flex-1 min-w-[7rem]"
+                                        )}
                                     >
                                         <Plus className="w-3.5 h-3.5 mr-2" />
                                         添加子节点
@@ -1369,7 +1455,10 @@ ${chapterList}
 
                                 <button
                                     onClick={handleDeleteNode}
-                                    className="h-9 flex items-center px-4 text-red-500/70 hover:text-red-500 hover:bg-red-500/5 rounded-xl transition-all text-xs font-bold"
+                                    className={cn(
+                                        "h-9 flex items-center justify-center px-4 text-red-500/70 hover:text-red-500 hover:bg-red-500/5 rounded-xl transition-all text-xs font-bold",
+                                        isMobile && "flex-1 min-w-[5rem]"
+                                    )}
                                 >
                                     删除
                                 </button>
@@ -1377,7 +1466,10 @@ ${chapterList}
                                 <button
                                     onClick={handleSaveNode}
                                     disabled={saving}
-                                    className="h-9 flex items-center px-6 bg-primary text-primary-foreground rounded-xl hover:shadow-lg hover:shadow-primary/20 transition-all text-sm font-bold disabled:opacity-50 active:scale-95"
+                                    className={cn(
+                                        "h-9 flex items-center justify-center px-6 bg-primary text-primary-foreground rounded-xl hover:shadow-lg hover:shadow-primary/20 transition-all text-sm font-bold disabled:opacity-50 active:scale-95",
+                                        isMobile && "flex-1 min-w-[6rem]"
+                                    )}
                                 >
                                     {saving ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Save className="w-4 h-4 mr-2" />}
                                     保存
@@ -1385,7 +1477,7 @@ ${chapterList}
                             </div>
                         </div>
 
-                        <div className="space-y-6">
+                        <div className={cn("space-y-6", isMobile && "space-y-5")}>
                             <div className="space-y-2">
                                 <label className="text-sm font-semibold text-foreground/80 flex items-center">
                                     <FileEdit className="w-4 h-4 mr-2" />
@@ -1404,16 +1496,22 @@ ${chapterList}
                                     <Settings2 className="w-4 h-4 mr-2" />
                                     剧情摘要与核心设定
                                 </label>
-                                <div className="relative group flex-1 min-h-[300px]">
+                                <div className={cn("relative group flex-1", isMobile ? "min-h-[260px]" : "min-h-[300px]")}>
                                     <textarea
                                         value={editedSummary}
                                         onChange={e => setEditedSummary(e.target.value)}
-                                        className="w-full h-full min-h-[300px] bg-background border border-border/60 rounded-xl p-4 focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all resize-none leading-relaxed"
+                                        className={cn(
+                                            "w-full h-full bg-background border border-border/60 rounded-xl p-4 focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all resize-none leading-relaxed",
+                                            isMobile ? "min-h-[260px] text-base" : "min-h-[300px]"
+                                        )}
                                     />
                                     <button
                                         onClick={handleAIGenerateSummary}
                                         disabled={isGeneratingAI}
-                                        className="absolute bottom-4 right-4 bg-primary/10 backdrop-blur-sm text-primary p-2 rounded-lg opacity-0 group-hover:opacity-100 transition-opacity hover:bg-primary/20 flex items-center disabled:opacity-100 disabled:cursor-not-allowed"
+                                        className={cn(
+                                            "absolute bottom-4 right-4 bg-primary/10 backdrop-blur-sm text-primary p-2 rounded-lg transition-opacity hover:bg-primary/20 flex items-center disabled:opacity-100 disabled:cursor-not-allowed",
+                                            isMobile ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                                        )}
                                     >
                                         {isGeneratingAI ? <Loader2 className="w-4 h-4 mr-1 animate-spin" /> : <Sparkles className="w-4 h-4 mr-1" />}
                                         <span className="text-xs font-medium pr-1">{isGeneratingAI ? '生成中...' : 'AI 细节扩写'}</span>

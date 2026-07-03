@@ -36,9 +36,11 @@
 - P7 writing-page ergonomics is implemented: the right panel is split into writing preparation, generation review, and long-term memory tabs while keeping the main editor and one-click generation as the primary workflow.
 - Mobile adaptation P0 is implemented with a dedicated TODO in `docs/MOBILE_ADAPTATION_TODO.md`: Android/iOS hide desktop window chrome/sidebar, use bottom navigation, and create/list projects from the app internal projects directory instead of requiring a manual folder path.
 - Mobile writing-page P1 first pass is implemented: on Android/iOS the chapter catalog becomes a collapsible top panel, the writing assistant becomes a below-editor work panel, and the text editor keeps the main focus area with mobile status chips.
+- Mobile outline-page P1 first pass is implemented: on Android/iOS the outline tree becomes a collapsible top panel, node selection returns to a single-column detail editor, and current-node generation/edit/save actions remain scoped while desktop two-column layout is preserved.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added mobile outline-page P1 first pass: Outline Editor now has a mobile directory toggle, shows the selected volume/chapter in a compact header, collapses the tree after node selection, uses touch-friendly wrapped action buttons, and keeps continuous chapter numbering plus desktop layout unchanged.
 - Added mobile writing-page P1 first pass: Write now uses mobile-specific defaults and responsive layout classes, closes the chapter catalog after selecting a chapter, shows mobile status chips, keeps desktop sidebars unchanged, and turns the right assistant into a below-editor panel on phones.
 - Added mobile adaptation P0: documented the mobile roadmap/TODO, added user-agent platform detection, mobile bottom navigation, safe-area app shell, internal project-library Tauri commands, mobile project listing, and mobile initialization flow that creates projects under app data without folder picking.
 - Added initialization-direction injection for writing: ContextPackV2 now carries a compact `project_bible` from `config/theme.yaml`, final/tool/frontend writing prompts treat it as whole-book direction, Write shows an "全书方向 · 已注入" preview, and project style skill creation/migration seeds concrete direction from theme.yaml instead of a generic style summary.
@@ -72,9 +74,11 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Implement mobile P1 outline-page layout from `docs/MOBILE_ADAPTATION_TODO.md`: foldable volume tree, touch-friendly chapter detail editing, and generation actions scoped to the selected volume/chapter.
+- Implement mobile P1 knowledge-base and skills-page layout from `docs/MOBILE_ADAPTATION_TODO.md`: touch-friendly filters, readable detail areas, and skill priority controls that do not rely on desktop width.
 
 ## Verification Baseline
+- `npm run build` passed for the mobile Outline page P1 layout with the existing large Vite chunk warning.
+- `git diff --check -- src/pages/OutlineEditor.tsx docs/MOBILE_ADAPTATION_TODO.md docs/DEVELOPMENT_MEMORY.md` passed with only Windows LF-to-CRLF warnings.
 - `npm run build` passed for the mobile Write page P1 layout with the existing large Vite chunk warning.
 - `git diff --check -- src/pages/Write.tsx` passed with only Windows LF-to-CRLF warnings.
 - `npm run build` passed for mobile adaptation P0 with the existing large Vite chunk warning.
