@@ -52,9 +52,11 @@
 - Mobile Project TXT export now uses the system save dialog on Android/iOS and writes the generated TXT through Tauri FS, so users can choose the output location instead of only using fixed backup paths.
 - Mobile Summaries layout now uses a compact phone header, single-column summary/detail panels, and explicit `min-h-0` scroll containers so the detail pane scrolls above the bottom navigation.
 - Mobile pages now hide WebView scrollbar chrome inside the mobile app shell while preserving scrolling, and About uses a more compact phone layout.
+- Tauri JavaScript packages are pinned to exact versions matching the Rust crate minor versions to avoid Android/CNB build failures from npm semver drift.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Fixed the CNB/Android Tauri version mismatch: `@tauri-apps/api`, `@tauri-apps/plugin-fs`, other Tauri plugins, and the Tauri CLI are exact-pinned so clean installs no longer pull incompatible newer minor releases.
 - Hid mobile page scrollbars and tightened the About page: Android/iOS keep touch scrolling but no longer show right-side scrollbar chrome, and the About header/cards/timer use smaller phone spacing.
 - Fixed mobile Summaries layout: the page now switches from desktop two-column layout to phone-friendly stacked panels, keeps the header compact under the mobile safe area, and restores independent scrolling for the summary detail area.
 - Added mobile TXT export save-location support: Project Management now shows TXT export on mobile, opens the system save picker, generates project TXT content separately, and writes Android/iOS document targets through the Tauri FS plugin.
@@ -107,6 +109,9 @@
 - Continue real-device mobile smoke testing for pages that still use desktop-like panels, starting with any page whose bottom controls or detail panes overlap the mobile bottom navigation.
 
 ## Verification Baseline
+- `npm run build` passed after Tauri package pinning with the existing large Vite chunk warning.
+- `npm ls @tauri-apps/api @tauri-apps/plugin-fs @tauri-apps/cli` shows `@tauri-apps/api@2.10.1`, `@tauri-apps/plugin-fs@2.4.5`, and `@tauri-apps/cli@2.10.0`, aligned with Rust `tauri@2.10.x` / `tauri-plugin-fs@2.4.x`.
+- `npx tauri -V` returns `tauri-cli 2.10.0`; `npx tauri info` timed out locally while scanning environment, so the exact version check above was used instead.
 - `npm run build` passed for mobile scrollbar hiding and About layout polish with the existing large Vite chunk warning.
 - `git diff --check -- src/index.css src/pages/About.tsx` passed for mobile scrollbar hiding with only Windows LF-to-CRLF warnings.
 - `npm run build` passed for the mobile Summaries layout fix with the existing large Vite chunk warning.
