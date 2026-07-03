@@ -153,28 +153,27 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          KEYSTORE_PASSWORD="${ANDROID_KEYSTORE_PASSWORD:-zhimeng-ci-pass}"
-          KEY_ALIAS="${ANDROID_KEY_ALIAS:-zhimeng-ci}"
+          missing=0
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::$name is required for fixed Android release signing."
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "Create a persistent release keystore and add it to GitHub Secrets before tagging a release."
+            exit 1
+          fi
+
+          KEYSTORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
+          KEY_ALIAS="$ANDROID_KEY_ALIAS"
           KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
           KEYSTORE_PATH="android-signing/release.p12"
           SIGNED_DIR="src-tauri/gen/android/app/build/outputs/apk/signed"
           BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
 
           mkdir -p android-signing "$SIGNED_DIR"
-          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
-          else
-            keytool -genkeypair \
-              -keystore "$KEYSTORE_PATH" \
-              -storetype PKCS12 \
-              -storepass "$KEYSTORE_PASSWORD" \
-              -alias "$KEY_ALIAS" \
-              -keypass "$KEY_PASSWORD" \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=ZhiMeng CI,O=ZhiMeng,C=CN"
-          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
 
           while IFS= read -r apk; do
             base="$(basename "$apk" .apk)"
