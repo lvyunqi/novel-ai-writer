@@ -39,9 +39,11 @@
 - Mobile outline-page P1 first pass is implemented: on Android/iOS the outline tree becomes a collapsible top panel, node selection returns to a single-column detail editor, and current-node generation/edit/save actions remain scoped while desktop two-column layout is preserved.
 - Mobile knowledge/skills P1 first pass is implemented: Knowledge Base and Skills use mobile-aware headers, single-column forms/details, touch-visible actions, compact dialogs, and wrapped analysis/import progress layouts while desktop layouts are preserved.
 - Mobile project backup P2 first pass is implemented: backend zip export/import protects project structure and paths, while the mobile Project page can export the active project backup and import a valid backup into the internal project library without overwriting existing projects.
+- Mobile P3 release quality line is documented in `docs/MOBILE_RELEASE_CHECKLIST.md`, covering fixed real-device checks for first launch, model settings, initialization, outline, writing, quality review, save/restart persistence, backup/import, orientation, keyboard, and desktop regression.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added mobile P3 release checklist: `docs/MOBILE_RELEASE_CHECKLIST.md` now records build/device metadata, required real-device smoke flows, backup/import checks, desktop regression checks, and final pass/blocker fields for every APK/iOS package release.
 - Added mobile project backup/import P2 first pass: new Tauri commands export a project zip to the Downloads/app backup area, validate and import zip backups into the internal project library with zip-slip protection and rollback, and Project Management exposes mobile “导出备份” / “导入备份” actions.
 - Added mobile Knowledge Base and Skills P1 first pass: Knowledge Base now uses a mobile header/action grid, full-width search, single-column structured forms, touch-visible card actions, and bottom-safe dialogs; Skills now adapts list, detail, import wizard, and analysis dashboard layouts for narrow screens.
 - Added mobile outline-page P1 first pass: Outline Editor now has a mobile directory toggle, shows the selected volume/chapter in a compact header, collapses the tree after node selection, uses touch-friendly wrapped action buttons, and keeps continuous chapter numbering plus desktop layout unchanged.
@@ -78,9 +80,11 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Implement mobile P3 real-device quality line from `docs/MOBILE_ADAPTATION_TODO.md`: fixed APK smoke checklist, remaining mobile layout polish, and final release tag only after P3 passes.
+- Push the mobile P3 completion commit, create the final release tag for the completed mobile adaptation batch, then use the GitHub Actions APK artifacts with `docs/MOBILE_RELEASE_CHECKLIST.md` for real-device validation.
 
 ## Verification Baseline
+- `npm run build` passed for mobile P3 documentation-only completion with the existing large Vite chunk warning.
+- `git diff --check -- docs/MOBILE_RELEASE_CHECKLIST.md docs/MOBILE_ADAPTATION_TODO.md docs/DEVELOPMENT_MEMORY.md` passed with only Windows LF-to-CRLF warnings.
 - `cargo check --manifest-path src-tauri/Cargo.toml` passed for mobile project zip backup/import.
 - `npm run build` passed for mobile Project Management backup/import controls with the existing large Vite chunk warning.
 - `git diff --check -- src-tauri/Cargo.toml src-tauri/src/commands/ai_project.rs src-tauri/src/lib.rs src/lib/api.ts src/pages/ProjectManagement.tsx docs/MOBILE_ADAPTATION_TODO.md docs/DEVELOPMENT_MEMORY.md` passed with only Windows LF-to-CRLF warnings.
