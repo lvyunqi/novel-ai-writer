@@ -20,12 +20,25 @@ https://cnb.cool/acmecloud/secrets/novel-ai-writer/-/blob/main/android-signing.y
 请在 CNB 中创建私有密钥仓库或密钥文件，内容如下：
 
 ```yaml
-ANDROID_KEYSTORE_BASE64: <release.p12 的 base64 文本>
-ANDROID_KEYSTORE_PASSWORD: <keystore 密码>
-ANDROID_KEY_ALIAS: <alias>
+ANDROID_KEYSTORE_BASE64: "<release.p12 的单行 base64 文本>"
+ANDROID_KEYSTORE_PASSWORD: "<keystore 密码>"
+ANDROID_KEY_ALIAS: "<alias>"
 # 如果 key 密码与 keystore 密码相同，可以不填或留空
 ANDROID_KEY_PASSWORD: ""
 ```
+
+如果 base64 文本被换行，也可以使用 YAML 块文本：
+
+```yaml
+ANDROID_KEYSTORE_BASE64: |
+  <第一行 base64>
+  <第二行 base64>
+ANDROID_KEYSTORE_PASSWORD: "<keystore 密码>"
+ANDROID_KEY_ALIAS: "<alias>"
+ANDROID_KEY_PASSWORD: ""
+```
+
+不要使用 `.env` 写法，例如 `ANDROID_KEY_ALIAS=release`；CNB 会把它当作非法 YAML，流水线会在 `Pipeline init error: Failed to parse file` 阶段直接失败。
 
 若签名失败：
 
