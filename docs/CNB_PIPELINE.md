@@ -14,7 +14,7 @@ CNB 默认是 Linux Docker 构建环境，当前仓库先落地 Android 和 Linu
 CNB 流水线通过 `imports` 导入密钥仓库：
 
 ```text
-https://cnb.cool/acmecloud/novel-ai-writer-secrets/-/blob/main/android-signing.yml
+https://cnb.cool/acmecloud/secrets/novel-ai-writer/-/blob/main/android-signing.yml
 ```
 
 请在 CNB 中创建私有密钥仓库或密钥文件，内容如下：

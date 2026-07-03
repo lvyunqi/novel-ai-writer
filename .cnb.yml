@@ -16,10 +16,18 @@
       - /root/.gradle
       - ./src-tauri/target
 
+.verify-stages: &verify-stages
+  - name: Install frontend dependencies
+    script: npm ci
+  - name: Build frontend
+    script: npm run build
+  - name: Check Tauri backend
+    script: cargo check --manifest-path src-tauri/Cargo.toml
+
 .android-release: &android-release
   <<: *android-env
   imports:
-    - https://cnb.cool/acmecloud/novel-ai-writer-secrets/-/blob/main/android-signing.yml
+    - https://cnb.cool/acmecloud/secrets/novel-ai-writer/-/blob/main/android-signing.yml
   env:
     RELEASE_TAG: android-latest
     RELEASE_REQUIRE_SIGNING: "true"
@@ -40,17 +48,77 @@
         tag: $RELEASE_TAG
         attachments: cnb-release/**/*
 
+$:
+  vscode:
+    - name: ZhiMeng development environment
+      <<: *android-env
+      stages:
+        - name: Prepare workspace
+          script: |
+            npm ci
+            rustup component add rustfmt clippy
+
 main:
   push:
     - name: Verify frontend and backend
       <<: *android-env
+      stages: *verify-stages
+
+pr:
+  push:
+    - name: Pull request checks
+      <<: *android-env
       stages:
-        - name: Install dependencies
+        - name: Install frontend dependencies
           script: npm ci
         - name: Build frontend
           script: npm run build
         - name: Check Tauri backend
           script: cargo check --manifest-path src-tauri/Cargo.toml
+        - name: Run focused backend tests
+          script: |
+            cargo test --manifest-path src-tauri/Cargo.toml llm_shared::tests -- --nocapture
+            cargo test --manifest-path src-tauri/Cargo.toml write_quality -- --nocapture
+            cargo test --manifest-path src-tauri/Cargo.toml agent_context -- --nocapture
+
+schedule:
+  daily:
+    - cron: "0 3 * * *"
+      name: Daily dependency health check
+      <<: *android-env
+      stages:
+        - name: Install frontend dependencies
+          script: npm ci
+        - name: Build frontend
+          script: npm run build
+        - name: Check Tauri backend
+          script: cargo check --manifest-path src-tauri/Cargo.toml
+        - name: Rust dependency tree
+          script: cargo tree --manifest-path src-tauri/Cargo.toml --locked
+
+manual:
+  verify:
+    - name: Manual full verification
+      <<: *android-env
+      stages:
+        - name: Install frontend dependencies
+          script: npm ci
+        - name: Build frontend
+          script: npm run build
+        - name: Check Tauri backend
+          script: cargo check --manifest-path src-tauri/Cargo.toml
+        - name: Run backend regression suites
+          script: |
+            cargo test --manifest-path src-tauri/Cargo.toml llm_shared::tests -- --nocapture
+            cargo test --manifest-path src-tauri/Cargo.toml write_quality -- --nocapture
+            cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture
+            cargo test --manifest-path src-tauri/Cargo.toml agent_context -- --nocapture
+            cargo test --manifest-path src-tauri/Cargo.toml state_delta -- --nocapture
+            cargo test --manifest-path src-tauri/Cargo.toml knowledge::tests -- --nocapture
+
+  android-release:
+    - name: Manual Android release
+      <<: *android-release
 
 "**":
   web_trigger_android_release:
