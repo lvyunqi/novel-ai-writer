@@ -41,9 +41,11 @@
 - Mobile project backup P2 first pass is implemented: backend zip export/import protects project structure and paths, while the mobile Project page can export the active project backup and import a valid backup into the internal project library without overwriting existing projects.
 - Mobile P3 release quality line is documented in `docs/MOBILE_RELEASE_CHECKLIST.md`, covering fixed real-device checks for first launch, model settings, initialization, outline, writing, quality review, save/restart persistence, backup/import, orientation, keyboard, and desktop regression.
 - Mobile release CI now preflights Android PKCS12 signing secrets before APK signing and pins the iOS simulator build to `macos-15` / Xcode 16.4 to avoid Xcode 26 Swift compatibility linker failures.
+- CNB is now the intended release-build home: `.cnb.yml` defines main-branch verification plus a manual Android release pipeline, `.cnb/web_trigger.yml` exposes the release button, and `docs/CNB_PIPELINE.md` documents CNB signing secrets and artifact expectations.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added the CNB release pipeline: a cached Android Docker build image, manual Android release script with signing preflight, CNB Release/attachments upload stages, a web trigger button, and CNB-specific setup documentation.
 - Fixed mobile release CI diagnostics: Android signing now validates keystore password, alias, and key password before `apksigner`, while iOS simulator packaging uses a stable Xcode 16.4 toolchain instead of the runner default Xcode 26.5.
 - Added mobile P3 release checklist: `docs/MOBILE_RELEASE_CHECKLIST.md` now records build/device metadata, required real-device smoke flows, backup/import checks, desktop regression checks, and final pass/blocker fields for every APK/iOS package release.
 - Added mobile project backup/import P2 first pass: new Tauri commands export a project zip to the Downloads/app backup area, validate and import zip backups into the internal project library with zip-slip protection and rollback, and Project Management exposes mobile “导出备份” / “导入备份” actions.
@@ -82,9 +84,10 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Push a new mobile release tag after the CI fix, then inspect GitHub Actions artifacts/logs; if Android preflight still fails, correct the GitHub Environment signing secrets rather than changing app code.
+- Push `main` to CNB, configure the private CNB signing-secret import, then run the “构建 Android 发布包” web trigger and inspect `android-latest` artifacts.
 
 ## Verification Baseline
+- YAML/script review passed locally for the CNB pipeline files; full CNB validation requires pushing to CNB and running the web trigger because CNB syntax and attachments are evaluated server-side.
 - `git diff --check -- .github/workflows/build.yml` passed for the mobile CI signing/Xcode fix with only Windows LF-to-CRLF warnings.
 - `npm run build` passed for mobile P3 documentation-only completion with the existing large Vite chunk warning.
 - `git diff --check -- docs/MOBILE_RELEASE_CHECKLIST.md docs/MOBILE_ADAPTATION_TODO.md docs/DEVELOPMENT_MEMORY.md` passed with only Windows LF-to-CRLF warnings.

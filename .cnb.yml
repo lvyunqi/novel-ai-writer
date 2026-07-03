@@ -1,0 +1,58 @@
+.android-env: &android-env
+  runner:
+    tags: cnb:arch:amd64
+    cpus: 8
+  docker:
+    build:
+      dockerfile: .cnb/android.Dockerfile
+      by:
+        - .cnb/android.Dockerfile
+      versionBy:
+        - .cnb/android.Dockerfile
+    volumes:
+      - /root/.npm
+      - /root/.cargo/registry
+      - /root/.cargo/git
+      - /root/.gradle
+      - ./src-tauri/target
+
+.android-release: &android-release
+  <<: *android-env
+  imports:
+    - https://cnb.cool/acmecloud/novel-ai-writer-secrets/-/blob/main/android-signing.yml
+  env:
+    RELEASE_TAG: android-latest
+    RELEASE_REQUIRE_SIGNING: "true"
+  stages:
+    - name: Build signed Android packages
+      script: bash .cnb/scripts/build-android.sh
+    - name: Create CNB release
+      type: git:release
+      options:
+        overlying: true
+        tag: $RELEASE_TAG
+        title: ZhiMeng $RELEASE_TAG
+        descriptionFromFile: cnb-release/RELEASE_NOTES.md
+        latest: true
+    - name: Upload Android release assets
+      image: cnbcool/attachments:latest
+      settings:
+        tag: $RELEASE_TAG
+        attachments: cnb-release/**/*
+
+main:
+  push:
+    - name: Verify frontend and backend
+      <<: *android-env
+      stages:
+        - name: Install dependencies
+          script: npm ci
+        - name: Build frontend
+          script: npm run build
+        - name: Check Tauri backend
+          script: cargo check --manifest-path src-tauri/Cargo.toml
+
+"**":
+  web_trigger_android_release:
+    - name: Android release
+      <<: *android-release

@@ -1,0 +1,43 @@
+# CNB 流水线说明
+
+后续发布构建以 CNB 为主，不再依赖 GitHub tag。
+
+## 已配置入口
+
+- `main.push`：只执行 `npm run build` 和 `cargo check`，用于日常提交验证。
+- `web_trigger_android_release`：在 CNB 分支详情页点击“构建 Android 发布包”，构建 APK/AAB、创建 CNB Release 并上传附件。默认 Release 标签为 `android-latest`，每次覆盖更新；也可以在按钮里手动输入其他 CNB Release 标签。
+
+CNB 默认是 Linux Docker 构建环境，当前仓库先落地 Android 和 Linux 验证。Windows、macOS、iOS 需要后续接入 CNB 自托管 Windows/Mac Runner 后再补齐。
+
+## Android 签名密钥
+
+CNB 流水线通过 `imports` 导入密钥仓库：
+
+```text
+https://cnb.cool/acmecloud/novel-ai-writer-secrets/-/blob/main/android-signing.yml
+```
+
+请在 CNB 中创建私有密钥仓库或密钥文件，内容如下：
+
+```yaml
+ANDROID_KEYSTORE_BASE64: <release.p12 的 base64 文本>
+ANDROID_KEYSTORE_PASSWORD: <keystore 密码>
+ANDROID_KEY_ALIAS: <alias>
+# 如果 key 密码与 keystore 密码相同，可以不填或留空
+ANDROID_KEY_PASSWORD: ""
+```
+
+若签名失败：
+
+- `release.p12 cannot be opened...`：检查 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`。
+- `private key password is wrong...`：检查 `ANDROID_KEY_PASSWORD`；如果与 keystore 密码相同，留空即可。
+
+## Release 产物
+
+Android 发布按钮会生成：
+
+- `app-*-release-signed.apk`：手机直接安装优先用这个。
+- `app-*-release.aab`：用于商店/分发平台。
+- `app-*-debug.apk`：仅用于临时排查。
+
+正式安装 Android 设备优先选择 `app-arm64-release-signed.apk`。

@@ -1,0 +1,33 @@
+branch:
+  - buttons:
+      - name: 构建 Android 发布包
+        description: 构建签名 APK/AAB 并上传到 CNB Release
+        event: web_trigger_android_release
+        isDefault: true
+        groupName: 发布构建
+        permissions:
+          roles:
+            - owner
+            - master
+            - developer
+        inputs:
+          RELEASE_TAG:
+            name: 发布标签
+            description: CNB Release 标签；默认覆盖 android-latest，不影响 GitHub tag
+            placeholder: android-xxxxxxx
+            required: false
+            type: input
+            default: android-latest
+          RELEASE_REQUIRE_SIGNING:
+            name: 必须签名
+            description: 正式发包应保持 true；false 仅用于临时排查构建
+            required: false
+            type: switch
+            default: "true"
+            options:
+              - name: 是
+                value: "true"
+                description: 缺少签名密钥时构建失败
+              - name: 否
+                value: "false"
+                description: 允许上传未签名 APK 供排查
