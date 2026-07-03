@@ -504,7 +504,10 @@ export function OutlineEditor() {
     };
 
     const handleAIGenerateSummary = async () => {
-        if (!llmApiKey) { alert('请先配置大模型 API Key'); return; }
+        if (!llmApiKey) {
+            showToast('请先配置大模型 API Key', 'warning');
+            return;
+        }
         if (!selectedNode) return;
 
         setIsGeneratingAI(true);
@@ -547,6 +550,7 @@ export function OutlineEditor() {
                 if (unlistenRef.current) unlistenRef.current();
                 if (unlistenDoneRef.current) unlistenDoneRef.current();
                 extractAndSaveKnowledge(fullRes);
+                showToast('AI 细节扩写完成', 'success');
             });
 
             const res = await invoke<any>('chat_stream', {
@@ -563,19 +567,22 @@ export function OutlineEditor() {
             });
 
             if (!res.success) {
-                alert('生成失败: ' + res.error);
+                showToast(`生成失败：${res.error || '模型请求未成功'}`, 'error');
                 setIsGeneratingAI(false);
             }
         } catch (err) {
             console.error(err);
             setIsGeneratingAI(false);
-            alert('请求异常: ' + err);
+            showToast(`请求异常：${String(err)}`, 'error');
         }
     };
 
     // Tier 1: 卷大纲深化，并在此阶段执行实体提取 (Entity Extraction)
     const handleVolumeDeepen = async () => {
-        if (!llmApiKey) { alert('请先配置模型 Key'); return; }
+        if (!llmApiKey) {
+            showToast('请先配置模型 Key', 'warning');
+            return;
+        }
         if (!selectedNode || selectedNode.level !== 1) return;
 
         setIsGeneratingAI(true);
@@ -635,9 +642,10 @@ ${contextPack}
                 if (unlistenDoneRef.current) unlistenDoneRef.current();
                 // 尝试提取 JSON 入库
                 extractAndSaveKnowledge(fullRes);
+                showToast('卷纲深化完成', 'success');
             });
 
-            invoke<any>('chat_stream', {
+            const res = await invoke<any>('chat_stream', {
                 endpoint: fallbackEndpoint,
                 apiKey: llmApiKey,
                 model: llmModel || fallbackModel,
@@ -649,9 +657,14 @@ ${contextPack}
                 temperature: 0.7,
                 maxTokens: normalizeMaxTokens(llmMaxTokens),
             });
+            if (!res.success) {
+                setIsGeneratingAI(false);
+                showToast(`卷纲深化失败：${res.error || '模型请求未成功'}`, 'error');
+            }
         } catch (err) {
             console.error(err);
             setIsGeneratingAI(false);
+            showToast(`卷纲深化异常：${String(err)}`, 'error');
         }
     };
 
@@ -699,10 +712,14 @@ ${contextPack}
 
     // Tier 2: 批量生成章纲 (按批次分段生成，避免 Token 超长导致 JSON 截断)
     const handleBatchGenerateChapters = async () => {
-        if (!llmApiKey || !projectPath) return;
+        if (!llmApiKey) {
+            showToast('请先配置模型 Key', 'warning');
+            return;
+        }
+        if (!projectPath) return;
         if (!selectedNode || selectedNode.level !== 1) return;
         if (!selectedNode.children || selectedNode.children.length === 0) {
-            alert('该卷下没有章节节点，请先添加子节点');
+            showToast('该卷下没有章节节点，请先添加子节点', 'warning');
             return;
         }
 
@@ -713,7 +730,7 @@ ${contextPack}
             .map((child, index) => ({ child, index: chapterOffset + index + 1 }))
             .filter(({ child }) => !skipExistingSummaries || !child.summary?.trim());
         if (targetChapters.length === 0) {
-            alert('所有章节已有摘要，无需生成');
+            showToast('所有章节已有摘要，无需生成', 'info');
             setIsBatchGenerating(false);
             return;
         }
@@ -855,12 +872,12 @@ ${targetList}
 
             // 所有批次完成
             await loadOutline();
-            alert('全卷章纲已按项目圣经与分卷路线连续生成！');
+            showToast('全卷章纲已按项目圣经与分卷路线连续生成', 'success');
             setIsBatchGenerating(false);
 
         } catch (err) {
             console.error(err);
-            alert('批量生成请求失败或中途中断: ' + err);
+            showToast(`批量生成请求失败或中途中断：${String(err)}`, 'error');
             setIsBatchGenerating(false);
         }
     };
@@ -870,10 +887,14 @@ ${targetList}
     const [namingProgress, setNamingProgress] = useState({ current: 0, total: 0 });
 
     const handleBatchGenerateChapterTitles = async () => {
-        if (!llmApiKey || !projectPath) return;
+        if (!llmApiKey) {
+            showToast('请先配置模型 Key', 'warning');
+            return;
+        }
+        if (!projectPath) return;
         if (!selectedNode || selectedNode.level !== 1) return;
         if (!selectedNode.children || selectedNode.children.length === 0) {
-            alert('该卷下没有章节节点');
+            showToast('该卷下没有章节节点', 'warning');
             return;
         }
 
@@ -884,7 +905,7 @@ ${targetList}
         // 检查是否有摘要
         const hasSummaries = children.some(c => c.summary && c.summary.trim());
         if (!hasSummaries) {
-            alert('请先生成章纲摘要（Tier 2），然后再来命名章节');
+            showToast('请先生成章纲摘要（Tier 2），然后再来命名章节', 'warning');
             return;
         }
 
@@ -990,12 +1011,12 @@ ${chapterList}
             }
 
             await loadOutline();
-            alert('全卷章名生成成功！');
+            showToast('全卷章名生成成功', 'success');
             setIsBatchNaming(false);
 
         } catch (err) {
             console.error(err);
-            alert('批量章名生成失败: ' + err);
+            showToast(`批量章名生成失败：${String(err)}`, 'error');
             setIsBatchNaming(false);
         }
     };
@@ -1045,9 +1066,13 @@ ${chapterList}
                     });
                 };
                 setOutline(updateNode(outline));
+                showToast('大纲节点已保存', 'success');
+            } else {
+                showToast(`保存失败：${res.error || '后端未返回成功状态'}`, 'error');
             }
         } catch (err) {
             console.error('保存节点失败:', err);
+            showToast(`保存失败：${String(err)}`, 'error');
         } finally {
             setSaving(false);
         }
@@ -1072,8 +1097,10 @@ ${chapterList}
                 projectPath,
                 outlineJson: JSON.stringify(data)
             });
+            showToast('大纲结构已保存', 'success');
         } catch (err) {
             console.error('保存大纲树失败:', err);
+            showToast(`保存大纲结构失败：${String(err)}`, 'error');
         } finally {
             setSaving(false);
         }
@@ -1296,8 +1323,13 @@ ${chapterList}
                         结构大纲
                     </h3>
                     <div className="flex space-x-1">
-                        <button onClick={handleAddVolume} className="p-1.5 rounded-md hover:bg-muted text-muted-foreground transition-colors" title="添加新卷">
-                            <Plus className="w-4 h-4" />
+                        <button
+                            onClick={handleAddVolume}
+                            disabled={saving}
+                            className="p-1.5 rounded-md hover:bg-muted text-muted-foreground transition-colors disabled:opacity-50"
+                            title="添加新卷"
+                        >
+                            {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
                         </button>
                         {isMobile && (
                             <button
@@ -1321,8 +1353,13 @@ ${chapterList}
                     ) : (
                         <div className="pt-20 text-center text-muted-foreground text-sm">
                             <p>暂无大纲数据</p>
-                            <button onClick={handleAddVolume} className="mt-4 text-primary hover:underline flex items-center justify-center mx-auto">
-                                <Plus className="w-4 h-4 mr-1" /> 生成初始大纲
+                            <button
+                                onClick={handleAddVolume}
+                                disabled={saving}
+                                className="mt-4 text-primary hover:underline flex items-center justify-center mx-auto disabled:opacity-50"
+                            >
+                                {saving ? <Loader2 className="w-4 h-4 mr-1 animate-spin" /> : <Plus className="w-4 h-4 mr-1" />}
+                                {saving ? '生成中...' : '生成初始大纲'}
                             </button>
                         </div>
                     )}
@@ -1369,7 +1406,11 @@ ${chapterList}
                                             )}
                                             title="AI 深化卷剧情，并自动提取名词入知识库"
                                         >
-                                            <Sparkles className="w-3.5 h-3.5 mr-2 group-hover:scale-110 transition-transform" />
+                                            {isGeneratingAI ? (
+                                                <Loader2 className="w-3.5 h-3.5 mr-2 animate-spin" />
+                                            ) : (
+                                                <Sparkles className="w-3.5 h-3.5 mr-2 group-hover:scale-110 transition-transform" />
+                                            )}
                                             {isGeneratingAI ? '深化中...' : <><span className="hidden xl:inline">深化</span>大纲<span className="hidden lg:inline ml-1 opacity-60 font-normal">(Tier 1)</span></>}
                                         </button>
                                         <button
@@ -1408,7 +1449,11 @@ ${chapterList}
                                                 />
                                             )}
                                             <div className="relative z-10 flex items-center">
-                                                <FileText className={cn("w-3.5 h-3.5 mr-2", isBatchNaming && "animate-spin")} />
+                                                {isBatchNaming ? (
+                                                    <Loader2 className="w-3.5 h-3.5 mr-2 animate-spin" />
+                                                ) : (
+                                                    <FileText className="w-3.5 h-3.5 mr-2" />
+                                                )}
                                                 {isBatchNaming ? `${namingProgress.current}/${namingProgress.total}` : <><span className="hidden xl:inline">批量</span>命名<span className="hidden lg:inline ml-1 opacity-60 font-normal">(2.5)</span></>}
                                             </div>
                                         </button>
@@ -1443,24 +1488,26 @@ ${chapterList}
                                 {selectedNode.level < 3 && (
                                     <button
                                         onClick={handleAddChildNode}
+                                        disabled={saving}
                                         className={cn(
-                                            "h-9 flex items-center justify-center px-4 bg-muted hover:bg-muted/80 text-foreground/80 border border-border/50 rounded-xl transition-all text-xs font-bold shrink-0",
+                                            "h-9 flex items-center justify-center px-4 bg-muted hover:bg-muted/80 text-foreground/80 border border-border/50 rounded-xl transition-all text-xs font-bold shrink-0 disabled:opacity-50",
                                             isMobile && "flex-1 min-w-[7rem]"
                                         )}
                                     >
-                                        <Plus className="w-3.5 h-3.5 mr-2" />
-                                        添加子节点
+                                        {saving ? <Loader2 className="w-3.5 h-3.5 mr-2 animate-spin" /> : <Plus className="w-3.5 h-3.5 mr-2" />}
+                                        {saving ? '保存中...' : '添加子节点'}
                                     </button>
                                 )}
 
                                 <button
                                     onClick={handleDeleteNode}
+                                    disabled={saving}
                                     className={cn(
-                                        "h-9 flex items-center justify-center px-4 text-red-500/70 hover:text-red-500 hover:bg-red-500/5 rounded-xl transition-all text-xs font-bold",
+                                        "h-9 flex items-center justify-center px-4 text-red-500/70 hover:text-red-500 hover:bg-red-500/5 rounded-xl transition-all text-xs font-bold disabled:opacity-50",
                                         isMobile && "flex-1 min-w-[5rem]"
                                     )}
                                 >
-                                    删除
+                                    {saving ? '处理中...' : '删除'}
                                 </button>
 
                                 <button
@@ -1472,7 +1519,7 @@ ${chapterList}
                                     )}
                                 >
                                     {saving ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Save className="w-4 h-4 mr-2" />}
-                                    保存
+                                    {saving ? '保存中...' : '保存'}
                                 </button>
                             </div>
                         </div>
