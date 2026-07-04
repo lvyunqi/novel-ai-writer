@@ -11,6 +11,7 @@ echo "npm: $(npm --version)"
 echo "Rust: $(rustc --version)"
 echo "Release tag: $release_tag"
 
+bash .cnb/scripts/sync-version-from-tag.sh
 npm ci
 npx tauri build --ci
 
@@ -31,3 +32,4 @@ EOF
 echo "Collected CNB Linux desktop release files:"
 ls -lah "$release_dir"
 test "$(find "$release_dir" -type f \( -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" \) | wc -l)" -gt 0
+bash .cnb/scripts/publish-software-update.sh

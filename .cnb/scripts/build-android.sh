@@ -26,6 +26,7 @@ echo "Release tag: $release_tag"
 echo "Android target: $android_target"
 
 bash .cnb/scripts/configure-gradle-network.sh
+bash .cnb/scripts/sync-version-from-tag.sh
 
 npm ci
 
@@ -172,3 +173,4 @@ EOF
 echo "Collected CNB release files:"
 ls -lah "$release_dir"
 test "$(find "$release_dir" -type f \( -name "*.apk" -o -name "*.aab" \) | wc -l)" -gt 0
+bash .cnb/scripts/publish-software-update.sh

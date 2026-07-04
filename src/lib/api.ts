@@ -29,6 +29,33 @@ export interface ProjectBackupResult {
     title?: string;
 }
 
+export interface UpdateArtifactInfo {
+    name: string;
+    filename: string;
+    os: string;
+    arch: string;
+    target: string;
+    kind: string;
+    url: string;
+    sha256: string;
+    size_bytes: number;
+    install_hint: string;
+}
+
+export interface AppUpdateInfo {
+    current_version: string;
+    latest_version: string;
+    latest_tag: string;
+    update_available: boolean;
+    channel: string;
+    released_at: string;
+    summary: string;
+    changelog: string[];
+    selected_artifact?: UpdateArtifactInfo | null;
+    artifacts: UpdateArtifactInfo[];
+    manifest_url: string;
+}
+
 /**
  * 获取LLM服务可用模型列表
  * @param endpoint LLM API 接口地址
@@ -59,6 +86,16 @@ export async function loadProject(path: string): Promise<LoadProjectResult> {
     } catch (error) {
         console.error('Load project error:', error);
         return { success: false, name: '', path: '', error: String(error) };
+    }
+}
+
+/** 检查公开更新通道，并由后端按当前平台挑选最合适安装包 */
+export async function checkAppUpdate(channelUrl?: string): Promise<AppUpdateInfo | null> {
+    try {
+        return await invoke<AppUpdateInfo>('check_app_update', { channelUrl });
+    } catch (error) {
+        console.error('Check app update error:', error);
+        return null;
     }
 }
 

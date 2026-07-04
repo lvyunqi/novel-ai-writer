@@ -5,6 +5,9 @@ use std::path::Path;
 use super::common::GenericResult;
 use super::outline::OutlineData;
 
+const DEFAULT_UPDATE_CHANNEL_URL: &str =
+    "https://cnb.cool/acmecloud/software/-/git/raw/main/zhimeng/channels/stable.json";
+
 /// 项目加载结果
 #[derive(Serialize, Deserialize, Debug)]
 pub struct LoadProjectResult {
@@ -13,6 +16,220 @@ pub struct LoadProjectResult {
     pub path: String,
     pub error: Option<String>,
     pub book_title: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct UpdateArtifactInfo {
+    pub name: String,
+    pub filename: String,
+    pub os: String,
+    pub arch: String,
+    pub target: String,
+    pub kind: String,
+    pub url: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub install_hint: String,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct AppUpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub latest_tag: String,
+    pub update_available: bool,
+    pub channel: String,
+    pub released_at: String,
+    pub summary: String,
+    pub changelog: Vec<String>,
+    pub selected_artifact: Option<UpdateArtifactInfo>,
+    pub artifacts: Vec<UpdateArtifactInfo>,
+    pub manifest_url: String,
+}
+
+#[derive(Deserialize, Debug)]
+struct UpdateChannelManifest {
+    latest_version: String,
+    latest_tag: String,
+    channel: Option<String>,
+    manifest_url: String,
+}
+
+#[derive(Deserialize, Debug)]
+struct UpdateVersionManifest {
+    version: String,
+    tag: String,
+    channel: Option<String>,
+    released_at: Option<String>,
+    summary: Option<String>,
+    changelog: Option<Vec<String>>,
+    artifacts: Option<Vec<UpdateArtifactInfo>>,
+}
+
+fn parse_semver_parts(value: &str) -> [u64; 3] {
+    let normalized = value.trim().trim_start_matches('v');
+    let core = normalized
+        .split(|ch| ch == '-' || ch == '+')
+        .next()
+        .unwrap_or(normalized);
+    let mut parts = [0_u64; 3];
+    for (idx, part) in core.split('.').take(3).enumerate() {
+        parts[idx] = part.parse::<u64>().unwrap_or(0);
+    }
+    parts
+}
+
+fn is_version_newer(latest: &str, current: &str) -> bool {
+    parse_semver_parts(latest) > parse_semver_parts(current)
+}
+
+fn current_update_platform() -> (&'static str, &'static str) {
+    let os = if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(target_os = "ios") {
+        "ios"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        std::env::consts::OS
+    };
+
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => {
+            if os == "windows" || os == "macos" {
+                "x64"
+            } else {
+                "x86_64"
+            }
+        }
+        "arm" => "arm",
+        "x86" | "i686" => "x86",
+        _ => "unknown",
+    };
+
+    (os, arch)
+}
+
+fn artifact_rank(artifact: &UpdateArtifactInfo, os: &str, arch: &str) -> i32 {
+    if artifact.os != os {
+        return -1;
+    }
+
+    let arch_bonus = if artifact.arch == arch {
+        30
+    } else if artifact.arch == "unknown" {
+        5
+    } else if os == "android" && arch == "arm64" && artifact.arch == "arm" {
+        10
+    } else {
+        -20
+    };
+
+    let kind_bonus = match os {
+        "android" => match artifact.kind.as_str() {
+            "apk" => 100,
+            "aab" => 20,
+            "debug-apk" => -50,
+            _ => 0,
+        },
+        "windows" => match artifact.kind.as_str() {
+            "msi" => 100,
+            "setup-exe" => 80,
+            _ => 0,
+        },
+        "macos" => match artifact.kind.as_str() {
+            "dmg" => 100,
+            _ => 0,
+        },
+        "linux" => match artifact.kind.as_str() {
+            "appimage" => 100,
+            "deb" => 80,
+            "rpm" => 60,
+            _ => 0,
+        },
+        _ => 0,
+    };
+
+    kind_bonus + arch_bonus
+}
+
+fn select_update_artifact(artifacts: &[UpdateArtifactInfo]) -> Option<UpdateArtifactInfo> {
+    let (os, arch) = current_update_platform();
+    artifacts
+        .iter()
+        .cloned()
+        .max_by_key(|artifact| artifact_rank(artifact, os, arch))
+        .filter(|artifact| artifact_rank(artifact, os, arch) >= 0)
+        .or_else(|| artifacts.first().cloned())
+}
+
+#[tauri::command]
+pub async fn check_app_update(channel_url: Option<String>) -> Result<AppUpdateInfo, String> {
+    let manifest_url = channel_url
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_UPDATE_CHANNEL_URL.to_string());
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|err| format!("创建更新请求客户端失败: {}", err))?;
+
+    let channel_manifest = client
+        .get(&manifest_url)
+        .send()
+        .await
+        .map_err(|err| format!("获取更新频道失败: {}", err))?
+        .error_for_status()
+        .map_err(|err| format!("更新频道响应异常: {}", err))?
+        .json::<UpdateChannelManifest>()
+        .await
+        .map_err(|err| format!("解析更新频道失败: {}", err))?;
+
+    let version_manifest = client
+        .get(&channel_manifest.manifest_url)
+        .send()
+        .await
+        .map_err(|err| format!("获取版本清单失败: {}", err))?
+        .error_for_status()
+        .map_err(|err| format!("版本清单响应异常: {}", err))?
+        .json::<UpdateVersionManifest>()
+        .await
+        .map_err(|err| format!("解析版本清单失败: {}", err))?;
+
+    let artifacts = version_manifest.artifacts.unwrap_or_default();
+    let selected_artifact = select_update_artifact(&artifacts);
+    let latest_version = if version_manifest.version.trim().is_empty() {
+        channel_manifest.latest_version
+    } else {
+        version_manifest.version
+    };
+    let latest_tag = if version_manifest.tag.trim().is_empty() {
+        channel_manifest.latest_tag
+    } else {
+        version_manifest.tag
+    };
+
+    Ok(AppUpdateInfo {
+        current_version: current_version.clone(),
+        latest_version: latest_version.clone(),
+        latest_tag,
+        update_available: is_version_newer(&latest_version, &current_version),
+        channel: version_manifest
+            .channel
+            .or(channel_manifest.channel)
+            .unwrap_or_else(|| "stable".to_string()),
+        released_at: version_manifest.released_at.unwrap_or_default(),
+        summary: version_manifest.summary.unwrap_or_default(),
+        changelog: version_manifest.changelog.unwrap_or_default(),
+        selected_artifact,
+        artifacts,
+        manifest_url: channel_manifest.manifest_url,
+    })
 }
 
 fn build_project_txt_content(project_path: &str) -> Result<String, String> {
