@@ -1664,7 +1664,7 @@ export function Write() {
 
             {/* 中央编辑器主体 */}
             <div className={cn(
-                "flex flex-col transition-all duration-300 min-w-0",
+                "flex flex-col transition-all duration-300 min-w-0 min-h-0",
                 isMobile ? "w-full flex-none" : "flex-1",
                 !isMobile && isSidebarOpen && "pr-6",
             )}>
@@ -1727,8 +1727,10 @@ export function Write() {
 
                 {/* 沉浸式文本输入区 */}
                 <div className={cn(
-                    "glass-panel rounded-2xl overflow-hidden shadow-xl shadow-black/5 dark:shadow-black/20 relative",
-                    isMobile ? "w-full min-h-[58vh]" : "flex-1"
+                    "glass-panel rounded-2xl overflow-hidden shadow-xl shadow-black/5 dark:shadow-black/20 relative min-h-0",
+                    isMobile
+                        ? "w-full h-[clamp(20rem,calc(100dvh_-_var(--mobile-content-top)_-_var(--mobile-content-bottom)_-_8.75rem),68svh)]"
+                        : "flex-1"
                 )}>
                     {!selectedChapter ? (
                         <div className="absolute inset-0 flex items-center justify-center text-muted-foreground/60 text-sm">
@@ -1740,8 +1742,8 @@ export function Write() {
                             value={content}
                             onChange={(e) => handleContentChange(e.target.value)}
                             className={cn(
-                                "w-full resize-none bg-transparent focus:outline-none leading-loose font-serif text-foreground/90 custom-scrollbar",
-                                isMobile ? "min-h-[58vh] overflow-hidden p-4 text-base" : "h-full p-8 md:px-12 text-lg"
+                                "w-full h-full resize-none bg-transparent focus:outline-none leading-loose font-serif text-foreground/90 custom-scrollbar overscroll-contain",
+                                isMobile ? "overflow-y-auto p-4 text-base" : "overflow-y-auto p-8 md:px-12 text-lg"
                             )}
                             placeholder="在此输入您的故事..."
                             spellCheck={false}
