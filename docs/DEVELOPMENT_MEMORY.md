@@ -64,6 +64,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Fixed writing-page draft scrolling and generation tracking: removed mobile textarea auto-growth, kept the text area scrollable, replaced the blocking generation overlay with a compact floating status panel, and auto-scrolls streaming text to the newest content while respecting manual scroll-up.
 - Recorded release discipline: future release tags are CNB-only and should not be pushed to GitHub tags.
 - Update artifact selection now returns no recommended installer when the public manifest has no matching package for the running OS, avoiding Windows clients being pointed at Android/Linux artifacts.- Fixed CNB tag build version sync regression: `sync-version.mjs` no longer treats an already-matching Cargo version as a missing pattern, the app version is bumped to `0.2.16`, and the software publish script now anchors retries to the project root.
 - Added the public software update channel: CNB release scripts now sync tag versions, publish merged multi-platform artifacts/manifests to `acmecloud/software/zhimeng`, backend `check_app_update` selects the correct installer for the running platform, and About/startup update checks can open the recommended package.
@@ -127,7 +128,7 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Wait for the CNB 0.2.18 tag build to finish, then verify the public update manifest and in-app update dialog on Windows and Android.
+- Verify the writing page on Android and Windows during a live generation: draft content should scroll manually, stream text should remain visible, and the status panel should not block reading.
 
 ## Verification Baseline
 - `rustfmt --edition 2021 src-tauri/src/commands/agent.rs src-tauri/src/commands/agent_context.rs src-tauri/src/commands/skill.rs` passed.

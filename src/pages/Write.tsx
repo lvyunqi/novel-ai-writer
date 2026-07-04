@@ -262,20 +262,44 @@ export function Write() {
     const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const savedContentRef = useRef<string>(''); // 上次保存的内容快照
     const editorRef = useRef<HTMLTextAreaElement | null>(null);
+    const editorScrollFrameRef = useRef<number | null>(null);
+    const shouldFollowGenerationRef = useRef(true);
     const activeSkillIdsRef = useRef<string[]>(activeSkillIds);
 
     useEffect(() => {
         activeSkillIdsRef.current = activeSkillIds;
     }, [activeSkillIds]);
 
+    const scrollEditorToBottom = useCallback(() => {
+        if (!editorRef.current) return;
+        if (editorScrollFrameRef.current !== null) {
+            window.cancelAnimationFrame(editorScrollFrameRef.current);
+        }
+        editorScrollFrameRef.current = window.requestAnimationFrame(() => {
+            const editor = editorRef.current;
+            if (!editor) return;
+            editor.scrollTop = editor.scrollHeight;
+            editorScrollFrameRef.current = null;
+        });
+    }, []);
+
     useEffect(() => {
-        if (!isMobile || !editorRef.current) return;
+        if (!isGenerating || !shouldFollowGenerationRef.current) return;
+        scrollEditorToBottom();
+    }, [content, isGenerating, scrollEditorToBottom]);
+
+    useEffect(() => () => {
+        if (editorScrollFrameRef.current !== null) {
+            window.cancelAnimationFrame(editorScrollFrameRef.current);
+        }
+    }, []);
+
+    const handleEditorScroll = useCallback(() => {
+        if (!isGenerating || !editorRef.current) return;
         const editor = editorRef.current;
-        const viewportHeight = window.visualViewport?.height || window.innerHeight || 640;
-        const minEditorHeight = Math.max(Math.floor(viewportHeight * 0.58), 360);
-        editor.style.height = 'auto';
-        editor.style.height = `${Math.max(editor.scrollHeight, minEditorHeight)}px`;
-    }, [content, isMobile, selectedChapter?.chapId]);
+        const distanceToBottom = editor.scrollHeight - editor.scrollTop - editor.clientHeight;
+        shouldFollowGenerationRef.current = distanceToBottom < 140;
+    }, [isGenerating]);
 
     const promoteActiveSkill = useCallback((skillId: string) => {
         const current = activeSkillIdsRef.current;
@@ -1304,11 +1328,13 @@ export function Write() {
     }) => {
         if (!selectedChapter || !projectPath) return;
 
+        shouldFollowGenerationRef.current = true;
         setIsGenerating(true);
         setGenerationMode(options.mode);
         if (options.clearEditorBeforeStart) {
             setContent(''); // 普通生成会覆盖旧稿；质检修复保留旧稿直到新正文流入。
         }
+        scrollEditorToBottom();
         setAgentActions([]); // 清空思考日志
         setQualityReport(null);
         setQualityError('');
@@ -1764,8 +1790,9 @@ export function Write() {
                             ref={editorRef}
                             value={content}
                             onChange={(e) => handleContentChange(e.target.value)}
+                            onScroll={handleEditorScroll}
                             className={cn(
-                                "w-full h-full resize-none bg-transparent focus:outline-none leading-loose font-serif text-foreground/90 custom-scrollbar overscroll-contain",
+                                "w-full h-full resize-none bg-transparent focus:outline-none leading-loose font-serif text-foreground/90 custom-scrollbar overscroll-contain touch-pan-y",
                                 isMobile ? "overflow-y-auto p-4 text-base" : "overflow-y-auto p-8 md:px-12 text-lg"
                             )}
                             placeholder="在此输入您的故事..."
@@ -1777,29 +1804,53 @@ export function Write() {
                     <AnimatePresence>
                         {isGenerating && (
                             <motion.div
-                                initial={{ opacity: 0 }}
-                                animate={{ opacity: 1 }}
-                                exit={{ opacity: 0 }}
-                                className="absolute inset-0 bg-background/85 backdrop-blur-md flex flex-col items-center justify-center z-10"
+                                initial={{ opacity: 0, y: -10 }}
+                                animate={{ opacity: 1, y: 0 }}
+                                exit={{ opacity: 0, y: -10 }}
+                                className="pointer-events-none absolute inset-x-3 top-3 z-10 flex justify-center sm:inset-x-6"
                             >
-                                <div className="flex flex-col items-center max-w-md w-full px-6">
-                                    <RefreshCw className="w-10 h-10 text-primary animate-spin mb-5" />
-                                    <p className="text-primary font-bold text-lg tracking-widest animate-pulse mb-6">
-                                        {generationMode === 'quality-repair'
-                                            ? 'AI 正在按质检修复...'
-                                            : agentActions.length > 0 ? 'Agent 自主查阅中...' : 'AI 正在注入灵魂...'}
-                                    </p>
+                                <div className="pointer-events-auto w-full max-w-xl rounded-2xl border border-primary/20 bg-card/90 p-3 shadow-2xl shadow-black/10 backdrop-blur-xl">
+                                    <div className="flex items-start gap-3">
+                                        <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                                            <RefreshCw className="h-4 w-4 animate-spin" />
+                                        </div>
+                                        <div className="min-w-0 flex-1">
+                                            <div className="flex flex-wrap items-center gap-2">
+                                                <span className="text-sm font-bold text-primary">
+                                                    {generationMode === 'quality-repair'
+                                                        ? 'AI 正在按质检修复'
+                                                        : agentActions.length > 0 ? 'Agent 自主查阅中' : 'AI 正在生成正文'}
+                                                </span>
+                                                <span className="rounded-full border border-border/60 bg-muted/40 px-2 py-0.5 text-[11px] text-muted-foreground">
+                                                    {content.replace(/\s/g, '').length} 字
+                                                </span>
+                                                <span className="rounded-full border border-primary/20 bg-primary/10 px-2 py-0.5 text-[11px] text-primary">
+                                                    自动跟随最新文字
+                                                </span>
+                                            </div>
+                                            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                                                正文区保持可滚动，流式内容会自动滚到最新位置；手动上翻时会暂时停止跟随。
+                                            </p>
+                                        </div>
+                                        <button
+                                            onClick={() => setIsGenerating(false)}
+                                            className="flex shrink-0 items-center rounded-xl border border-destructive/20 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive transition-all hover:bg-destructive/20"
+                                        >
+                                            <StopCircle className="mr-1.5 h-3.5 w-3.5" />
+                                            停止
+                                        </button>
+                                    </div>
 
                                     {/* Agent 工具调用实时日志 */}
                                     {agentActions.length > 0 && (
                                         <motion.div
                                             initial={{ opacity: 0, y: 10 }}
                                             animate={{ opacity: 1, y: 0 }}
-                                            className="w-full bg-black/60 border border-primary/20 rounded-xl p-4 max-h-48 overflow-y-auto custom-scrollbar font-mono text-xs space-y-1.5"
+                                            className="mt-3 max-h-28 w-full overflow-y-auto rounded-xl border border-primary/15 bg-black/70 p-3 font-mono text-xs space-y-1.5 custom-scrollbar"
                                         >
-                                            {agentActions.map((act, idx) => (
+                                            {agentActions.slice(-6).map((act, idx) => (
                                                 <motion.div
-                                                    key={idx}
+                                                    key={`${act}-${idx}`}
                                                     initial={{ opacity: 0, x: -10 }}
                                                     animate={{ opacity: 1, x: 0 }}
                                                     transition={{ delay: 0.05 }}
@@ -1811,26 +1862,10 @@ export function Write() {
                                             ))}
                                             <div className="text-primary/70 animate-pulse flex items-center pt-1">
                                                 <span className="mr-2">_</span>
-                                                等待模型响应...
+                                                等待模型继续响应...
                                             </div>
                                         </motion.div>
                                     )}
-
-                                    <p className="text-muted-foreground text-xs mt-4 opacity-60">
-                                        {agentActions.length > 0
-                                            ? `已完成 ${agentActions.length} 次自主查阅`
-                                            : generationMode === 'quality-repair'
-                                                ? '模型正在保留可用旧稿并补齐问题'
-                                                : '模型正在构思最佳剧情走向'
-                                        }
-                                    </p>
-                                    <button
-                                        onClick={() => setIsGenerating(false)}
-                                        className="mt-4 flex items-center px-4 py-2 bg-destructive/10 text-destructive border border-destructive/20 rounded-xl hover:bg-destructive/20 transition-all text-sm font-medium"
-                                    >
-                                        <StopCircle className="w-4 h-4 mr-2" />
-                                        停止生成
-                                    </button>
                                 </div>
                             </motion.div>
                         )}
