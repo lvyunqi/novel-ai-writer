@@ -218,6 +218,51 @@ function formatVolumeRoadmap(volumes: OutlineNode[]): string {
     }).join('\n');
 }
 
+function formatVolumeContinuityContext(volumes: OutlineNode[], selectedVolumeId?: string): string {
+    const volumeIndex = volumes.findIndex(volume => volume.id === selectedVolumeId);
+    if (volumeIndex < 0) return '（未定位到当前卷）';
+
+    const previousVolumes = volumes.slice(0, volumeIndex);
+    const currentVolume = volumes[volumeIndex];
+    const futureVolumes = volumes.slice(volumeIndex + 1);
+    const previousText = previousVolumes.length > 0
+        ? previousVolumes.map((volume, index) => {
+            const chapters = volume.children?.filter(child => child.level === 2) || [];
+            const closingChapters = chapters
+                .filter(chapter => chapter.summary?.trim() || chapter.custom_requirements?.trim())
+                .slice(-3)
+                .map((chapter, chapterIndex) => `    尾声锚点${chapterIndex + 1}：${chapter.title} - ${compactText(chapter.summary || chapter.custom_requirements, 180)}`)
+                .join('\n');
+            return [
+                `第${index + 1}卷《${volume.title}》`,
+                `  已确认卷纲：${compactText(volume.summary || '待补充', 360)}`,
+                volume.custom_requirements ? `  约束/交接：${compactText(volume.custom_requirements, 260)}` : '',
+                closingChapters,
+            ].filter(Boolean).join('\n');
+        }).join('\n')
+        : '（当前为第一卷，无前序卷；必须承担开篇建制和第一驱动力）';
+
+    const futureText = futureVolumes.length > 0
+        ? futureVolumes.slice(0, 4).map((volume, index) => [
+            `第${volumeIndex + index + 2}卷《${volume.title}》`,
+            `  远期职责：${compactText(volume.summary || '待补充', 260)}`,
+            volume.custom_requirements ? `  不能提前透支：${compactText(volume.custom_requirements, 180)}` : '',
+        ].filter(Boolean).join('\n')).join('\n')
+        : '（当前为最后一卷；必须收束主线、兑现伏笔、完成结局方向）';
+
+    return [
+        '【前序卷已确认结论】',
+        previousText,
+        '',
+        '【当前卷必须完成的承接】',
+        `第${volumeIndex + 1}卷《${currentVolume.title}》：${compactText(currentVolume.summary || '待补充', 420)}`,
+        currentVolume.custom_requirements ? `当前卷硬约束：${compactText(currentVolume.custom_requirements, 300)}` : '当前卷硬约束：未设定',
+        '',
+        '【后续卷远期锚点】',
+        futureText,
+    ].join('\n');
+}
+
 function formatChapterAnchors(chapters: OutlineNode[], startIndex?: number, endIndex?: number, chapterOffset = 0): string {
     if (chapters.length === 0) return '（暂无章节锚点）';
     const hasRange = startIndex !== undefined && endIndex !== undefined;
@@ -305,13 +350,16 @@ function buildOutlineContextPack(args: {
         '【分卷路线图】',
         formatVolumeRoadmap(args.outline),
         '',
+        '【分卷连续性上下文】',
+        formatVolumeContinuityContext(args.outline, volume.id),
+        '',
         '【当前卷定位】',
         `当前卷：第${volumeIndex + 1}卷 ${volume.title}`,
         `卷概要：${compactText(args.draftSummary || volume.summary || '待补充', 520)}`,
         `卷职责/约束：${compactText(args.draftCustomRequirements || volume.custom_requirements || themeVolume.role || '未设定', 520)}`,
         `初始化卷尾交接：${compactText(themeVolume.ending_handoff || '未设定', 260)}`,
-        `上一卷：${previousVolume ? `${previousVolume.title} - ${compactText(previousVolume.summary, 260)}` : '无'}`,
-        `下一卷：${nextVolume ? `${nextVolume.title} - ${compactText(nextVolume.summary, 260)}` : '无'}`,
+        `上一卷直接承接：${previousVolume ? `${previousVolume.title} - ${compactText(previousVolume.summary, 360)}` : '无'}`,
+        `下一卷交接锚点：${nextVolume ? `${nextVolume.title} - ${compactText(nextVolume.summary, 360)}` : '无'}`,
         '',
         '【章节连续锚点】',
         formatChapterAnchors(chapters, args.targetRange?.start, args.targetRange?.end, chapterOffset),
@@ -361,6 +409,38 @@ function ensureUniqueChapterTitle(raw: any, usedTitles: Set<string>, chapterInde
     if (fallbackCandidate && !usedTitles.has(fallbackCandidate)) return fallbackCandidate;
     candidate = `第${chapterIndex}章${candidate || '转折'}`;
     return usedTitles.has(candidate) ? `第${chapterIndex}章` : candidate;
+}
+
+function getVolumeWorkflowState(outline: OutlineNode[], selectedNode?: OutlineNode | null) {
+    if (!selectedNode || selectedNode.level !== 1) return null;
+    const volumeIndex = outline.findIndex(volume => volume.id === selectedNode.id);
+    const chapters = selectedNode.children?.filter(child => child.level === 2) || [];
+    const hasVolumeSummary = Boolean(selectedNode.summary?.trim());
+    const chaptersWithSummaries = chapters.filter(chapter => chapter.summary?.trim()).length;
+    const generatedTitlePattern = /^第[0-9一二三四五六七八九十百千万零〇]+章/;
+    const chaptersWithCustomTitles = chapters.filter(chapter => chapter.title?.trim() && !generatedTitlePattern.test(chapter.title.trim())).length;
+    const previousMissing = outline
+        .slice(0, Math.max(0, volumeIndex))
+        .filter(volume => !volume.summary?.trim())
+        .map((volume, index) => `第${index + 1}卷《${volume.title}》`);
+
+    const nextStep = !hasVolumeSummary
+        ? '下一步：先点“深化大纲”，把本卷职责、开局、中段、高潮、卷尾交接定下来。'
+        : chapters.length > 0 && chaptersWithSummaries < chapters.length
+            ? '下一步：点“批量章纲”，按当前卷路线连续生成每章剧情。'
+            : chapters.length > 0 && chaptersWithCustomTitles < chapters.length
+                ? '下一步：点“批量命名”，基于已确认章纲生成不重复章节名。'
+                : '本卷已具备写作条件：建议人工快速复核卷尾交接后进入正文。';
+
+    return {
+        volumeIndex,
+        chapters,
+        hasVolumeSummary,
+        chaptersWithSummaries,
+        chaptersWithCustomTitles,
+        previousMissing,
+        nextStep,
+    };
 }
 
 export function OutlineEditor() {
@@ -443,6 +523,7 @@ export function OutlineEditor() {
     }, [loadOutline, loadProjectTheme]);
 
     const selectedNode = validateAndGetSelectedNode(outline, selectedNodeId);
+    const volumeWorkflowState = getVolumeWorkflowState(outline, selectedNode);
     const selectedChapterNumber = selectedNode?.level === 2 ? getGlobalChapterIndex(outline, selectedNode.id) : 0;
     const selectedDisplayTitle = selectedNode
         ? selectedNode.level === 2 && selectedChapterNumber > 0
@@ -607,6 +688,12 @@ export function OutlineEditor() {
             const prompt = `你是一个顶级小说架构师。当前正在深化第 ${outline.findIndex(v => v.id === selectedNode.id) + 1} 卷《${selectedNode.title}》。
 
 ${contextPack}
+
+连续性硬规则：
+- 先继承【前序卷已确认结论】，不得改写、忽略或重置前序卷已经成立的人物关系、矛盾代价、伏笔状态和卷尾处境。
+- 当前卷必须明确回答“从上一卷怎么接进来、这一卷如何升级矛盾、把什么问题交给下一卷”。
+- 后续卷只是远期锚点，当前卷可以埋线和推进压力，但不得提前解决后续卷核心矛盾、提前揭秘终局答案或消耗最终高潮。
+- 如果前序卷仍是“待补充”，必须保守承接分卷路线图，避免新增会污染后续全书结构的大设定。
 
 请重写本卷卷纲，必须按以下小标题输出：
 【本卷职责】
@@ -780,6 +867,12 @@ ${contextPack}
                 const prompt = `作为小说策划，请根据“大纲上下文包”为目标章节生成连续章纲。
 
 ${contextPack}
+
+【连续性硬规则】
+1. 本批章节必须继承【分卷连续性上下文】中的前序卷结论，不能把已发生的卷尾处境重置成无事发生。
+2. 本批章节必须服务当前卷卷纲，不得越权解决后续卷远期锚点里的核心矛盾。
+3. 每章都要有“上一章结果 -> 本章行动/冲突 -> 下一章压力”的因果链，禁止流水账式并列事件。
+4. 如果目标章节处在本卷开头，必须承接上一卷卷尾；如果处在本卷结尾，必须留下下一卷交接钩子。
 
 【已确认前序章纲】
 ${previousSummariesContext || '（本批前没有已确认摘要，请从本卷开局状态自然推进）'}
@@ -1523,6 +1616,33 @@ ${chapterList}
                                 </button>
                             </div>
                         </div>
+
+                        {volumeWorkflowState && (
+                            <div className={cn(
+                                "mb-5 rounded-xl border border-primary/15 bg-primary/5 text-xs leading-relaxed text-muted-foreground",
+                                isMobile ? "p-3" : "p-4"
+                            )}>
+                                <div className="mb-2 flex flex-wrap items-center gap-2 text-foreground">
+                                    <span className="font-bold">推荐流程</span>
+                                    <span className="rounded-full bg-purple-500/10 px-2 py-0.5 text-purple-500">1 深化卷纲</span>
+                                    <span className="rounded-full bg-indigo-500/10 px-2 py-0.5 text-indigo-500">2 生成章纲</span>
+                                    <span className="rounded-full bg-teal-500/10 px-2 py-0.5 text-teal-500">3 生成章名</span>
+                                </div>
+                                <div className="space-y-1">
+                                    <p>{volumeWorkflowState.nextStep}</p>
+                                    <p>
+                                        当前卷状态：卷纲{volumeWorkflowState.hasVolumeSummary ? '已填写' : '未深化'}；
+                                        章纲 {volumeWorkflowState.chaptersWithSummaries}/{volumeWorkflowState.chapters.length}；
+                                        章名 {volumeWorkflowState.chaptersWithCustomTitles}/{volumeWorkflowState.chapters.length}
+                                    </p>
+                                    {volumeWorkflowState.previousMissing.length > 0 && (
+                                        <p className="text-amber-500">
+                                            前序卷仍缺卷纲：{volumeWorkflowState.previousMissing.join('、')}。建议先补齐前序卷，当前卷生成时会按已有路线保守承接。
+                                        </p>
+                                    )}
+                                </div>
+                            </div>
+                        )}
 
                         <div className={cn("space-y-6", isMobile && "space-y-5")}>
                             <div className="space-y-2">
