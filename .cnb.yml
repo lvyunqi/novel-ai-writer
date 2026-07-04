@@ -97,6 +97,37 @@
   env:
     RELEASE_TAG: $CNB_BRANCH
 
+.windows-desktop-env: &windows-desktop-env
+  runner:
+    tags: cnb:os:windows
+    cpus: 64
+
+.windows-desktop-release: &windows-desktop-release
+  <<: *windows-desktop-env
+  env:
+    RELEASE_TAG: windows-latest
+  stages:
+    - name: Build Windows desktop packages
+      script: powershell -NoProfile -ExecutionPolicy Bypass -File .cnb/scripts/build-windows-desktop.ps1
+    - name: Create CNB release
+      type: git:release
+      options:
+        overlying: true
+        tag: $RELEASE_TAG
+        title: ZhiMeng $RELEASE_TAG
+        descriptionFromFile: cnb-release/RELEASE_NOTES.md
+        latest: true
+    - name: Upload Windows desktop release assets
+      image: cnbcool/attachments:latest
+      settings:
+        tag: $RELEASE_TAG
+        attachments: cnb-release/**/*
+
+.windows-desktop-tag-release: &windows-desktop-tag-release
+  <<: *windows-desktop-release
+  env:
+    RELEASE_TAG: $CNB_BRANCH
+
 $:
   vscode:
     - name: ZhiMeng development environment
@@ -177,6 +208,9 @@ manual:
   linux-desktop-release:
     - name: Manual Linux desktop release
       <<: *linux-desktop-release
+  windows-desktop-release:
+    - name: Manual Windows desktop release
+      <<: *windows-desktop-release
 
 "**":
   web_trigger_android_release:
@@ -185,3 +219,6 @@ manual:
   web_trigger_linux_desktop_release:
     - name: Linux desktop release
       <<: *linux-desktop-release
+  web_trigger_windows_desktop_release:
+    - name: Windows desktop release
+      <<: *windows-desktop-release
