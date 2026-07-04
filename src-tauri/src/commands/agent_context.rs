@@ -3,7 +3,7 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::path::Path;
 
-use super::chapter::{list_chapters, read_chapter};
+use super::chapter::{list_chapters, read_chapter, ChapterEntry};
 use super::character_state::get_latest_character_state;
 use super::common::GenericResult;
 use super::knowledge::{read_all_knowledge_entries, KnowledgeEntryData};
@@ -1472,6 +1472,177 @@ fn select_previous_chapters(
     selected
 }
 
+fn chapter_matches_context_request(
+    chapter: &ChapterEntry,
+    request: &ChapterContextRequest,
+    volume_title: &str,
+    volume_folder: &str,
+    chapter_title: &str,
+) -> bool {
+    let requested_filename = request.chapter_filename.as_deref().unwrap_or("");
+    let requested_id = request.chapter_id.as_deref().unwrap_or("");
+    let volume_matches = volume_label_matches(volume_title, volume_folder, &chapter.volume);
+    let requested_id_matches_current_volume = !requested_id.is_empty()
+        && volume_matches
+        && (normalize_match_text(&chapter.filename) == normalize_match_text(requested_id)
+            || normalize_match_text(&chapter.title) == normalize_match_text(requested_id));
+
+    requested_id_matches_current_volume
+        || (volume_matches
+            && !requested_filename.is_empty()
+            && normalize_match_text(&chapter.filename) == normalize_match_text(requested_filename))
+        || (volume_matches
+            && (chapter.title == chapter_title
+                || chapter.filename.trim_end_matches(".md") == chapter_title
+                || (!chapter_title.is_empty() && chapter_title.contains(&chapter.title))))
+}
+
+/// 在全书章节序列中定位当前章的插入位置，确保卷首也能承接上一卷末尾。
+fn infer_current_chapter_global_position(
+    chapters: &[ChapterEntry],
+    request: &ChapterContextRequest,
+    outline: Option<&OutlineData>,
+    volume_title: &str,
+    volume_folder: &str,
+    chapter_title: &str,
+) -> usize {
+    if let Some(pos) = chapters.iter().position(|chapter| {
+        chapter_matches_context_request(
+            chapter,
+            request,
+            volume_title,
+            volume_folder,
+            chapter_title,
+        )
+    }) {
+        return pos;
+    }
+
+    let same_volume_indices = chapters
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, chapter)| {
+            volume_label_matches(volume_title, volume_folder, &chapter.volume).then_some(idx)
+        })
+        .collect::<Vec<_>>();
+
+    if let Some(local_index) = request.chapter_index.and_then(|idx| idx.checked_sub(1)) {
+        if let Some(global_index) = same_volume_indices.get(local_index) {
+            return *global_index;
+        }
+        if let Some(last_same_volume) = same_volume_indices.last() {
+            return last_same_volume + 1;
+        }
+        if let Some(insert_position) =
+            infer_outline_volume_insert_position(chapters, outline, volume_title, volume_folder)
+        {
+            return insert_position;
+        }
+    }
+
+    same_volume_indices
+        .last()
+        .map(|idx| idx + 1)
+        .or_else(|| {
+            infer_outline_volume_insert_position(chapters, outline, volume_title, volume_folder)
+        })
+        .unwrap_or(chapters.len())
+        .min(chapters.len())
+}
+
+fn outline_volume_index(
+    outline: &OutlineData,
+    volume_title: &str,
+    volume_folder: &str,
+) -> Option<usize> {
+    outline
+        .volumes
+        .iter()
+        .position(|volume| volume_label_matches(volume_title, volume_folder, &volume.title))
+}
+
+fn outline_chapter_index(volume: &OutlineNodeData, chapter: &ChapterEntry) -> Option<usize> {
+    let filename = normalize_match_text(&chapter.filename);
+    let title = normalize_match_text(&chapter.title);
+    volume.children.iter().position(|node| {
+        normalize_match_text(&node.title) == title
+            || normalize_match_text(&format!("{}.md", node.title)) == filename
+            || normalize_match_text(&node.id) == filename
+    })
+}
+
+fn outline_context_order(outline: &OutlineData, chapter: &ChapterEntry) -> Option<(usize, usize)> {
+    let volume_index = outline.volumes.iter().position(|volume| {
+        volume_label_matches(
+            &volume.title,
+            &sanitize_fs_name(&volume.title),
+            &chapter.volume,
+        )
+    })?;
+    let chapter_index =
+        outline_chapter_index(&outline.volumes[volume_index], chapter).unwrap_or(usize::MAX);
+    Some((volume_index, chapter_index))
+}
+
+/// 写作上下文必须按大纲中的全书顺序读取章节；找不到大纲映射时才保留文件系统兜底顺序。
+fn order_chapters_for_context(
+    chapters: Vec<ChapterEntry>,
+    outline: Option<&OutlineData>,
+) -> Vec<ChapterEntry> {
+    let Some(outline) = outline else {
+        return chapters;
+    };
+    let mut indexed = chapters.into_iter().enumerate().collect::<Vec<_>>();
+    indexed.sort_by(|(left_idx, left), (right_idx, right)| {
+        let left_order = outline_context_order(outline, left).unwrap_or((usize::MAX, usize::MAX));
+        let right_order = outline_context_order(outline, right).unwrap_or((usize::MAX, usize::MAX));
+        left_order
+            .cmp(&right_order)
+            .then_with(|| left.volume.cmp(&right.volume))
+            .then_with(|| left.filename.cmp(&right.filename))
+            .then_with(|| left_idx.cmp(right_idx))
+    });
+    indexed
+        .into_iter()
+        .map(|(_, chapter)| chapter)
+        .collect::<Vec<_>>()
+}
+
+fn infer_outline_volume_insert_position(
+    chapters: &[ChapterEntry],
+    outline: Option<&OutlineData>,
+    volume_title: &str,
+    volume_folder: &str,
+) -> Option<usize> {
+    let outline = outline?;
+    let current_volume_index = outline_volume_index(outline, volume_title, volume_folder)?;
+    chapters
+        .iter()
+        .enumerate()
+        .find_map(|(idx, chapter)| {
+            let chapter_volume_index = outline.volumes.iter().position(|volume| {
+                volume_label_matches(
+                    &volume.title,
+                    &sanitize_fs_name(&volume.title),
+                    &chapter.volume,
+                )
+            })?;
+            (chapter_volume_index > current_volume_index).then_some(idx)
+        })
+        .or(Some(chapters.len()))
+}
+
+fn volume_chapter_index(chapters: &[ChapterEntry], global_index: usize) -> usize {
+    let Some(chapter) = chapters.get(global_index) else {
+        return global_index + 1;
+    };
+    chapters
+        .iter()
+        .take(global_index + 1)
+        .filter(|item| item.volume == chapter.volume)
+        .count()
+}
+
 /// 构建旧版上下文包，供 v2 包装层复用并保持旧字段兼容。
 async fn build_legacy_chapter_context_pack(
     project_path: &str,
@@ -1500,10 +1671,12 @@ async fn build_legacy_chapter_context_pack(
     let plot_thread_limit = if request.long_context { 40 } else { 12 };
     let timeline_limit = if request.long_context { 10 } else { 3 };
 
-    let outline_focus = load_outline_data(project_path)
+    let outline_data = load_outline_data(project_path);
+    let outline_focus = outline_data
+        .as_ref()
         .map(|outline| {
             compact_outline_focus(
-                &outline,
+                outline,
                 request.volume_title.as_deref(),
                 Some(&volume_folder),
                 request.chapter_title.as_deref(),
@@ -1517,62 +1690,49 @@ async fn build_legacy_chapter_context_pack(
     let chapters = list_chapters(project_path.to_string())
         .await
         .unwrap_or_default();
-    let same_volume: Vec<_> = chapters
-        .into_iter()
-        .filter(|chapter| volume_label_matches(volume_title, &volume_folder, &chapter.volume))
-        .collect();
-
-    let current_pos = same_volume
-        .iter()
-        .position(|chapter| {
-            let requested_filename = request.chapter_filename.as_deref().unwrap_or("");
-            let requested_id = request.chapter_id.as_deref().unwrap_or("");
-            (!requested_id.is_empty()
-                && (chapter.filename.trim_end_matches(".md") == requested_id
-                    || normalize_match_text(&chapter.title) == normalize_match_text(requested_id)))
-                || (!requested_filename.is_empty()
-                    && normalize_match_text(&chapter.filename)
-                        == normalize_match_text(requested_filename))
-                || chapter.title == chapter_title
-                || chapter.filename.trim_end_matches(".md") == chapter_title
-                || (!chapter_title.is_empty() && chapter_title.contains(&chapter.title))
-        })
-        .or_else(|| request.chapter_index.and_then(|idx| idx.checked_sub(1)))
-        .unwrap_or(same_volume.len());
+    let chapters = order_chapters_for_context(chapters, outline_data.as_ref());
+    let current_pos = infer_current_chapter_global_position(
+        &chapters,
+        &request,
+        outline_data.as_ref(),
+        volume_title,
+        &volume_folder,
+        chapter_title,
+    );
 
     let previous_selection = select_previous_chapters(
-        same_volume.len(),
+        chapters.len(),
         current_pos,
         max_previous,
         request.long_context,
     );
-    let previous_chapters = previous_selection
-        .iter()
-        .filter_map(|(idx, reason)| same_volume.get(*idx).map(|chapter| (idx, reason, chapter)))
-        .map(|(idx, reason, chapter)| async move {
-            let content = read_chapter(
-                project_path.to_string(),
-                chapter.volume.clone(),
-                chapter.filename.clone(),
-            )
-            .await
-            .ok()
-            .and_then(|res| res.data)
-            .unwrap_or_default();
-
-            json!({
-                "chapter_index": idx + 1,
-                "selection_reason": reason,
-                "volume": chapter.volume,
-                "filename": chapter.filename,
-                "title": chapter.title,
-                "tail_excerpt": tail_excerpt(&content, previous_tail_chars),
-            })
-        });
-
     let mut previous = Vec::new();
-    for item in previous_chapters {
-        previous.push(item.await);
+    for (idx, reason) in previous_selection {
+        let Some(chapter) = chapters.get(idx) else {
+            continue;
+        };
+        let volume_chapter_index = volume_chapter_index(&chapters, idx);
+        let content = read_chapter(
+            project_path.to_string(),
+            chapter.volume.clone(),
+            chapter.filename.clone(),
+        )
+        .await
+        .ok()
+        .and_then(|res| res.data)
+        .unwrap_or_default();
+
+        previous.push(json!({
+            "chapter_index": volume_chapter_index,
+            "global_chapter_index": idx + 1,
+            "selection_reason": reason,
+            "selection_scope": "full_book",
+            "relative_to_current_volume": if volume_label_matches(volume_title, &volume_folder, &chapter.volume) { "same_volume" } else { "cross_volume" },
+            "volume": chapter.volume,
+            "filename": chapter.filename,
+            "title": chapter.title,
+            "tail_excerpt": tail_excerpt(&content, previous_tail_chars),
+        }));
     }
 
     let summaries = if request.include_summaries {
@@ -2197,6 +2357,217 @@ mod tests {
         assert_eq!(beats, vec!["掌门设下禁制", "二人被软禁密室"]);
     }
 
+    #[test]
+    fn current_position_uses_outline_order_when_volume_has_no_files() {
+        let outline = OutlineData {
+            title: "测试书".to_string(),
+            total_target_chapters: 3,
+            volumes: vec![
+                OutlineNodeData {
+                    id: "vol-1".to_string(),
+                    level: 1,
+                    title: "第一卷".to_string(),
+                    summary: String::new(),
+                    status: String::new(),
+                    key_events: Vec::new(),
+                    characters_involved: Vec::new(),
+                    custom_requirements: String::new(),
+                    children: Vec::new(),
+                },
+                OutlineNodeData {
+                    id: "vol-2".to_string(),
+                    level: 1,
+                    title: "第二卷".to_string(),
+                    summary: String::new(),
+                    status: String::new(),
+                    key_events: Vec::new(),
+                    characters_involved: Vec::new(),
+                    custom_requirements: String::new(),
+                    children: Vec::new(),
+                },
+                OutlineNodeData {
+                    id: "vol-3".to_string(),
+                    level: 1,
+                    title: "第三卷".to_string(),
+                    summary: String::new(),
+                    status: String::new(),
+                    key_events: Vec::new(),
+                    characters_involved: Vec::new(),
+                    custom_requirements: String::new(),
+                    children: Vec::new(),
+                },
+            ],
+        };
+        let chapters = vec![
+            ChapterEntry {
+                filename: "001.md".to_string(),
+                title: "第一章".to_string(),
+                volume: "第一卷".to_string(),
+            },
+            ChapterEntry {
+                filename: "002.md".to_string(),
+                title: "第二章".to_string(),
+                volume: "第一卷".to_string(),
+            },
+            ChapterEntry {
+                filename: "001.md".to_string(),
+                title: "第三卷第一章".to_string(),
+                volume: "第三卷".to_string(),
+            },
+        ];
+        let request = ChapterContextRequest {
+            volume_title: Some("第二卷".to_string()),
+            volume_folder: Some("第二卷".to_string()),
+            chapter_index: Some(1),
+            ..Default::default()
+        };
+
+        let current_pos = infer_current_chapter_global_position(
+            &chapters,
+            &request,
+            Some(&outline),
+            "第二卷",
+            "第二卷",
+            "第一章",
+        );
+        let selected = select_previous_chapters(chapters.len(), current_pos, 3, false);
+
+        assert_eq!(current_pos, 2);
+        assert_eq!(selected, vec![(0, "recent"), (1, "recent")]);
+    }
+
+    #[test]
+    fn context_chapter_order_follows_outline_sequence() {
+        let outline = OutlineData {
+            title: "测试书".to_string(),
+            total_target_chapters: 4,
+            volumes: vec![
+                OutlineNodeData {
+                    id: "vol-1".to_string(),
+                    level: 1,
+                    title: "第一卷".to_string(),
+                    summary: String::new(),
+                    status: String::new(),
+                    key_events: Vec::new(),
+                    characters_involved: Vec::new(),
+                    custom_requirements: String::new(),
+                    children: vec![
+                        OutlineNodeData {
+                            id: "ch-9".to_string(),
+                            level: 2,
+                            title: "第九章 雨夜".to_string(),
+                            summary: String::new(),
+                            status: String::new(),
+                            key_events: Vec::new(),
+                            characters_involved: Vec::new(),
+                            custom_requirements: String::new(),
+                            children: Vec::new(),
+                        },
+                        OutlineNodeData {
+                            id: "ch-10".to_string(),
+                            level: 2,
+                            title: "第十章 破局".to_string(),
+                            summary: String::new(),
+                            status: String::new(),
+                            key_events: Vec::new(),
+                            characters_involved: Vec::new(),
+                            custom_requirements: String::new(),
+                            children: Vec::new(),
+                        },
+                    ],
+                },
+                OutlineNodeData {
+                    id: "vol-2".to_string(),
+                    level: 1,
+                    title: "第二卷".to_string(),
+                    summary: String::new(),
+                    status: String::new(),
+                    key_events: Vec::new(),
+                    characters_involved: Vec::new(),
+                    custom_requirements: String::new(),
+                    children: vec![OutlineNodeData {
+                        id: "ch-11".to_string(),
+                        level: 2,
+                        title: "第十一章 新局".to_string(),
+                        summary: String::new(),
+                        status: String::new(),
+                        key_events: Vec::new(),
+                        characters_involved: Vec::new(),
+                        custom_requirements: String::new(),
+                        children: Vec::new(),
+                    }],
+                },
+            ],
+        };
+        let chapters = vec![
+            ChapterEntry {
+                filename: "第十一章 新局.md".to_string(),
+                title: "第十一章 新局".to_string(),
+                volume: "第二卷".to_string(),
+            },
+            ChapterEntry {
+                filename: "第十章 破局.md".to_string(),
+                title: "第十章 破局".to_string(),
+                volume: "第一卷".to_string(),
+            },
+            ChapterEntry {
+                filename: "第九章 雨夜.md".to_string(),
+                title: "第九章 雨夜".to_string(),
+                volume: "第一卷".to_string(),
+            },
+        ];
+
+        let ordered = order_chapters_for_context(chapters, Some(&outline));
+        let titles = ordered
+            .iter()
+            .map(|chapter| chapter.title.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(titles, vec!["第九章 雨夜", "第十章 破局", "第十一章 新局"]);
+    }
+
+    #[test]
+    fn filename_like_chapter_id_does_not_match_across_volumes() {
+        let chapters = vec![
+            ChapterEntry {
+                filename: "001.md".to_string(),
+                title: "第一卷第一章".to_string(),
+                volume: "第一卷".to_string(),
+            },
+            ChapterEntry {
+                filename: "002.md".to_string(),
+                title: "第一卷第二章".to_string(),
+                volume: "第一卷".to_string(),
+            },
+            ChapterEntry {
+                filename: "001.md".to_string(),
+                title: "第二卷第一章".to_string(),
+                volume: "第二卷".to_string(),
+            },
+        ];
+        let request = ChapterContextRequest {
+            volume_title: Some("第二卷".to_string()),
+            volume_folder: Some("第二卷".to_string()),
+            chapter_id: Some("001".to_string()),
+            chapter_title: Some("第二卷第一章".to_string()),
+            chapter_index: Some(1),
+            ..Default::default()
+        };
+
+        let current_pos = infer_current_chapter_global_position(
+            &chapters,
+            &request,
+            None,
+            "第二卷",
+            "第二卷",
+            "第二卷第一章",
+        );
+        let selected = select_previous_chapters(chapters.len(), current_pos, 3, false);
+
+        assert_eq!(current_pos, 2);
+        assert_eq!(selected, vec![(0, "recent"), (1, "recent")]);
+    }
+
     #[tokio::test]
     async fn context_pack_v2_keeps_legacy_fields_and_reports_gaps() {
         let dir = temp_project_dir();
@@ -2225,6 +2596,55 @@ mod tests {
         assert!(gaps
             .iter()
             .any(|gap| gap["kind"] == "previous_chapters_missing"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn context_pack_reads_previous_volume_for_new_volume_opening() {
+        let dir = temp_project_dir();
+        let volume_dir = dir.join("chapters").join("第一卷");
+        std::fs::create_dir_all(&volume_dir).unwrap();
+        std::fs::write(
+            volume_dir.join("001.md"),
+            "# 第一章\n第一卷第一章的旧事已经落定。",
+        )
+        .unwrap();
+        std::fs::write(
+            volume_dir.join("002.md"),
+            "# 第二章\n第一卷第二章结尾，铜铃在雨夜响起。",
+        )
+        .unwrap();
+
+        let request = ChapterContextRequest {
+            volume_title: Some("第二卷".to_string()),
+            volume_folder: Some("第二卷".to_string()),
+            chapter_title: Some("第一章 新局".to_string()),
+            chapter_index: Some(1),
+            max_previous_chapters: 3,
+            include_summaries: false,
+            ..Default::default()
+        };
+
+        let context = build_chapter_context_pack(dir.to_str().unwrap(), request).await;
+        let previous = context["previous_chapters"].as_array().unwrap();
+
+        assert_eq!(previous.len(), 2);
+        assert_eq!(previous[0]["volume"], json!("第一卷"));
+        assert_eq!(previous[0]["chapter_index"], json!(1));
+        assert_eq!(previous[0]["global_chapter_index"], json!(1));
+        assert_eq!(previous[1]["volume"], json!("第一卷"));
+        assert_eq!(previous[1]["chapter_index"], json!(2));
+        assert_eq!(previous[1]["global_chapter_index"], json!(2));
+        assert_eq!(previous[1]["selection_scope"], json!("full_book"));
+        assert_eq!(
+            previous[1]["relative_to_current_volume"],
+            json!("cross_volume")
+        );
+        assert!(context["opening_bridge"]["previous_tail_excerpt"]
+            .as_str()
+            .unwrap_or("")
+            .contains("铜铃在雨夜响起"));
 
         let _ = std::fs::remove_dir_all(dir);
     }

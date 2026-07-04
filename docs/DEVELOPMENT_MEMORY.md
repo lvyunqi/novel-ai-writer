@@ -5,6 +5,7 @@
 - Frontend writing flow now passes chapter location and involved characters into `agent_write`, and prompts prefer the backend context pack before optional fine-grained lookup.
 - Long-form writing optimization has a concrete TODO in `docs/WRITING_SYSTEM_OPTIMIZATION_TODO.md`: ContextPackV2, writing contract, quality gate, serial state update, coherent skill reading, and UI observability.
 - ContextPackV2 is implemented and exposed through `preview_chapter_context`; the writing page can preview chapter contract, previous-bridge, gaps, and token budget before generation.
+- ContextPackV2 previous-chapter selection now reads full-book continuous context, orders saved chapters by outline volume/chapter sequence, and marks cross-volume carryover metadata for writing continuity.
 - Basic Quality Gate is implemented through `check_write_quality`; the writing page can show/copy/debug-log a report after generation/manual checks, run warning-level opening-bridge/required-beat checks from the context preview, and skip automatic knowledge extraction when blocked.
 - Quality Gate now treats only event-level required beats as coverage targets; chapter function, ending hook, continuity notes, initialization anchors, and forbidden moves are contract metadata rather than missing plot beats.
 - Writing page now separates normal generation from quality-driven repair: normal generation does not include the old draft, while 鈥滄寜璐ㄦ淇鈥?sends the current draft, quality issues, and confirmed context pack for targeted rewrite/backfill.
@@ -64,6 +65,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Optimized writing context previous-chapter selection: saved chapter files are ordered by outline sequence, recent/foundation/checkpoint context can cross volume boundaries, filename-like chapter IDs no longer match another volume, and context packs expose full-book indexes plus cross-volume markers.
 - Fixed writing-page draft scrolling and generation tracking: removed mobile textarea auto-growth, kept the text area scrollable, replaced the blocking generation overlay with a compact floating status panel, and auto-scrolls streaming text to the newest content while respecting manual scroll-up.
 - Recorded release discipline: future release tags are CNB-only and should not be pushed to GitHub tags.
 - Update artifact selection now returns no recommended installer when the public manifest has no matching package for the running OS, avoiding Windows clients being pointed at Android/Linux artifacts.- Fixed CNB tag build version sync regression: `sync-version.mjs` no longer treats an already-matching Cargo version as a missing pattern, the app version is bumped to `0.2.16`, and the software publish script now anchors retries to the project root.
@@ -128,9 +130,12 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Verify the writing page on Android and Windows during a live generation: draft content should scroll manually, stream text should remain visible, and the status panel should not block reading.
+- Verify context preview and live generation on a multi-volume project: the first chapter of a new volume should read the previous volume ending as prior context.
 
 ## Verification Baseline
+- `rustfmt --edition 2021 src-tauri/src/commands/agent_context.rs` passed for full-book previous-chapter context ordering.
+- `cargo check --manifest-path src-tauri/Cargo.toml` passed for full-book previous-chapter context ordering.
+- `cargo test --manifest-path src-tauri/Cargo.toml agent_context --no-run` passed; this Windows host still treats test-binary execution as a separate runtime check because previous runs failed at process start with `STATUS_ENTRYPOINT_NOT_FOUND`.
 - `rustfmt --edition 2021 src-tauri/src/commands/agent.rs src-tauri/src/commands/agent_context.rs src-tauri/src/commands/skill.rs` passed.
 - `cargo check --manifest-path src-tauri/Cargo.toml` passed.
 - `npm run build` passed with the existing large Vite chunk warning.
