@@ -165,7 +165,6 @@ fn select_update_artifact(artifacts: &[UpdateArtifactInfo]) -> Option<UpdateArti
         .cloned()
         .max_by_key(|artifact| artifact_rank(artifact, os, arch))
         .filter(|artifact| artifact_rank(artifact, os, arch) >= 0)
-        .or_else(|| artifacts.first().cloned())
 }
 
 #[tauri::command]
