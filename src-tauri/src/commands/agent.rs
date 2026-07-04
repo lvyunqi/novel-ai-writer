@@ -5,7 +5,9 @@ use std::sync::{Mutex, OnceLock};
 use tauri::Emitter;
 use uuid::Uuid;
 
-use super::agent_context::{prepare_chapter_context, ChapterContextRequest};
+use super::agent_context::{
+    prepare_chapter_context, preview_chapter_context, ChapterContextRequest,
+};
 use super::common::GenericResult;
 use super::knowledge::search_knowledge;
 use super::llm_shared::{
@@ -411,7 +413,6 @@ struct AgentToolState {
     thought_count: u32,
     context_pack_ready: bool,
     style_guide_ready: bool,
-    skill_query_count: u32,
     optional_rounds: u32,
 }
 
@@ -421,7 +422,6 @@ impl AgentToolState {
             "think_out_loud" => self.thought_count += 1,
             "prepare_chapter_context" => self.context_pack_ready = true,
             "get_writing_style_guide" => self.style_guide_ready = true,
-            "query_writing_skill" => self.skill_query_count += 1,
             _ => {}
         }
     }
@@ -435,9 +435,6 @@ impl AgentToolState {
         }
         if has_skills && !self.style_guide_ready {
             return Some("get_writing_style_guide");
-        }
-        if has_skills && self.skill_query_count < 2 {
-            return Some("query_writing_skill");
         }
         if self.thought_count < 2 {
             return Some("think_out_loud");
@@ -543,12 +540,32 @@ fn build_final_writing_prompt(context_pack: &str) -> String {
 
 /// 获取最终写作上下文包。前端确认过的上下文包优先，确保用户编辑后的章节契约不会被后端重新覆盖。
 async fn prepare_effective_context_pack(
+    app: Option<&tauri::AppHandle>,
     project_path: &str,
     defaults: &ChapterContextRequest,
     confirmed_context_pack: Option<&String>,
 ) -> String {
     if let Some(pack) = confirmed_context_pack {
         pack.clone()
+    } else if let Some(app) = app {
+        match preview_chapter_context(
+            app.clone(),
+            project_path.to_string(),
+            defaults.volume_title.clone(),
+            defaults.volume_folder.clone(),
+            defaults.chapter_title.clone(),
+            defaults.chapter_id.clone(),
+            defaults.chapter_filename.clone(),
+            defaults.chapter_index,
+            Some(defaults.involved_characters.clone()),
+            Some(defaults.long_context),
+            Some(defaults.active_skill_ids.clone()),
+        )
+        .await
+        {
+            Ok(result) => result.data.unwrap_or_else(|| "{}".to_string()),
+            Err(_) => prepare_chapter_context(project_path, defaults.clone()).await,
+        }
     } else {
         prepare_chapter_context(project_path, defaults.clone()).await
     }
@@ -670,6 +687,7 @@ pub async fn agent_write(
             "ℹ️ 当前模型不支持工具调用，已切换为后端上下文包模式。".to_string(),
         );
         let context_pack = prepare_effective_context_pack(
+            Some(&app),
             &project_path,
             &context_defaults,
             confirmed_context_pack.as_ref(),
@@ -816,6 +834,7 @@ pub async fn agent_write(
                         ),
                     );
                     let context_pack = prepare_effective_context_pack(
+                        Some(&app),
                         &project_path,
                         &context_defaults,
                         confirmed_context_pack.as_ref(),
@@ -969,6 +988,7 @@ pub async fn agent_write(
                     }
                     "prepare_chapter_context" => {
                         prepare_effective_context_pack(
+                            Some(&app),
                             &project_path,
                             &context_defaults,
                             confirmed_context_pack.as_ref(),
@@ -989,6 +1009,7 @@ pub async fn agent_write(
 
         if !state.context_pack_ready {
             let context_pack = prepare_effective_context_pack(
+                Some(&app),
                 &project_path,
                 &context_defaults,
                 confirmed_context_pack.as_ref(),
@@ -1006,6 +1027,7 @@ pub async fn agent_write(
         Some(pack) => pack,
         None => {
             prepare_effective_context_pack(
+                Some(&app),
                 &project_path,
                 &context_defaults,
                 confirmed_context_pack.as_ref(),
@@ -1152,7 +1174,8 @@ mod tests {
         })
         .to_string();
 
-        let pack = prepare_effective_context_pack(&project_path, &defaults, Some(&confirmed)).await;
+        let pack =
+            prepare_effective_context_pack(None, &project_path, &defaults, Some(&confirmed)).await;
 
         assert_eq!(pack, confirmed);
         assert!(pack.contains("用户确认后的本章目标"));

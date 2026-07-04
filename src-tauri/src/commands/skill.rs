@@ -6020,6 +6020,38 @@ pub fn query_writing_skill_internal(
     Ok(results)
 }
 
+pub fn top_writing_skill_entries_internal(
+    app: &tauri::AppHandle,
+    skill_ids: &[String],
+    category: Option<&str>,
+    limit: usize,
+) -> Result<Vec<SkillKBEntry>, String> {
+    if skill_ids.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut entries = Vec::new();
+    for skill_id in skill_ids {
+        let skill_dir = get_skill_dir(app, skill_id)?;
+        let mut skill_entries = if let Some(category) = category {
+            read_skill_kb(&skill_dir, category)
+        } else {
+            read_all_skill_kb_entries(&skill_dir)
+        };
+        entries.append(&mut skill_entries);
+    }
+
+    entries.sort_by(|a, b| {
+        b.quality_score
+            .partial_cmp(&a.quality_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.source_chapters.len().cmp(&a.source_chapters.len()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    entries.truncate(limit);
+    Ok(entries)
+}
+
 /// Get style guide summary for a skill
 /// If skill_id is empty, uses the first available skill from skill_ids
 pub fn get_writing_style_guide_internal(

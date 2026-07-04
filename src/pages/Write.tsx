@@ -260,6 +260,31 @@ export function Write() {
     const [autoSaveStatus, setAutoSaveStatus] = useState<string>('');
     const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const savedContentRef = useRef<string>(''); // 上次保存的内容快照
+    const editorRef = useRef<HTMLTextAreaElement | null>(null);
+    const activeSkillIdsRef = useRef<string[]>(activeSkillIds);
+
+    useEffect(() => {
+        activeSkillIdsRef.current = activeSkillIds;
+    }, [activeSkillIds]);
+
+    useEffect(() => {
+        if (!isMobile || !editorRef.current) return;
+        const editor = editorRef.current;
+        const viewportHeight = window.visualViewport?.height || window.innerHeight || 640;
+        const minEditorHeight = Math.max(Math.floor(viewportHeight * 0.58), 360);
+        editor.style.height = 'auto';
+        editor.style.height = `${Math.max(editor.scrollHeight, minEditorHeight)}px`;
+    }, [content, isMobile, selectedChapter?.chapId]);
+
+    const promoteActiveSkill = useCallback((skillId: string) => {
+        const current = activeSkillIdsRef.current;
+        const next = [skillId, ...current.filter(id => id !== skillId)];
+        if (current.length === next.length && current.every((id, index) => id === next[index])) {
+            return;
+        }
+        activeSkillIdsRef.current = next;
+        setActiveSkillIds(next);
+    }, [setActiveSkillIds]);
 
     // 共享辅助：更新大纲中章节状态
     const updateChapterStatus = useCallback(async (chap: OutlineNode, newStatus: string) => {
@@ -815,14 +840,14 @@ export function Write() {
             const result = await ensureProjectStyleSkill(projectPath, bookTitle || undefined);
             if (result?.skill) {
                 skills = [result.skill, ...skills.filter(skill => skill.id !== result.skill.id)];
-                setActiveSkillIds([result.skill.id, ...activeSkillIds.filter(id => id !== result.skill.id)]);
+                promoteActiveSkill(result.skill.id);
                 if (result.created) {
                     showToast('已创建本书独立风格 skill，并置为最高优先级', 'success');
                 }
             }
         }
         setAvailableSkills(skills.filter(s => s.status === 'ready'));
-    }, [activeSkillIds, bookTitle, projectPath, projectStyleSkillEnabled, setActiveSkillIds]);
+    }, [bookTitle, projectPath, projectStyleSkillEnabled, promoteActiveSkill]);
 
     // 加载可用技能列表
     useEffect(() => {
@@ -846,10 +871,10 @@ export function Write() {
         const result = await ensureProjectStyleSkill(projectPath, bookTitle || undefined);
         if (result?.skill) {
             setAvailableSkills(prev => [result.skill, ...prev.filter(skill => skill.id !== result.skill.id)]);
-            setActiveSkillIds([result.skill.id, ...activeSkillIds.filter(id => id !== result.skill.id)]);
+            promoteActiveSkill(result.skill.id);
             showToast(result.created ? '已创建本书独立风格 skill' : '已启用本书独立风格 skill', 'success');
         }
-    }, [activeSkillIds, bookTitle, projectPath, setActiveSkillIds, setProjectStyleSkillEnabled]);
+    }, [bookTitle, projectPath, promoteActiveSkill, setProjectStyleSkillEnabled]);
 
     // 选择章节并尝试从本地读取已有内容
     const handleSelectChapter = async (vol: OutlineNode, chap: OutlineNode) => {
@@ -1556,8 +1581,8 @@ export function Write() {
 
     return (
         <div className={cn(
-            "h-full w-full relative",
-            isMobile ? "flex flex-col gap-3 overflow-y-auto pb-3" : "flex overflow-hidden"
+            "w-full relative",
+            isMobile ? "min-h-full flex flex-col gap-3 pb-3" : "h-full flex overflow-hidden"
         )}>
 
             {/* 左侧边栏 - 章节列表 */}
@@ -1639,9 +1664,9 @@ export function Write() {
 
             {/* 中央编辑器主体 */}
             <div className={cn(
-                "flex-1 flex flex-col transition-all duration-300 min-w-0",
+                "flex flex-col transition-all duration-300 min-w-0",
+                isMobile ? "w-full flex-none" : "flex-1",
                 !isMobile && isSidebarOpen && "pr-6",
-                isMobile && "min-h-[70vh]"
             )}>
 
                 {/* 工具栏 */}
@@ -1702,8 +1727,8 @@ export function Write() {
 
                 {/* 沉浸式文本输入区 */}
                 <div className={cn(
-                    "flex-1 glass-panel rounded-2xl overflow-hidden shadow-xl shadow-black/5 dark:shadow-black/20 relative",
-                    isMobile && "min-h-[58vh]"
+                    "glass-panel rounded-2xl overflow-hidden shadow-xl shadow-black/5 dark:shadow-black/20 relative",
+                    isMobile ? "w-full min-h-[58vh]" : "flex-1"
                 )}>
                     {!selectedChapter ? (
                         <div className="absolute inset-0 flex items-center justify-center text-muted-foreground/60 text-sm">
@@ -1711,11 +1736,12 @@ export function Write() {
                         </div>
                     ) : (
                         <textarea
+                            ref={editorRef}
                             value={content}
                             onChange={(e) => handleContentChange(e.target.value)}
                             className={cn(
-                                "w-full h-full resize-none bg-transparent focus:outline-none leading-loose font-serif text-foreground/90 custom-scrollbar",
-                                isMobile ? "p-4 text-base" : "p-8 md:px-12 text-lg"
+                                "w-full resize-none bg-transparent focus:outline-none leading-loose font-serif text-foreground/90 custom-scrollbar",
+                                isMobile ? "min-h-[58vh] overflow-hidden p-4 text-base" : "h-full p-8 md:px-12 text-lg"
                             )}
                             placeholder="在此输入您的故事..."
                             spellCheck={false}
@@ -2528,13 +2554,13 @@ export function Write() {
                                     {activeSkillIds.length > 0 && (
                                         <div className="space-y-1">
                                             {activeSkills.map((skill, idx) => (
-                                                <div key={skill.id} className={`flex items-center justify-between gap-2 px-3 py-1.5 border rounded-lg ${idx === 0 ? 'bg-purple-500/15 border-purple-500/30' : 'bg-purple-500/10 border-purple-500/20'}`}>
+                                                <div key={skill.id} className={`flex min-h-[3.25rem] items-center justify-between gap-2 overflow-hidden px-3 py-1.5 border rounded-lg ${idx === 0 ? 'bg-purple-500/15 border-purple-500/30' : 'bg-purple-500/10 border-purple-500/20'}`}>
                                                     <div className="min-w-0">
                                                         <div className="flex items-center gap-1">
                                                             <span className="text-[10px] font-bold text-purple-300">P{idx + 1}</span>
                                                             <span className="text-xs font-medium text-purple-300 truncate">{skill.name}</span>
                                                         </div>
-                                                        <div className="text-[10px] text-muted-foreground truncate">{skill.description}</div>
+                                                        <div className="text-[10px] leading-4 text-muted-foreground line-clamp-1">{skill.description}</div>
                                                     </div>
                                                     <div className="flex items-center gap-1 shrink-0">
                                                         <button
@@ -2579,7 +2605,9 @@ export function Write() {
                                                         <button
                                                             key={skill.id}
                                                             onClick={() => {
-                                                                setActiveSkillIds([...activeSkillIds, skill.id]);
+                                                                if (!activeSkillIds.includes(skill.id)) {
+                                                                    setActiveSkillIds([...activeSkillIds, skill.id]);
+                                                                }
                                                                 setShowSkillPicker(false);
                                                             }}
                                                             className="w-full text-left px-3 py-2 text-xs hover:bg-muted/50 rounded transition-colors"

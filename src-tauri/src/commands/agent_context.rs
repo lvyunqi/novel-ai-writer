@@ -8,7 +8,10 @@ use super::character_state::get_latest_character_state;
 use super::common::GenericResult;
 use super::knowledge::{read_all_knowledge_entries, KnowledgeEntryData};
 use super::outline::{OutlineData, OutlineNodeData};
-use super::skill::{get_writing_style_guide_internal, query_writing_skill_internal};
+use super::skill::{
+    get_writing_style_guide_internal, query_writing_skill_internal,
+    top_writing_skill_entries_internal, SkillKBEntry,
+};
 use super::summaries::read_summary_store;
 
 /// 写作上下文包请求。字段来自前端章节定位，也可以由模型工具调用时显式传入。
@@ -791,6 +794,7 @@ fn build_style_directives(
     let mut emotion_progression_methods =
         vec!["情绪变化必须通过角色选择、对话停顿和行动后果体现，不用作者总结替代。".to_string()];
     let mut source_skill_entries = Vec::new();
+    let mut seen_skill_entries = HashSet::new();
 
     if let Some(app) = app {
         for skill_id in active_skill_ids.iter().filter(|id| !id.trim().is_empty()) {
@@ -820,6 +824,34 @@ fn build_style_directives(
             }
         }
 
+        // 固定召回核心风格维度，避免只靠模型临场 query 导致 Skill 风格漏注入。
+        for (category, limit) in [
+            ("narrative_voice", 2usize),
+            ("pacing_rhythm", 2),
+            ("dialogue_style", 2),
+            ("scene_setting", 2),
+            ("emotional_rendering", 2),
+            ("transition_technique", 1),
+            ("foreshadowing", 1),
+        ] {
+            if let Ok(entries) =
+                top_writing_skill_entries_internal(app, active_skill_ids, Some(category), limit)
+            {
+                for entry in entries {
+                    push_skill_entry_directive(
+                        &entry,
+                        "fixed_style_dimension",
+                        &mut seen_skill_entries,
+                        &mut executable_rules,
+                        &mut banned_phrases,
+                        &mut pacing_suggestions,
+                        &mut emotion_progression_methods,
+                        &mut source_skill_entries,
+                    );
+                }
+            }
+        }
+
         let scene_function = chapter_contract
             .get("scene_function")
             .and_then(|v| v.as_str())
@@ -835,37 +867,16 @@ fn build_style_directives(
 
         if let Ok(entries) = query_writing_skill_internal(app, active_skill_ids, &query, None) {
             for entry in entries.into_iter().take(5) {
-                let instruction = if entry.execution_instruction_template.trim().is_empty() {
-                    entry.description.clone()
-                } else {
-                    entry.execution_instruction_template.clone()
-                };
-                if !instruction.trim().is_empty() {
-                    executable_rules.push(format!(
-                        "skill 执行指令：{}",
-                        truncate_middle(&instruction, 300)
-                    ));
-                }
-                if !entry.applicable_scenes.is_empty() {
-                    pacing_suggestions.push(format!(
-                        "适用场景 {}：{}",
-                        entry.applicable_scenes.join("、"),
-                        entry.name
-                    ));
-                }
-                if entry.category.contains("emotion") || entry.dimension.contains("emotion") {
-                    emotion_progression_methods.push(truncate_middle(&instruction, 260));
-                }
-                if entry.category.contains("banned") || entry.name.contains("禁用") {
-                    banned_phrases.push(entry.name.clone());
-                }
-                source_skill_entries.push(json!({
-                    "skill_id": entry.source_novel_id,
-                    "entry_id": entry.id,
-                    "category": entry.category,
-                    "name": entry.name,
-                    "source_chapters": entry.source_chapters,
-                }));
+                push_skill_entry_directive(
+                    &entry,
+                    "contract_query",
+                    &mut seen_skill_entries,
+                    &mut executable_rules,
+                    &mut banned_phrases,
+                    &mut pacing_suggestions,
+                    &mut emotion_progression_methods,
+                    &mut source_skill_entries,
+                );
             }
         }
     }
@@ -887,6 +898,93 @@ fn build_style_directives(
         "emotion_progression_methods": emotion_progression_methods,
         "source_skill_entries": source_skill_entries,
     })
+}
+
+fn skill_entry_instruction(entry: &SkillKBEntry) -> String {
+    if entry.execution_instruction_template.trim().is_empty() {
+        entry.description.clone()
+    } else {
+        entry.execution_instruction_template.clone()
+    }
+}
+
+fn push_skill_entry_directive(
+    entry: &SkillKBEntry,
+    recall_source: &str,
+    seen: &mut HashSet<String>,
+    executable_rules: &mut Vec<String>,
+    banned_phrases: &mut Vec<String>,
+    pacing_suggestions: &mut Vec<String>,
+    emotion_progression_methods: &mut Vec<String>,
+    source_skill_entries: &mut Vec<serde_json::Value>,
+) {
+    let key = format!(
+        "{}::{}::{}",
+        entry.source_novel_id, entry.category, entry.id
+    );
+    if !seen.insert(key) {
+        return;
+    }
+
+    let instruction = skill_entry_instruction(entry);
+    if !instruction.trim().is_empty() {
+        executable_rules.push(format!(
+            "skill {} [{}]: {}",
+            recall_source,
+            entry.category,
+            truncate_middle(&instruction, 300)
+        ));
+    }
+
+    if !entry.applicable_scenes.is_empty() {
+        pacing_suggestions.push(format!(
+            "skill {} scenes {}: {}",
+            recall_source,
+            entry.applicable_scenes.join(", "),
+            entry.name
+        ));
+    }
+
+    let category = entry.category.as_str();
+    let dimension = entry.dimension.as_str();
+    if category.contains("emotion") || dimension.contains("emotion") {
+        emotion_progression_methods.push(format!(
+            "skill {} [{}]: {}",
+            recall_source,
+            entry.name,
+            truncate_middle(&instruction, 260)
+        ));
+    }
+    if category.contains("pacing")
+        || category.contains("scene")
+        || category.contains("transition")
+        || category.contains("foreshadowing")
+        || dimension.contains("pacing")
+        || dimension.contains("scene")
+        || dimension.contains("transition")
+        || dimension.contains("foreshadowing")
+    {
+        pacing_suggestions.push(format!(
+            "skill {} [{}]: {}",
+            recall_source,
+            entry.name,
+            truncate_middle(&instruction, 260)
+        ));
+    }
+    if category.contains("banned") || entry.name.contains("禁用") {
+        banned_phrases.push(entry.name.clone());
+    }
+
+    source_skill_entries.push(json!({
+        "skill_id": entry.source_novel_id,
+        "entry_id": entry.id,
+        "category": entry.category,
+        "name": entry.name,
+        "dimension": entry.dimension,
+        "recall_source": recall_source,
+        "quality_score": entry.quality_score,
+        "source_chapters": entry.source_chapters,
+    }));
 }
 
 fn json_string_array(value: &serde_json::Value, key: &str) -> Vec<String> {
