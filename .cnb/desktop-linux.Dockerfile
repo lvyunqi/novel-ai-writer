@@ -24,6 +24,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       rpm \
       librsvg2-dev \
       unzip \
+      xdg-utils \
       xz-utils \
       zip \
     && rm -rf /var/lib/apt/lists/*

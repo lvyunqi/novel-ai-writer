@@ -61,6 +61,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Fixed the CNB Linux desktop AppImage bundle dependency gap: `.cnb/desktop-linux.Dockerfile` now installs `xdg-utils` so `/usr/bin/xdg-open` is available during Tauri Linux bundling.
 - Fixed a likely OPPO A58x Android WebView no-scroll issue by removing mobile scroll-container transforms, adding viewport-height fallbacks, enabling touch pan scrolling on the mobile root, and hiding scrollbars with zero-size WebKit scrollbars instead of `display: none`.
 - Expanded CNB release coverage beyond Android: tag pushes now run Android and Linux desktop release jobs, Linux builds use a dedicated WebKitGTK/Tauri Docker image and collect deb/rpm/AppImage assets, and the CNB web trigger page has a separate Linux desktop release button.
 - Upgraded Skill 本体 from broad style modules to v3 micro-style capability: global synthesis prompts now demand prose fingerprints and short transferable examples, deterministic fallback derives sentence/paragraph/punctuation/dialogue clues from source passages, project-style skills get v3 defaults, and writing context injection consumes the new fields.
@@ -118,7 +119,7 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Install the CNB `v0.2.12` Android build on the OPPO A58x and verify vertical scrolling across Project, Skills, Write, Summaries, and About pages.
+- Watch the CNB `v0.2.13` build, confirming Linux AppImage no longer fails on missing `xdg-open` and Android APK is produced for OPPO scrolling verification.
 
 ## Verification Baseline
 - `npm run build` passed for the OPPO/mobile scroll-root hardening with the existing large Vite chunk warning.
