@@ -16,6 +16,23 @@
       - /root/.gradle
       - ./src-tauri/target
 
+.linux-desktop-env: &linux-desktop-env
+  runner:
+    tags: cnb:arch:amd64
+    cpus: 64
+  docker:
+    build:
+      dockerfile: .cnb/desktop-linux.Dockerfile
+      by:
+        - .cnb/desktop-linux.Dockerfile
+      versionBy:
+        - .cnb/desktop-linux.Dockerfile
+    volumes:
+      - /root/.npm
+      - /root/.cargo/registry
+      - /root/.cargo/git
+      - ./src-tauri/target
+
 .verify-stages: &verify-stages
   - name: Install frontend dependencies
     script: npm ci
@@ -54,6 +71,32 @@
     RELEASE_TAG: $CNB_BRANCH
     RELEASE_REQUIRE_SIGNING: "true"
 
+.linux-desktop-release: &linux-desktop-release
+  <<: *linux-desktop-env
+  env:
+    RELEASE_TAG: linux-latest
+  stages:
+    - name: Build Linux desktop packages
+      script: bash .cnb/scripts/build-linux-desktop.sh
+    - name: Create CNB release
+      type: git:release
+      options:
+        overlying: true
+        tag: $RELEASE_TAG
+        title: ZhiMeng $RELEASE_TAG
+        descriptionFromFile: cnb-release/RELEASE_NOTES.md
+        latest: true
+    - name: Upload Linux desktop release assets
+      image: cnbcool/attachments:latest
+      settings:
+        tag: $RELEASE_TAG
+        attachments: cnb-release/**/*
+
+.linux-desktop-tag-release: &linux-desktop-tag-release
+  <<: *linux-desktop-release
+  env:
+    RELEASE_TAG: $CNB_BRANCH
+
 $:
   vscode:
     - name: ZhiMeng development environment
@@ -67,6 +110,8 @@ $:
   tag_push:
     - name: Android tag release
       <<: *android-tag-release
+    - name: Linux desktop tag release
+      <<: *linux-desktop-tag-release
 
 main:
   push:
@@ -129,8 +174,14 @@ manual:
   android-release:
     - name: Manual Android release
       <<: *android-release
+  linux-desktop-release:
+    - name: Manual Linux desktop release
+      <<: *linux-desktop-release
 
 "**":
   web_trigger_android_release:
     - name: Android release
       <<: *android-release
+  web_trigger_linux_desktop_release:
+    - name: Linux desktop release
+      <<: *linux-desktop-release

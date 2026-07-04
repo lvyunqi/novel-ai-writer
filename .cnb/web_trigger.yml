@@ -31,3 +31,21 @@ branch:
               - name: 否
                 value: "false"
                 description: 允许上传未签名 APK 供排查
+      - name: 构建 Linux 桌面发布包
+        description: 构建 deb/rpm/AppImage 并上传到 CNB Release
+        event: web_trigger_linux_desktop_release
+        isDefault: false
+        groupName: 发布构建
+        permissions:
+          roles:
+            - owner
+            - master
+            - developer
+        inputs:
+          RELEASE_TAG:
+            name: 发布标签
+            description: CNB Release 标签；默认覆盖 linux-latest，不影响 GitHub tag
+            placeholder: linux-xxxxxxx
+            required: false
+            type: input
+            default: linux-latest

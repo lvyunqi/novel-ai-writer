@@ -5,21 +5,22 @@
 ## 已配置入口
 
 - `main.push`：只执行 `npm run build` 和 `cargo check`，用于日常提交验证。
-- `tag_push`：推送 `vX.Y.Z` 等 tag 到 CNB 时自动构建 Android arm64 APK/AAB，创建同名 CNB Release 并上传附件。
+- `tag_push`：推送 `vX.Y.Z` 等 tag 到 CNB 时自动构建 Android arm64 APK/AAB 和 Linux 桌面 deb/rpm/AppImage，创建同名 CNB Release 并上传附件。
 - `web_trigger_android_release`：在 CNB 分支详情页点击“构建 Android 发布包”，默认构建 `aarch64` / `arm64-v8a` APK/AAB、创建 CNB Release 并上传附件。默认 Release 标签为 `android-latest`，每次覆盖更新；也可以在按钮里手动输入其他 CNB Release 标签。
+- `web_trigger_linux_desktop_release`：在 CNB 分支详情页点击“构建 Linux 桌面发布包”，构建 deb/rpm/AppImage、创建 CNB Release 并上传附件。默认 Release 标签为 `linux-latest`。
 
-CNB 默认是 Linux Docker 构建环境，当前仓库先落地 Android 和 Linux 验证。Windows、macOS、iOS 需要后续接入 CNB 自托管 Windows/Mac Runner 后再补齐。
+CNB 默认是 Linux Docker 构建环境，当前仓库已落地 Android 和 Linux 桌面构建。Windows、macOS、iOS 需要后续接入 CNB 自托管 Windows/Mac Runner 后再补齐，不能由 Linux Docker 原生生成可信的 `.exe/.msi/.dmg/.ipa`。
 
 ## Tag 发布
 
-后续需要自动发布 Android 包时，推送 tag 到 CNB：
+后续需要自动发布 Android + Linux 桌面包时，推送 tag 到 CNB：
 
 ```bash
 git tag v0.3.0
 git push cnb v0.3.0
 ```
 
-CNB 会使用 tag 名作为 Release 标签，例如 `v0.3.0`，并上传 Android arm64 APK/AAB。手动按钮仍使用 `android-latest`，用于不发版本号的日常真机测试。
+CNB 会使用 tag 名作为 Release 标签，例如 `v0.3.0`，并上传 Android arm64 APK/AAB 与 Linux deb/rpm/AppImage。手动按钮仍使用 `android-latest` / `linux-latest`，用于不发版本号的日常安装测试。
 
 ## Android 签名密钥
 
@@ -70,3 +71,11 @@ Android 发布按钮会生成：
 正式安装 Android 设备优先选择 `app-arm64-release-signed.apk`。
 
 当前 CNB Android release 默认只构建 `aarch64`，避免 Tauri/Gradle 在 `--split-per-abi` 全 ABI 构建中重复合并 `jniLibs` 导致 `Duplicate resources`。如需临时改目标，可在 CNB 环境中设置 `ANDROID_TARGET`。
+
+Linux 桌面发布按钮会生成：
+
+- `*.deb`：Debian/Ubuntu 系安装包。
+- `*.rpm`：Fedora/openSUSE/RHEL 系安装包。
+- `*.AppImage`：便携运行包。
+
+Linux 构建使用 `.cnb/desktop-linux.Dockerfile`，安装 WebKitGTK、AppIndicator、librsvg、patchelf、rpm、fakeroot、libfuse2 等 Tauri Linux 打包依赖，并通过 `.cnb/scripts/build-linux-desktop.sh` 收集 release 附件。

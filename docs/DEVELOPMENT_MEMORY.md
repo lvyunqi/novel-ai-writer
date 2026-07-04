@@ -43,7 +43,7 @@
 - Mobile UI polish is implemented for safe-area layout: top content uses a larger status-bar offset, bottom navigation is shorter, mobile pages reserve consistent bottom space, and the Inspiration assistant uses a single-column mobile chat layout with compact template chips.
 - Mobile release CI now preflights Android PKCS12 signing secrets before APK signing and pins the iOS simulator build to `macos-15` / Xcode 16.4 to avoid Xcode 26 Swift compatibility linker failures.
 - CNB is now the intended release-build home: `.cnb.yml` defines development workspace setup, main/PR verification, daily health checks, manual verification, manual Android release, and web-triggered Android release; `.cnb/web_trigger.yml` exposes the release button, and `docs/CNB_PIPELINE.md` documents CNB signing secrets and artifact expectations.
-- CNB `tag_push` now creates a tag-named Android arm64 Release automatically, while the web trigger keeps the `android-latest` manual testing path.
+- CNB `tag_push` now creates tag-named Android arm64 and Linux desktop Releases automatically, while web triggers keep `android-latest` and `linux-latest` manual testing paths.
 - CNB Android release defaults to a single `aarch64` target and cleans generated JNI intermediates before release/debug builds to avoid Tauri/Gradle duplicate `libtauri_app_lib.so` resources during split-per-ABI builds.
 - CNB Android signing now retries PKCS12 private-key resolution with `ANDROID_KEY_PASSWORD`, `ANDROID_KEYSTORE_PASSWORD`, and apksigner default key-password mode to handle mismatched/blank key-password secrets more gracefully.
 - CNB/GitHub Android builds now configure Gradle Maven mirrors and retry/timeout settings before Tauri Android packaging to reduce `trove4j`/Maven TLS handshake failures during `buildSrc` dependency resolution.
@@ -60,6 +60,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Expanded CNB release coverage beyond Android: tag pushes now run Android and Linux desktop release jobs, Linux builds use a dedicated WebKitGTK/Tauri Docker image and collect deb/rpm/AppImage assets, and the CNB web trigger page has a separate Linux desktop release button.
 - Upgraded Skill 本体 from broad style modules to v3 micro-style capability: global synthesis prompts now demand prose fingerprints and short transferable examples, deterministic fallback derives sentence/paragraph/punctuation/dialogue clues from source passages, project-style skills get v3 defaults, and writing context injection consumes the new fields.
 - Fixed Skill rolling-memory placeholder degradation: missing, partial, or placeholder `rolling_update.chapter_summaries` are now detected per chapter, replaced with source-text opening/middle/ending anchors plus mood hints, and progress reports when deterministic fallback was used.
 - Added shared Gradle dependency mirror setup for Android CI: CNB and GitHub Android builds now write `~/.gradle/gradle.properties` plus an init script that prioritizes Tencent/Aliyun/Huawei Maven mirrors before official repositories, covering the reported `Remote host terminated the handshake` failure while leaving business code unchanged.
@@ -115,9 +116,10 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Run a real imported-novel Skill analysis and one chapter generation smoke test with debug logs, confirming v3 style directives materially affect prose without copying source facts.
+- Watch the CNB `v0.2.11` tag build and inspect Android plus Linux desktop release assets/errors.
 
 ## Verification Baseline
+- CNB YAML parse check passed for `.cnb.yml` and `.cnb/web_trigger.yml` via local `js-yaml`; `git diff --check` passed for CNB pipeline/docs files. Local `bash -n` remains unavailable on this Windows host.
 - `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for Skill v3 micro-style summary/fallback coverage: 26 tests.
 - `cargo test --manifest-path src-tauri/Cargo.toml agent_context -- --nocapture` passed for v3 style-guide directive injection: 10 tests.
 - `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for Skill rolling-memory fallback hardening: 26 tests.
