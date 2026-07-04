@@ -23,7 +23,7 @@ export function AppLayout({ children }: AppLayoutProps) {
     return (
         <div className={cn(
             "flex w-full overflow-hidden bg-background text-foreground transition-colors duration-300",
-            isMobile ? "mobile-app-shell h-[100dvh] flex-col" : "h-screen flex-col"
+            isMobile ? "mobile-app-shell flex-col" : "h-screen flex-col"
         )}>
             <ToastContainer />
             {/* 自定义拖拽顶栏 (Tauri Frameless) */}
@@ -59,14 +59,16 @@ export function AppLayout({ children }: AppLayoutProps) {
                 {/* 主内容区域 - 带有淡入淡出动效 */}
                 <motion.main
                     className={cn(
-                        "flex-1 overflow-y-auto overflow-x-hidden relative",
-                        isMobile && "pb-[var(--mobile-content-bottom)]"
+                        "flex-1 relative",
+                        isMobile
+                            ? "mobile-scroll-root pb-[var(--mobile-content-bottom)]"
+                            : "overflow-y-auto overflow-x-hidden"
                     )}
-                    initial={{ opacity: 0, scale: 0.98 }}
-                    animate={{ opacity: 1, scale: 1 }}
+                    initial={isMobile ? false : { opacity: 0, scale: 0.98 }}
+                    animate={isMobile ? { opacity: 1 } : { opacity: 1, scale: 1 }}
                     transition={{ duration: 0.4, ease: "easeOut" }}
                 >
-                    <div className={cn("h-full w-full", isMobile ? "mobile-page p-3 pt-[var(--mobile-content-top)]" : "p-6")}>
+                    <div className={cn("w-full", isMobile ? "mobile-page min-h-full p-3 pt-[var(--mobile-content-top)]" : "h-full p-6")}>
                         {children}
                     </div>
                 </motion.main>

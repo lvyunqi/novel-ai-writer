@@ -41,6 +41,7 @@
 - Mobile project backup P2 first pass is implemented: backend zip export/import protects project structure and paths, while the mobile Project page can export the active project backup and import a valid backup into the internal project library without overwriting existing projects.
 - Mobile P3 release quality line is documented in `docs/MOBILE_RELEASE_CHECKLIST.md`, covering fixed real-device checks for first launch, model settings, initialization, outline, writing, quality review, save/restart persistence, backup/import, orientation, keyboard, and desktop regression.
 - Mobile UI polish is implemented for safe-area layout: top content uses a larger status-bar offset, bottom navigation is shorter, mobile pages reserve consistent bottom space, and the Inspiration assistant uses a single-column mobile chat layout with compact template chips.
+- Mobile root scrolling is hardened for Android WebView variants: the mobile app shell has vh/svh/dvh fallbacks, the main content uses a dedicated touch scroll root, mobile transform animation is disabled on the scroll container, and hidden scrollbars no longer use `display: none`.
 - Mobile release CI now preflights Android PKCS12 signing secrets before APK signing and pins the iOS simulator build to `macos-15` / Xcode 16.4 to avoid Xcode 26 Swift compatibility linker failures.
 - CNB is now the intended release-build home: `.cnb.yml` defines development workspace setup, main/PR verification, daily health checks, manual verification, manual Android release, and web-triggered Android release; `.cnb/web_trigger.yml` exposes the release button, and `docs/CNB_PIPELINE.md` documents CNB signing secrets and artifact expectations.
 - CNB `tag_push` now creates tag-named Android arm64 and Linux desktop Releases automatically, while web triggers keep `android-latest` and `linux-latest` manual testing paths.
@@ -60,6 +61,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Fixed a likely OPPO A58x Android WebView no-scroll issue by removing mobile scroll-container transforms, adding viewport-height fallbacks, enabling touch pan scrolling on the mobile root, and hiding scrollbars with zero-size WebKit scrollbars instead of `display: none`.
 - Expanded CNB release coverage beyond Android: tag pushes now run Android and Linux desktop release jobs, Linux builds use a dedicated WebKitGTK/Tauri Docker image and collect deb/rpm/AppImage assets, and the CNB web trigger page has a separate Linux desktop release button.
 - Upgraded Skill 本体 from broad style modules to v3 micro-style capability: global synthesis prompts now demand prose fingerprints and short transferable examples, deterministic fallback derives sentence/paragraph/punctuation/dialogue clues from source passages, project-style skills get v3 defaults, and writing context injection consumes the new fields.
 - Fixed Skill rolling-memory placeholder degradation: missing, partial, or placeholder `rolling_update.chapter_summaries` are now detected per chapter, replaced with source-text opening/middle/ending anchors plus mood hints, and progress reports when deterministic fallback was used.
@@ -116,9 +118,11 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Watch the CNB `v0.2.11` tag build and inspect Android plus Linux desktop release assets/errors.
+- Install the CNB `v0.2.12` Android build on the OPPO A58x and verify vertical scrolling across Project, Skills, Write, Summaries, and About pages.
 
 ## Verification Baseline
+- `npm run build` passed for the OPPO/mobile scroll-root hardening with the existing large Vite chunk warning.
+- `git diff --check -- src/index.css src/components/layout/AppLayout.tsx` passed with only Windows LF-to-CRLF warnings.
 - CNB YAML parse check passed for `.cnb.yml` and `.cnb/web_trigger.yml` via local `js-yaml`; `git diff --check` passed for CNB pipeline/docs files. Local `bash -n` remains unavailable on this Windows host.
 - `cargo test --manifest-path src-tauri/Cargo.toml skill::tests -- --nocapture` passed for Skill v3 micro-style summary/fallback coverage: 26 tests.
 - `cargo test --manifest-path src-tauri/Cargo.toml agent_context -- --nocapture` passed for v3 style-guide directive injection: 10 tests.

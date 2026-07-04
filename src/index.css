@@ -163,7 +163,9 @@
 
 /* 隐藏滚动条但保留功能 */
 .no-scrollbar::-webkit-scrollbar {
-  display: none;
+  width: 0;
+  height: 0;
+  background: transparent;
 }
 
 .no-scrollbar {
@@ -210,8 +212,15 @@
 
 /* 移动端 Tauri WebView 使用动态视口与安全区，避免系统手势区域挡住主操作。 */
 .mobile-app-shell {
+  height: 100vh;
+  min-height: 100vh;
+  height: 100svh;
+  min-height: 100svh;
+  height: 100dvh;
   min-height: 100dvh;
+  overflow: hidden;
   overscroll-behavior: none;
+  touch-action: pan-y;
   --mobile-safe-top: max(env(safe-area-inset-top), 18px);
   --mobile-safe-bottom: env(safe-area-inset-bottom);
   --mobile-nav-height: calc(3.35rem + var(--mobile-safe-bottom));
@@ -230,7 +239,19 @@
 .mobile-app-shell *::-webkit-scrollbar {
   width: 0;
   height: 0;
-  display: none;
+  background: transparent;
+}
+
+.mobile-scroll-root {
+  min-height: 0;
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
+  transform: none !important;
+  will-change: auto !important;
 }
 
 .mobile-app-shell input,
@@ -241,6 +262,7 @@
 }
 
 .mobile-page {
-  min-height: 0;
+  min-height: 100%;
   padding-bottom: 0.25rem;
+  touch-action: pan-y;
 }
