@@ -64,6 +64,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Recorded release discipline: future release tags are CNB-only and should not be pushed to GitHub tags.
 - Update artifact selection now returns no recommended installer when the public manifest has no matching package for the running OS, avoiding Windows clients being pointed at Android/Linux artifacts.- Fixed CNB tag build version sync regression: `sync-version.mjs` no longer treats an already-matching Cargo version as a missing pattern, the app version is bumped to `0.2.16`, and the software publish script now anchors retries to the project root.
 - Added the public software update channel: CNB release scripts now sync tag versions, publish merged multi-platform artifacts/manifests to `acmecloud/software/zhimeng`, backend `check_app_update` selects the correct installer for the running platform, and About/startup update checks can open the recommended package.
 - Fixed Write page mobile chapter scrolling and Skill-card flicker: existing chapter text now expands the mobile editor for page scrolling, and active Skill cards keep stable height/description clamping when multiple Skills are selected.
@@ -126,7 +127,7 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Push the next release tag after confirming CNB generated manifests include Chinese changelog entries and the in-app update dialog displays them correctly on Windows and Android.
+- Wait for the CNB 0.2.18 tag build to finish, then verify the public update manifest and in-app update dialog on Windows and Android.
 
 ## Verification Baseline
 - `rustfmt --edition 2021 src-tauri/src/commands/agent.rs src-tauri/src/commands/agent_context.rs src-tauri/src/commands/skill.rs` passed.
