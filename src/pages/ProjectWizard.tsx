@@ -8,6 +8,7 @@ import { useAppStore } from '../store';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 import { createAiProjectInDefaultDir, getDefaultProjectsDir } from '../lib/api';
 import { isMobilePlatform } from '../lib/platform';
+import { appAlert } from '../components/ui/AppDialog';
 
 type ThemeEntity = Record<string, any> & {
     name: string;
@@ -862,9 +863,18 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
 
     // 执行生成
     const handleGenerate = async () => {
-        if (!isMobile && !pathInput.trim()) { alert('请指定项目保存路径'); return; }
-        if (!userIdea.trim()) { alert('请输入您的创作灵感'); return; }
-        if (!llmApiKey) { alert('您还未配置大模型 API Key！请去设置页配置'); return; }
+        if (!isMobile && !pathInput.trim()) {
+            await appAlert({ title: '缺少保存路径', message: '请指定项目保存路径。', variant: 'warning' });
+            return;
+        }
+        if (!userIdea.trim()) {
+            await appAlert({ title: '缺少创作灵感', message: '请输入您的创作灵感。', variant: 'warning' });
+            return;
+        }
+        if (!llmApiKey) {
+            await appAlert({ title: '模型配置不完整', message: '您还未配置大模型 API Key，请先去设置页配置。', variant: 'warning' });
+            return;
+        }
 
         setStep(2);
         setIsGenerating(true);
@@ -908,12 +918,12 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
             }).catch(err => {
                 console.error(err);
                 setIsGenerating(false);
-                alert('生成请求失败: ' + err);
+                void appAlert({ title: '生成请求失败', message: String(err), variant: 'error' });
             });
         } catch (err) {
             console.error(err);
             setIsGenerating(false);
-            alert('生成请求失败: ' + err);
+            await appAlert({ title: '生成请求失败', message: String(err), variant: 'error' });
         }
     };
 
@@ -947,7 +957,11 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
             if (isMobile) {
                 const created = await createAiProjectInDefaultDir(folderName, JSON.stringify(parsedData));
                 if (!created) {
-                    alert('创建失败: 移动端默认项目库没有返回项目路径');
+                    await appAlert({
+                        title: '创建失败',
+                        message: '移动端默认项目库没有返回项目路径。',
+                        variant: 'error',
+                    });
                     return;
                 }
                 fullProjectPath = created.path;
@@ -969,11 +983,11 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
                 setActivePanel('dashboard');
                 onCancel(); // 清除向导内部状态，返回到正常面板
             } else {
-                alert('创建失败: ' + res.error);
+                await appAlert({ title: '创建失败', message: res.error || '后端未返回具体错误。', variant: 'error' });
             }
         } catch (err) {
             console.error(err);
-            alert('遇到系统异常: ' + err);
+            await appAlert({ title: '遇到系统异常', message: String(err), variant: 'error' });
         } finally {
             setIsSaving(false);
         }

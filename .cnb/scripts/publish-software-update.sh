@@ -132,7 +132,19 @@ ATTRS
   commit="$(git -C "$project_root" rev-parse HEAD 2>/dev/null || printf unknown)"
   commit_short="$(git -C "$project_root" rev-parse --short HEAD 2>/dev/null || printf unknown)"
   released_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-  summary="${ZHIMENG_RELEASE_SUMMARY:-织梦 ${release_tag} 自动发布。}"
+  previous_tag="$(git -C "$project_root" describe --tags --abbrev=0 "${release_tag}^" 2>/dev/null || true)"
+  generated_changelog="${ZHIMENG_CHANGELOG:-}"
+  if [ -z "$generated_changelog" ]; then
+    if [ -n "$previous_tag" ]; then
+      generated_changelog="$(git -C "$project_root" log --pretty=format:'%s' "${previous_tag}..${release_tag}" 2>/dev/null | sed '/^[[:space:]]*$/d' | head -n 20 || true)"
+    else
+      generated_changelog="$(git -C "$project_root" log --pretty=format:'%s' -n 20 2>/dev/null | sed '/^[[:space:]]*$/d' || true)"
+    fi
+  fi
+  if [ -z "$generated_changelog" ]; then
+    generated_changelog="本次版本包含稳定性与体验优化。"
+  fi
+  summary="${ZHIMENG_RELEASE_SUMMARY:-$(printf '%s\n' "$generated_changelog" | head -n 1)}"
   base_url="${base_url%/}"
 
   export ZHIMENG_PROJECT="$project"
@@ -143,6 +155,7 @@ ATTRS
   export ZHIMENG_COMMIT="$commit"
   export ZHIMENG_COMMIT_SHORT="$commit_short"
   export ZHIMENG_SUMMARY="$summary"
+  export ZHIMENG_CHANGELOG="$generated_changelog"
   export ZHIMENG_RELEASE_PATH="$release_path"
   export ZHIMENG_VERSION_PATH="$version_path"
   export ZHIMENG_VERSION_INDEX_PATH="$version_index_path"

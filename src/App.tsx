@@ -14,20 +14,17 @@ import Summaries from './pages/Summaries'
 import { Inspiration } from './pages/Inspiration'
 import { About } from './pages/About'
 import { Skills } from './pages/Skills'
-import { confirm, message } from '@tauri-apps/plugin-dialog'
 import { exit } from '@tauri-apps/plugin-process'
 import { listen } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { checkAppUpdate } from './lib/api'
 import { showToast } from './components/ui/ToastContainer'
+import { appAlert, appUpdateDialog } from './components/ui/AppDialog'
 import type { LlmDebugLog } from './store'
 
 const EXPIRATION_DATE = new Date('2026-10-31T23:00:00Z').getTime()
 
 const uiText = {
-  updateTitle: '\u53d1\u73b0\u65b0\u7248\u672c',
-  recommendedPackage: '\u63a8\u8350\u5b89\u88c5\u5305\uff1a',
-  openDownload: '\u662f\u5426\u73b0\u5728\u6253\u5f00\u4e0b\u8f7d\u9875\u9762\uff1f',
   dismissedPrefix: '\u5df2\u6682\u65f6\u5ffd\u7565',
   dismissedSuffix: '\u66f4\u65b0\u63d0\u9192',
   expiredTitle: '\u6388\u6743\u8fc7\u671f',
@@ -66,14 +63,10 @@ function App() {
       const dismissedKey = `zhimeng-update-dismissed:${update.latest_tag}`
       if (localStorage.getItem(dismissedKey) === '1') return
 
-      const artifact = update.selected_artifact
-      const packageLine = artifact ? `\n${uiText.recommendedPackage}${artifact.filename}` : ''
-      const accepted = await confirm(
-        `${uiText.updateTitle} ${update.latest_tag}\uff0c\u5f53\u524d\u7248\u672c ${update.current_version}\u3002${packageLine}\n\n${update.summary || uiText.openDownload}`,
-        { title: uiText.updateTitle, kind: 'info' },
-      )
+      const accepted = await appUpdateDialog(update)
 
       if (accepted) {
+        const artifact = update.selected_artifact
         const targetUrl = artifact?.url || update.manifest_url
         if (targetUrl) {
           await openUrl(targetUrl)
@@ -96,9 +89,11 @@ function App() {
   useEffect(() => {
     const checkExpiration = async () => {
       if (Date.now() > EXPIRATION_DATE) {
-        await message(uiText.expiredMessage, {
+        await appAlert({
           title: uiText.expiredTitle,
-          kind: 'error',
+          message: uiText.expiredMessage,
+          variant: 'error',
+          confirmText: '退出程序',
         })
         await exit(0)
       }

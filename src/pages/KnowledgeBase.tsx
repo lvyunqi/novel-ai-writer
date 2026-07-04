@@ -7,6 +7,7 @@ import { useAppStore } from '../store';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 import { isMobilePlatform } from '../lib/platform';
 import { cn } from '../lib/utils';
+import { appAlert, appConfirm } from '../components/ui/AppDialog';
 
 // 与 Rust KnowledgeEntryData 对齐的类型
 interface KnowledgeEntry {
@@ -509,7 +510,13 @@ export function KnowledgeBase() {
     // 删除条目（带二次确认）
     const handleDelete = async (entryId: string, entryName?: string) => {
         if (!projectPath) return;
-        const confirmed = window.confirm(`确定要删除「${entryName || '该条目'}」吗？此操作不可撤回。`);
+        const confirmed = await appConfirm({
+            title: '删除知识条目',
+            message: `确定要删除「${entryName || '该条目'}」吗？此操作不可撤回。`,
+            variant: 'warning',
+            confirmText: '删除',
+            cancelText: '取消',
+        });
         if (!confirmed) return;
         try {
             await invoke('delete_knowledge_entry', { projectPath, entryId });
@@ -522,7 +529,7 @@ export function KnowledgeBase() {
     // 唤起精炼 Modal
     const openRefineModal = async () => {
         if (!projectPath) {
-            alert("请先选择一个项目路径！");
+            await appAlert({ title: '缺少项目', message: '请先选择一个项目路径。', variant: 'warning' });
             return;
         }
         try {
@@ -537,24 +544,24 @@ export function KnowledgeBase() {
                     setShowRefineModal(true);
                 } catch (parseErr) {
                     console.error('解析大纲数据失败:', parseErr);
-                    alert("解析大纲数据失败: " + String(parseErr));
+                    await appAlert({ title: '解析失败', message: "解析大纲数据失败：" + String(parseErr), variant: 'error' });
                 }
             } else {
-                alert("获取大纲失败或数据为空: " + (res.error || "未知错误"));
+                await appAlert({ title: '获取大纲失败', message: "获取大纲失败或数据为空：" + (res.error || "未知错误"), variant: 'error' });
             }
         } catch (e) {
-            alert("获取大纲接口调用失败: " + String(e));
+            await appAlert({ title: '获取大纲失败', message: "获取大纲接口调用失败：" + String(e), variant: 'error' });
         }
     };
 
     // 执行 AI 精炼
     const handleRefine = async () => {
         if (!projectPath || selectedVolIds.length === 0) {
-            alert('请至少选择一卷');
+            await appAlert({ title: '请选择卷', message: '请至少选择一卷。', variant: 'warning' });
             return;
         }
         if (!llmApiKey) {
-            alert('请先在设置页配置大模型 API Key！');
+            await appAlert({ title: '缺少模型配置', message: '请先在设置页配置大模型 API Key。', variant: 'warning' });
             return;
         }
 
@@ -579,14 +586,14 @@ export function KnowledgeBase() {
             });
 
             if (res.success) {
-                alert(res.data);
+                await appAlert({ title: '精炼完成', message: res.data || '知识库精炼完成。', variant: 'success' });
                 await loadEntries();
                 setShowRefineModal(false);
             } else {
-                alert('精炼失败: ' + res.error);
+                await appAlert({ title: '精炼失败', message: '精炼失败：' + res.error, variant: 'error' });
             }
         } catch (e) {
-            alert('请求出错: ' + e);
+            await appAlert({ title: '请求出错', message: '请求出错：' + e, variant: 'error' });
         } finally {
             setIsRefining(false);
             if (unlisten!) unlisten();
@@ -597,18 +604,25 @@ export function KnowledgeBase() {
     // 清理重复条目
     const handleDeduplicate = async () => {
         if (!projectPath) return;
-        if (!confirm('确认要清理知识库中的重复条目吗？同名同类别的条目将被合并（保留属性最完整的版本）。')) return;
+        const confirmed = await appConfirm({
+            title: '清理重复条目',
+            message: '确认要清理知识库中的重复条目吗？同名同类别的条目将被合并，并保留属性最完整的版本。',
+            variant: 'warning',
+            confirmText: '开始清理',
+            cancelText: '取消',
+        });
+        if (!confirmed) return;
         setIsDeduplicating(true);
         try {
             const res = await invoke<{ success: boolean; data?: string; error?: string }>('deduplicate_knowledge', { projectPath });
             if (res.success) {
-                alert(res.data);
+                await appAlert({ title: '清理完成', message: res.data || '重复条目已清理。', variant: 'success' });
                 await loadEntries();
             } else {
-                alert('清理失败: ' + res.error);
+                await appAlert({ title: '清理失败', message: '清理失败：' + res.error, variant: 'error' });
             }
         } catch (e) {
-            alert('请求出错: ' + e);
+            await appAlert({ title: '请求出错', message: '请求出错：' + e, variant: 'error' });
         } finally {
             setIsDeduplicating(false);
         }

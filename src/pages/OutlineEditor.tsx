@@ -6,6 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
+import { appConfirm } from '../components/ui/AppDialog';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 import { isMobilePlatform } from '../lib/platform';
 
@@ -1258,9 +1259,16 @@ ${chapterList}
         if (isMobile) setIsOutlineTreeOpen(false);
     };
 
-    const handleDeleteNode = () => {
+    const handleDeleteNode = async () => {
         if (!selectedNode) return;
-        if (!confirm(`确定要删除 "${selectedNode.title}" 及其所有子节点吗？`)) return;
+        const confirmed = await appConfirm({
+            title: '删除大纲节点',
+            message: `确定要删除「${selectedNode.title}」及其所有子节点吗？`,
+            details: ['删除后需要手动重新添加相关卷纲或章纲。'],
+            variant: 'warning',
+            confirmText: '删除',
+        });
+        if (!confirmed) return;
 
         const deleteRecursive = (nodes: OutlineNode[]): OutlineNode[] => {
             return nodes

@@ -18,6 +18,7 @@ import { checkAppUpdate, type AppUpdateInfo } from '../lib/api'
 import { isMobilePlatform } from '../lib/platform'
 import { cn } from '../lib/utils'
 import { showToast } from '../components/ui/ToastContainer'
+import { appUpdateDialog } from '../components/ui/AppDialog'
 
 const text = {
   appName: 'ACME \u7ec7\u68a6',
@@ -136,6 +137,12 @@ export function About() {
     await openUrl(targetUrl)
   }
 
+  const handleShowUpdateDetails = async () => {
+    if (!updateInfo?.update_available) return
+    const accepted = await appUpdateDialog(updateInfo)
+    if (accepted) await handleOpenUpdate()
+  }
+
   const artifact = updateInfo?.selected_artifact
 
   return (
@@ -238,6 +245,22 @@ export function About() {
                     <Download className="w-4 h-4" />
                     {text.download}
                   </button>
+                  <button
+                    onClick={handleShowUpdateDetails}
+                    className="ml-2 mt-3 inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-border text-sm font-medium hover:bg-muted/60"
+                  >
+                    查看更新内容
+                  </button>
+                  {updateInfo.changelog?.length > 0 && (
+                    <ul className="mt-3 space-y-1.5 text-muted-foreground">
+                      {updateInfo.changelog.slice(0, 5).map((item, index) => (
+                        <li key={`${item}-${index}`} className="flex gap-2">
+                          <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500/70" />
+                          <span>{item}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
               ) : (
                 <div className="rounded-lg border border-green-500/25 bg-green-500/10 p-3 text-green-600">

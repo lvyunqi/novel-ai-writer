@@ -3,6 +3,7 @@ import { motion } from 'framer-motion'
 import { Sidebar } from './Sidebar'
 import { MobileNavigation } from './MobileNavigation'
 import { ToastContainer } from '../ui/ToastContainer'
+import { AppDialogHost } from '../ui/AppDialog'
 import { Minus, Square, X } from 'lucide-react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { isMobilePlatform } from '../../lib/platform'
@@ -26,6 +27,7 @@ export function AppLayout({ children }: AppLayoutProps) {
             isMobile ? "mobile-app-shell flex-col" : "h-screen flex-col"
         )}>
             <ToastContainer />
+            <AppDialogHost />
             {/* 自定义拖拽顶栏 (Tauri Frameless) */}
             {!isMobile && appWindow && (
                 <div data-tauri-drag-region className="h-8 flex-shrink-0 flex justify-end items-center z-50 bg-black/5 dark:bg-white/5 backdrop-blur-md border-b border-border/50">

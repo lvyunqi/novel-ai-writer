@@ -5,6 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
+import { appAlert, appConfirm } from '../components/ui/AppDialog';
 import { aiReviewWriteQuality, appendProjectStyleSample, applyStateDelta, checkStateDeltaSync, checkWriteQuality, ensureProjectStyleSkill, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, type AiQualityReviewReport, type ChapterContextPreview, type QualityContext, type QualityReport, type QualityStatus, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 import { buildQualityRevisionUserPrompt, buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION } from '../lib/writingPrompt';
@@ -880,7 +881,13 @@ export function Write() {
     const handleSelectChapter = async (vol: OutlineNode, chap: OutlineNode) => {
         // 未保存变更提醒
         if (isDirty && selectedChapter) {
-            const confirmed = window.confirm('当前章节有未保存的修改，确定要切换吗？');
+            const confirmed = await appConfirm({
+                title: '切换章节',
+                message: '当前章节有未保存的修改，确定要切换吗？',
+                details: ['切换后未保存内容不会自动写入章节文件。'],
+                variant: 'warning',
+                confirmText: '继续切换',
+            });
             if (!confirmed) return;
         }
         setSelectedChapter({ volId: vol.id, chapId: chap.id, node: chap, volTitle: vol.title });
@@ -1096,7 +1103,13 @@ export function Write() {
 
     const handleRollbackStateDelta = useCallback(async () => {
         if (!projectPath || !selectedChapter) return;
-        const confirmed = window.confirm('确认回滚本章已写入的长期记忆状态吗？适合在你已回滚正文后使用。');
+        const confirmed = await appConfirm({
+            title: '回滚长期记忆状态',
+            message: '确认回滚本章已写入的长期记忆状态吗？',
+            details: ['适合在你已经回滚正文后使用。', '回滚后可重新预览并确认状态变化。'],
+            variant: 'warning',
+            confirmText: '确认回滚',
+        });
         if (!confirmed) return;
         setIsRollingBackStateDelta(true);
         setStateDeltaError('');
@@ -1192,7 +1205,10 @@ export function Write() {
         if (!currentVol) return;
         const chaptersInVol = currentVol.children?.filter(c => c.level === 2) || [];
         const totalChaps = chaptersInVol.length;
-        if (totalChaps === 0) { alert('当前卷没有章节'); return; }
+        if (totalChaps === 0) {
+            await appAlert({ title: '无法生成弧摘要', message: '当前卷没有章节。', variant: 'warning' });
+            return;
+        }
 
         // 计算智能分段：以当前章往前 5 章为一个弧
         const currentIdx = chaptersInVol.findIndex(c => c.id === selectedChapter.chapId) + 1;
@@ -1201,7 +1217,14 @@ export function Write() {
 
         const volDir = currentVol.title;
 
-        if (!confirm(`将为「${volDir}」的第${arcStart}~${arcEnd}章生成弧摘要，继续？`)) return;
+        const confirmed = await appConfirm({
+            title: '生成弧摘要',
+            message: `将为「${volDir}」的第 ${arcStart}~${arcEnd} 章生成弧摘要，继续？`,
+            details: ['弧摘要会写入层级索引，用于后续 Agent 写作检索。'],
+            variant: 'info',
+            confirmText: '开始生成',
+        });
+        if (!confirmed) return;
 
         setIsGeneratingSummary(true);
         setAgentActions([]);
@@ -1234,14 +1257,14 @@ export function Write() {
             });
 
             if (result) {
-                alert(`弧摘要已生成并存入层级索引。`);
+                await appAlert({ title: '弧摘要已生成', message: '已存入层级索引。', variant: 'success' });
             } else {
-                alert(`弧摘要生成失败。`);
+                await appAlert({ title: '弧摘要生成失败', message: '后端未返回有效结果。', variant: 'error' });
             }
         } catch (err) {
             console.error('弧摘要生成失败', err);
             setIsGeneratingSummary(false);
-            alert('弧摘要生成失败: ' + err);
+            await appAlert({ title: '弧摘要生成失败', message: String(err), variant: 'error' });
         }
     };
 

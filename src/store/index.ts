@@ -192,7 +192,7 @@ export const useAppStore = create<AppState>()(
             bookTitle: null,
             activePanel: 'dashboard',
             isSidebarCollapsed: false,
-            isDarkMode: true,
+            isDarkMode: false,
             themeColor: 'blue',
 
             // LLM 配置默认值

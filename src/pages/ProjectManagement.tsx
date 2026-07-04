@@ -3,11 +3,12 @@ import { useAppStore } from '../store';
 import { motion } from 'framer-motion';
 import { FolderOpen, FileText, Plus, Database, Settings, Search, Download, Clock, BookOpen, Layers, Hash, Upload } from 'lucide-react';
 import { loadProject, buildProjectTxt, exportProjectToTxt, listMobileProjects, exportMobileProjectBackup, importMobileProjectBackup, type MobileProjectEntry } from '../lib/api';
-import { confirm, open, save, message } from '@tauri-apps/plugin-dialog';
+import { open, save } from '@tauri-apps/plugin-dialog';
 import { writeTextFile } from '@tauri-apps/plugin-fs';
 import { invoke } from '@tauri-apps/api/core';
 import { ProjectWizard } from './ProjectWizard';
 import { isMobilePlatform } from '../lib/platform';
+import { appAlert, appConfirm } from '../components/ui/AppDialog';
 
 interface ProjectMeta {
     volumeCount: number;
@@ -114,10 +115,13 @@ export function ProjectManagement() {
         try {
             const projectName = sanitizeTxtFileName(bookTitle || projectPath.split(/[/\\]/).pop() || '小说导出');
             if (isMobile) {
-                const shouldContinue = await confirm(
-                    '接下来会打开系统保存面板。请选择保存位置并确认，Android/iOS 会对你选中的这个 TXT 文件授权写入；如果系统弹出确认，请点击允许或保存。',
-                    { title: '选择保存位置', kind: 'info' }
-                );
+                const shouldContinue = await appConfirm({
+                    title: '选择保存位置',
+                    message: '接下来会打开系统保存面板。请选择保存位置并确认，Android/iOS 会对你选中的这个 TXT 文件授权写入；如果系统弹出确认，请点击允许或保存。',
+                    variant: 'info',
+                    confirmText: '继续导出',
+                    cancelText: '取消',
+                });
                 if (!shouldContinue) return;
             }
 
@@ -133,13 +137,13 @@ export function ProjectManagement() {
                     if (isMobile) {
                         await writeTextFile(targetFilePath, res.data || '');
                     }
-                    await message('项目已成功导出为TXT文件！', { title: '导出成功', kind: 'info' });
+                    await appAlert({ title: '导出成功', message: '项目已成功导出为 TXT 文件。', variant: 'success' });
                 } else {
-                    await message(`导出失败: ${res.error}`, { title: '导出错误', kind: 'error' });
+                    await appAlert({ title: '导出错误', message: `导出失败：${res.error}`, variant: 'error' });
                 }
             }
         } catch (e: any) {
-            await message(formatExportError(e, isMobile), { title: '导出异常', kind: 'error' });
+            await appAlert({ title: '导出异常', message: formatExportError(e, isMobile), variant: 'error' });
         } finally {
             if (isMobile) setMobileTxtBusy(false);
             else setLoading(false);
@@ -156,10 +160,10 @@ export function ProjectManagement() {
         try {
             const result = await exportMobileProjectBackup(projectPath);
             if (result?.path) {
-                await message(`备份已生成：${result.path}`, { title: '备份成功', kind: 'info' });
+                await appAlert({ title: '备份成功', message: `备份已生成：${result.path}`, variant: 'success' });
             }
         } catch (e: any) {
-            await message(`备份失败: ${e.message || e}`, { title: '备份错误', kind: 'error' });
+            await appAlert({ title: '备份错误', message: `备份失败：${e.message || e}`, variant: 'error' });
         } finally {
             setMobileBackupBusy(false);
         }
@@ -178,10 +182,10 @@ export function ProjectManagement() {
             if (result?.path) {
                 await refreshMobileProjects();
                 await handleLoadProject(result.path);
-                await message(`已导入：${result.title || result.name}`, { title: '导入成功', kind: 'info' });
+                await appAlert({ title: '导入成功', message: `已导入：${result.title || result.name}`, variant: 'success' });
             }
         } catch (e: any) {
-            await message(`导入失败: ${e.message || e}`, { title: '导入错误', kind: 'error' });
+            await appAlert({ title: '导入错误', message: `导入失败：${e.message || e}`, variant: 'error' });
         } finally {
             setMobileBackupBusy(false);
         }

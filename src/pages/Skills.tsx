@@ -9,6 +9,7 @@ import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
+import { appConfirm } from '../components/ui/AppDialog';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 import { isMobilePlatform } from '../lib/platform';
 import { cn } from '../lib/utils';
@@ -196,7 +197,13 @@ export function Skills() {
 
     // Handle delete
     const handleDelete = async (skillId: string) => {
-        if (!confirm('确定要删除这个技能吗？所有数据将丢失。')) return;
+        const confirmed = await appConfirm({
+            title: '删除技能',
+            message: '确定要删除这个技能吗？所有分析数据和索引都会丢失。',
+            variant: 'warning',
+            confirmText: '删除',
+        });
+        if (!confirmed) return;
         const result = await deleteSkill(skillId);
         if (result.success) {
             showToast('技能已删除', 'success');
