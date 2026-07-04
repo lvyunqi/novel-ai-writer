@@ -48,7 +48,8 @@ package_version="$(node -p "require('./package.json').version")"
 [ "$package_version" = "$version" ] || fail "package.json version $package_version does not match tag $release_tag"
 [ -d "$release_dir" ] || fail "release dir does not exist: $release_dir"
 
-artifact_source_dir="$(pwd)/$release_dir"
+project_root="$(pwd)"
+artifact_source_dir="${project_root}/$release_dir"
 source_count="$(find "$artifact_source_dir" -maxdepth 1 -type f \( -name "*.apk" -o -name "*.aab" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.rpm" -o -name "*.dmg" -o -name "*.exe" -o -name "*.msi" \) | wc -l)"
 [ "$source_count" -gt 0 ] || fail "no release artifacts found in $release_dir"
 
@@ -78,6 +79,7 @@ publish_once() {
   local attempt="$1"
   local repo_dir="$tmp_dir/repo-$attempt"
 
+  cd "$project_root"
   log "cloning software repository: $repo_url (attempt $attempt)"
   if ! git -c credential.helper= clone --depth 1 --branch "$repo_branch" "$repo_url" "$repo_dir"; then
     git -c credential.helper= clone "$repo_url" "$repo_dir"
@@ -127,8 +129,8 @@ ATTRS
     done
   )
 
-  commit="$(git -C "$OLDPWD" rev-parse HEAD 2>/dev/null || printf unknown)"
-  commit_short="$(git -C "$OLDPWD" rev-parse --short HEAD 2>/dev/null || printf unknown)"
+  commit="$(git -C "$project_root" rev-parse HEAD 2>/dev/null || printf unknown)"
+  commit_short="$(git -C "$project_root" rev-parse --short HEAD 2>/dev/null || printf unknown)"
   released_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   summary="${ZHIMENG_RELEASE_SUMMARY:-织梦 ${release_tag} 自动发布。}"
   base_url="${base_url%/}"

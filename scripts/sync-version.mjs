@@ -23,11 +23,11 @@ function writeJson(relativePath, value) {
 function replaceFile(relativePath, pattern, replacement) {
   const file = path.join(root, relativePath)
   const current = fs.readFileSync(file, 'utf8')
-  const next = current.replace(pattern, replacement)
-  if (next === current) {
+  if (!pattern.test(current)) {
     console.error(`Version pattern not found in ${relativePath}`)
     process.exit(1)
   }
+  const next = current.replace(pattern, replacement)
   fs.writeFileSync(file, next)
 }
 

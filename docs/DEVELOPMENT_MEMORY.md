@@ -64,6 +64,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Fixed CNB tag build version sync regression: `sync-version.mjs` no longer treats an already-matching Cargo version as a missing pattern, the app version is bumped to `0.2.16`, and the software publish script now anchors retries to the project root.
 - Added the public software update channel: CNB release scripts now sync tag versions, publish merged multi-platform artifacts/manifests to `acmecloud/software/zhimeng`, backend `check_app_update` selects the correct installer for the running platform, and About/startup update checks can open the recommended package.
 - Fixed Write page mobile chapter scrolling and Skill-card flicker: existing chapter text now expands the mobile editor for page scrolling, and active Skill cards keep stable height/description clamping when multiple Skills are selected.
 - Stabilized writing Skill injection: ContextPackV2 now injects fixed high-quality style dimensions before chapter-contract query, and Agent no longer forces broad Skill query calls as a required writing step.
@@ -125,7 +126,7 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Push `v0.2.15` to CNB, confirm the public `zhimeng/channels/stable.json` manifest contains the expected Android/Linux packages, then test startup/About update prompts on Windows and Android.
+- Push `v0.2.16` to CNB, confirm Android/Linux tag builds publish the public `zhimeng/channels/stable.json` manifest, then test startup/About update prompts on Windows and Android.
 
 ## Verification Baseline
 - `rustfmt --edition 2021 src-tauri/src/commands/agent.rs src-tauri/src/commands/agent_context.rs src-tauri/src/commands/skill.rs` passed.
@@ -134,6 +135,8 @@
 - `npm run build` passed for update-channel UI/version changes with the existing large Vite chunk warning.
 - `cargo check --manifest-path src-tauri/Cargo.toml` passed after adding `check_app_update`.
 - `git diff --check` passed for the full working tree with only Windows LF-to-CRLF warnings.
+- `node scripts/sync-version.mjs 0.2.15` passed after the idempotency fix, proving tag builds do not fail when files already match the tag.
+- `node scripts/sync-version.mjs 0.2.16`, `npm run build`, `cargo check --manifest-path src-tauri/Cargo.toml`, `node --check scripts/sync-version.mjs`, and `git diff --check` passed for the CNB build-failure fix; local `bash -n` could not run because Bash is unavailable on this Windows host.
 - `cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run` passed; running targeted test binaries on this Windows machine still fails at process start with `STATUS_ENTRYPOINT_NOT_FOUND` after compilation.
 - `git diff --check -- src/pages/Write.tsx src-tauri/src/commands/agent.rs src-tauri/src/commands/agent_context.rs src-tauri/src/commands/skill.rs docs/DEVELOPMENT_MEMORY.md` passed with only LF-to-CRLF warnings.
 - `npm run build` passed for the OPPO/mobile scroll-root hardening with the existing large Vite chunk warning.
