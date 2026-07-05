@@ -213,6 +213,86 @@ fn summary_distance_to_chapter(summary: &TieredSummary, chapter_index: Option<us
     summary.start_chapter.saturating_sub(chapter) + 1000
 }
 
+fn json_truncated_string_array(
+    value: &serde_json::Value,
+    key: &str,
+    max_chars: usize,
+) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(|item| item.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(|item| truncate_middle(item, max_chars))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 将结构化弧摘要整理成写作模型更容易执行的连续性清单。
+fn build_arc_continuity_from_summaries(summaries: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    summaries
+        .iter()
+        .filter_map(|summary| {
+            let structured = summary.get("structured")?;
+            if !structured.is_object() {
+                return None;
+            }
+            let narrative_progress =
+                json_truncated_string_array(structured, "narrative_progress", 360);
+            let character_state_changes =
+                json_truncated_string_array(structured, "character_state_changes", 360);
+            let unresolved_hooks = json_truncated_string_array(structured, "unresolved_hooks", 320);
+            let resolved_hooks = json_truncated_string_array(structured, "resolved_hooks", 260);
+            let timeline_and_locations =
+                json_truncated_string_array(structured, "timeline_and_locations", 260);
+            let tonal_continuity = json_truncated_string_array(structured, "tonal_continuity", 260);
+            let continuity_constraints =
+                json_truncated_string_array(structured, "continuity_constraints", 360);
+            let parent_merge_notes =
+                json_truncated_string_array(structured, "parent_merge_notes", 360);
+            let next_writing_focus =
+                json_truncated_string_array(structured, "next_writing_focus", 320);
+
+            if narrative_progress.is_empty()
+                && character_state_changes.is_empty()
+                && unresolved_hooks.is_empty()
+                && resolved_hooks.is_empty()
+                && timeline_and_locations.is_empty()
+                && tonal_continuity.is_empty()
+                && continuity_constraints.is_empty()
+                && parent_merge_notes.is_empty()
+                && next_writing_focus.is_empty()
+            {
+                return None;
+            }
+
+            Some(json!({
+                "source_summary": {
+                    "id": summary.get("id"),
+                    "title": summary.get("title"),
+                    "tier": summary.get("tier"),
+                    "range": summary.get("range"),
+                    "status": summary.get("status"),
+                },
+                "narrative_progress": narrative_progress,
+                "character_state_changes": character_state_changes,
+                "unresolved_hooks": unresolved_hooks,
+                "resolved_hooks": resolved_hooks,
+                "timeline_and_locations": timeline_and_locations,
+                "tonal_continuity": tonal_continuity,
+                "continuity_constraints": continuity_constraints,
+                "parent_merge_notes": parent_merge_notes,
+                "next_writing_focus": next_writing_focus,
+            }))
+        })
+        .collect()
+}
+
 fn tail_excerpt(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
     if count <= max_chars {
@@ -1801,6 +1881,7 @@ async fn build_legacy_chapter_context_pack(
                     "stale_reason": summary.stale_reason,
                     "range": [summary.start_chapter, summary.end_chapter],
                     "source_refs": summary.source_refs,
+                    "structured": summary.structured,
                     "content": truncate_middle(&summary.content, summary_chars),
                 })
             })
@@ -1957,6 +2038,7 @@ pub async fn build_chapter_context_pack(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let arc_continuity = build_arc_continuity_from_summaries(&summaries);
     let characters = legacy
         .get("characters")
         .and_then(|v| v.as_array())
@@ -2083,6 +2165,7 @@ pub async fn build_chapter_context_pack(
     context.insert("continuity_facts".to_string(), json!(continuity_facts));
     context.insert("project_bible".to_string(), project_bible);
     context.insert("context_gaps".to_string(), json!(gaps));
+    context.insert("arc_continuity".to_string(), json!(arc_continuity));
     context.insert(
         "knowledge_conflicts".to_string(),
         json!(knowledge_conflicts),
@@ -2104,7 +2187,7 @@ pub async fn build_chapter_context_pack(
     context.insert("legacy".to_string(), legacy);
     context.insert(
         "usage_instruction".to_string(),
-        json!("写作前请优先读取 project_bible、chapter_contract 与 opening_bridge；project_bible 来自初始化时确认的全书方向，用于约束题材、核心冲突、主题表达、结局方向和主角弧线；continuity_facts 是不可违背事实源；knowledge_conflicts 与 context_gaps 中标记 must_not_invent 的信息不得自行补设定。旧字段保留在 legacy 和同名顶层字段中用于兼容。"),
+        json!("写作前请优先读取 project_bible、chapter_contract、opening_bridge 与 arc_continuity；arc_continuity 来自新结构化弧摘要，用于承接剧情进展、人物状态、未闭合伏笔、时间地点、风格语气和后续约束；project_bible 来自初始化时确认的全书方向；continuity_facts 是不可违背事实源；knowledge_conflicts 与 context_gaps 中标记 must_not_invent 的信息不得自行补设定。旧字段保留在 legacy 和同名顶层字段中用于兼容。"),
     );
 
     serde_json::Value::Object(context)
@@ -2183,7 +2266,9 @@ mod tests {
         batch_save_character_states, CharacterStateDetail, CharacterStateSnapshot,
     };
     use crate::commands::knowledge::{write_knowledge_entries, KnowledgeEntryData};
-    use crate::commands::summaries::{write_summary_store, TieredSummary, TieredSummaryStore};
+    use crate::commands::summaries::{
+        write_summary_store, StructuredArcSummary, TieredSummary, TieredSummaryStore,
+    };
 
     fn temp_project_dir() -> std::path::PathBuf {
         static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -2811,6 +2896,24 @@ volumes:
                     source_hash: String::new(),
                     status: "unknown".to_string(),
                     stale_reason: None,
+                    structured: Some(StructuredArcSummary {
+                        schema_version: 1,
+                        narrative_progress: vec!["林照抵达城北水闸并接手守夜。".to_string()],
+                        character_state_changes: vec![
+                            "林照当前目标变为守住水闸到天亮。".to_string(),
+                        ],
+                        unresolved_hooks: vec!["水闸异常声源仍未查明。".to_string()],
+                        resolved_hooks: Vec::new(),
+                        timeline_and_locations: vec![
+                            "第一章夜间，地点固定在城北水闸。".to_string(),
+                        ],
+                        tonal_continuity: vec!["保持雨夜巡查的压迫感。".to_string()],
+                        continuity_constraints: vec![
+                            "第二章不能让林照突然离开水闸且无人接手。".to_string(),
+                        ],
+                        parent_merge_notes: vec!["合并上级摘要时保留水闸异常伏笔。".to_string()],
+                        next_writing_focus: vec!["承接水闸异常声源。".to_string()],
+                    }),
                 }],
             },
         )
@@ -2843,6 +2946,16 @@ volumes:
             .as_str()
             .unwrap_or("")
             .contains("林照抵达城北水闸"));
+        assert!(
+            context["tiered_summaries"][0]["structured"]["unresolved_hooks"][0]
+                .as_str()
+                .unwrap_or("")
+                .contains("水闸异常")
+        );
+        assert!(context["arc_continuity"][0]["continuity_constraints"][0]
+            .as_str()
+            .unwrap_or("")
+            .contains("不能让林照突然离开水闸"));
 
         let _ = std::fs::remove_dir_all(dir);
     }

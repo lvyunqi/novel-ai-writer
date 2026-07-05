@@ -1578,6 +1578,7 @@ fn build_confirmed_delta_summary(
         source_hash: String::new(),
         status: "unknown".to_string(),
         stale_reason: None,
+        structured: None,
     })
 }
 
@@ -2237,6 +2238,7 @@ mod tests {
                         source_hash: String::new(),
                         status: "unknown".to_string(),
                         stale_reason: None,
+                        structured: None,
                     },
                     TieredSummary {
                         id: "other-summary".to_string(),
@@ -2253,6 +2255,7 @@ mod tests {
                         source_hash: String::new(),
                         status: "unknown".to_string(),
                         stale_reason: None,
+                        structured: None,
                     },
                 ],
             },

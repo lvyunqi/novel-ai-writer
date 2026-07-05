@@ -19,9 +19,9 @@ use super::llm_shared::{
 };
 use super::skill::{get_writing_style_guide_internal, query_writing_skill_internal};
 use super::summaries::{
-    collect_chapter_summary_sources, read_summary_store, refresh_summary_store_freshness,
-    source_hash_from_materials, stable_summary_hash, upsert_tiered_summary, write_summary_store,
-    TieredSummary,
+    collect_chapter_summary_sources, parse_structured_arc_summary, read_summary_store,
+    refresh_summary_store_freshness, source_hash_from_materials, stable_summary_hash,
+    structured_arc_summary_to_markdown, upsert_tiered_summary, write_summary_store, TieredSummary,
 };
 
 static CHAPTER_GENERATION_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -198,6 +198,12 @@ pub async fn generate_tiered_summary(
                     "\n\n--- 子摘要 [{}] ---\n{}\n",
                     s.title, s.content
                 ));
+                if let Some(structured) = &s.structured {
+                    source_content.push_str("结构化弧摘要：\n");
+                    source_content
+                        .push_str(&serde_json::to_string_pretty(structured).unwrap_or_default());
+                    source_content.push('\n');
+                }
             }
         }
         source_hash = stable_summary_hash(&child_hash_source);
@@ -243,13 +249,23 @@ pub async fn generate_tiered_summary(
 1. **核实身份**：如果在阅读素材时发现重要角色或设定，必须调用 `search_knowledge` 工具核实其在知识库中的既定属性，确保总结不偏离设定。
 2. **逻辑推演**：必须先调用 `think_out_loud` 记录你的分析思路（如：本卷核心转折点是某角色的死亡，需要核实其死亡影响）。
 
-## 输出格式要求 (Markdown)
-## 核心剧情
-（微观/宏观事件梳理）
-## 人物动态
-（主要人物状态与关系演变）
-## 伏笔与线索
-（本阶段埋下或解开的扣子）
+## 输出格式要求
+只能输出一个合法 JSON 对象，不要 Markdown，不要代码块，不要解释。
+字段必须全部存在；没有内容时输出空数组。不要编造素材外设定。
+
+{{
+  "schema_version": 1,
+  "narrative_progress": ["本范围内已经发生且会影响后文的剧情推进，按因果顺序写"],
+  "character_state_changes": ["角色目标、关系、伤势、身份、能力、情绪立场的变化；必须写清变化前后"],
+  "unresolved_hooks": ["仍未闭合的伏笔、悬念、承诺、危险、误会或信息缺口"],
+  "resolved_hooks": ["本范围内已经闭合的伏笔或矛盾"],
+  "timeline_and_locations": ["时间顺序、地点迁移、重要物件位置，避免后续写错"],
+  "tonal_continuity": ["本范围形成的叙事节奏、情绪基调、文风延续要求"],
+  "continuity_constraints": ["后续章节不可违背的事实约束；包括角色不能突然知道/拥有/改变的内容"],
+  "parent_merge_notes": ["供上级 T2/T3 合并时必须保留的主线因果、人物弧和伏笔优先级"],
+  "next_writing_focus": ["下一阶段写作最应该承接的动作、问题、情绪或冲突"]
+}}
+
 {}
 "#,
         volume,
@@ -257,7 +273,7 @@ pub async fn generate_tiered_summary(
         tier,
         tier_desc,
         if tier == 3 {
-            "## 核心知识库索引\n（本卷关联的重点词条列表，如：[沈听澜] - 江南决战等）"
+            "Tier 3 额外要求：parent_merge_notes 必须覆盖本卷核心主线、主要人物弧、关键势力/地点/物件索引，以及下一卷或后续章节不能丢失的承接点。"
         } else {
             ""
         }
@@ -398,6 +414,12 @@ pub async fn generate_tiered_summary(
         });
     }
 
+    let structured = parse_structured_arc_summary(&final_content);
+    let saved_content = structured
+        .as_ref()
+        .map(structured_arc_summary_to_markdown)
+        .unwrap_or_else(|| final_content.clone());
+
     // 3. 保存入库
     let mut store = read_summary_store(&project_path);
     let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -408,7 +430,7 @@ pub async fn generate_tiered_summary(
         start_chapter,
         end_chapter,
         title,
-        content: final_content,
+        content: saved_content,
         created_at: now.clone(),
         sub_summary_ids,
         updated_at: now,
@@ -416,6 +438,7 @@ pub async fn generate_tiered_summary(
         source_hash,
         status: "fresh".to_string(),
         stale_reason: None,
+        structured,
     };
     let summary_id = upsert_tiered_summary(&mut store, new_summary);
     write_summary_store(&project_path, &store)?;

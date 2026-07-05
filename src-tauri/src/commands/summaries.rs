@@ -29,11 +29,38 @@ pub struct TieredSummary {
     pub status: String,
     #[serde(default)]
     pub stale_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured: Option<StructuredArcSummary>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
 pub struct TieredSummaryStore {
     pub summaries: Vec<TieredSummary>,
+}
+
+/// 结构化阶段弧摘要。它是写作上下文的机器可读层，`content` 仍保留给旧 UI 和人工阅读。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct StructuredArcSummary {
+    #[serde(default = "default_arc_summary_schema_version")]
+    pub schema_version: u8,
+    #[serde(default)]
+    pub narrative_progress: Vec<String>,
+    #[serde(default)]
+    pub character_state_changes: Vec<String>,
+    #[serde(default)]
+    pub unresolved_hooks: Vec<String>,
+    #[serde(default)]
+    pub resolved_hooks: Vec<String>,
+    #[serde(default)]
+    pub timeline_and_locations: Vec<String>,
+    #[serde(default)]
+    pub tonal_continuity: Vec<String>,
+    #[serde(default)]
+    pub continuity_constraints: Vec<String>,
+    #[serde(default)]
+    pub parent_merge_notes: Vec<String>,
+    #[serde(default)]
+    pub next_writing_focus: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +74,10 @@ fn default_summary_status() -> String {
     "unknown".to_string()
 }
 
+fn default_arc_summary_schema_version() -> u8 {
+    1
+}
+
 fn sanitize_fs_name(name: &str) -> String {
     name.chars()
         .map(|c| match c {
@@ -54,6 +85,123 @@ fn sanitize_fs_name(name: &str) -> String {
             _ => c,
         })
         .collect()
+}
+
+fn parse_structured_arc_summary_value(value: serde_json::Value) -> Option<StructuredArcSummary> {
+    let candidate = ["structured", "arc_summary", "summary"]
+        .iter()
+        .find_map(|key| value.get(key).filter(|item| item.is_object()).cloned())
+        .unwrap_or(value);
+    let structured = serde_json::from_value::<StructuredArcSummary>(candidate).ok()?;
+    if structured.narrative_progress.is_empty()
+        && structured.character_state_changes.is_empty()
+        && structured.unresolved_hooks.is_empty()
+        && structured.resolved_hooks.is_empty()
+        && structured.timeline_and_locations.is_empty()
+        && structured.tonal_continuity.is_empty()
+        && structured.continuity_constraints.is_empty()
+        && structured.parent_merge_notes.is_empty()
+        && structured.next_writing_focus.is_empty()
+    {
+        None
+    } else {
+        Some(structured)
+    }
+}
+
+fn extract_first_json_object(text: &str) -> Option<&str> {
+    let start = text.find('{')?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+
+    for (offset, ch) in text[start..].char_indices() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let end = start + offset + ch.len_utf8();
+                    return Some(&text[start..end]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 从模型输出中提取结构化阶段弧摘要；支持纯 JSON 或 fenced/夹杂文本的 JSON。
+pub fn parse_structured_arc_summary(text: &str) -> Option<StructuredArcSummary> {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+        if let Some(structured) = parse_structured_arc_summary_value(value) {
+            return Some(structured);
+        }
+    }
+
+    let json_object = extract_first_json_object(text)?;
+    let value = serde_json::from_str::<serde_json::Value>(json_object).ok()?;
+    parse_structured_arc_summary_value(value)
+}
+
+fn push_markdown_section(lines: &mut Vec<String>, title: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    lines.push(format!("## {}", title));
+    for item in items {
+        lines.push(format!("- {}", item));
+    }
+    lines.push(String::new());
+}
+
+/// 把结构化摘要转换为旧 UI 可读的 Markdown，避免页面和旧流程被 JSON 淹没。
+pub fn structured_arc_summary_to_markdown(structured: &StructuredArcSummary) -> String {
+    let mut lines = Vec::new();
+    push_markdown_section(&mut lines, "核心剧情进展", &structured.narrative_progress);
+    push_markdown_section(
+        &mut lines,
+        "人物状态变化",
+        &structured.character_state_changes,
+    );
+    push_markdown_section(&mut lines, "未闭合伏笔", &structured.unresolved_hooks);
+    push_markdown_section(&mut lines, "已闭合伏笔", &structured.resolved_hooks);
+    push_markdown_section(
+        &mut lines,
+        "时间线与地点",
+        &structured.timeline_and_locations,
+    );
+    push_markdown_section(&mut lines, "风格与语气延续", &structured.tonal_continuity);
+    push_markdown_section(
+        &mut lines,
+        "后续连续性约束",
+        &structured.continuity_constraints,
+    );
+    push_markdown_section(&mut lines, "父级合并规则", &structured.parent_merge_notes);
+    push_markdown_section(
+        &mut lines,
+        "下一阶段写作焦点",
+        &structured.next_writing_focus,
+    );
+
+    let markdown = lines.join("\n").trim().to_string();
+    if markdown.is_empty() {
+        "## 核心剧情进展\n- 本摘要没有可用的结构化条目。".to_string()
+    } else {
+        markdown
+    }
 }
 
 pub fn stable_summary_hash(input: &str) -> String {
@@ -410,6 +558,33 @@ mod tests {
     }
 
     #[test]
+    fn parses_structured_arc_summary_from_fenced_json() {
+        let raw = r#"模型输出：
+```json
+{
+  "schema_version": 1,
+  "narrative_progress": ["沈砚抵达东海之眼并发现父亲信件"],
+  "character_state_changes": ["沈砚从被动寻找转为主动追查父亲行踪"],
+  "unresolved_hooks": ["龙族玉牌仍未解释真实用途"],
+  "resolved_hooks": [],
+  "timeline_and_locations": ["石庙暗格位于东海之眼岛内"],
+  "tonal_continuity": ["保持探秘、克制紧张和海雾压迫感"],
+  "continuity_constraints": ["后续不得让沈砚突然掌握玉牌全部用法"],
+  "parent_merge_notes": ["合并父级摘要时保留父亲线索和玉牌伏笔"],
+  "next_writing_focus": ["承接追兵逼近和玉牌灼伤后果"]
+}
+```"#;
+
+        let structured = parse_structured_arc_summary(raw).expect("structured JSON should parse");
+        assert_eq!(structured.schema_version, 1);
+        assert!(structured.unresolved_hooks[0].contains("玉牌"));
+
+        let markdown = structured_arc_summary_to_markdown(&structured);
+        assert!(markdown.contains("## 核心剧情进展"));
+        assert!(markdown.contains("后续不得让沈砚突然掌握玉牌全部用法"));
+    }
+
+    #[test]
     fn freshness_marks_summary_stale_when_source_changes() {
         let dir = temp_summary_project();
         let volume_dir = dir.join("chapters").join("第一卷");
@@ -438,6 +613,7 @@ mod tests {
                 source_hash,
                 status: "fresh".to_string(),
                 stale_reason: None,
+                structured: None,
             }],
         };
 
@@ -479,6 +655,7 @@ mod tests {
             source_hash: source_hash_from_materials(&materials),
             status: "fresh".to_string(),
             stale_reason: None,
+            structured: None,
         };
         let mut t2 = TieredSummary {
             id: "t2-1".to_string(),
@@ -495,6 +672,7 @@ mod tests {
             source_hash: String::new(),
             status: "fresh".to_string(),
             stale_reason: None,
+            structured: None,
         };
         t2.source_hash = source_hash_from_children(&[t1.clone(), t2.clone()], &t2.sub_summary_ids)
             .expect("parent hash should be computed");
@@ -532,6 +710,7 @@ mod tests {
                 source_hash: String::new(),
                 status: "unknown".to_string(),
                 stale_reason: None,
+                structured: None,
             }],
         };
 
@@ -552,6 +731,7 @@ mod tests {
                 source_hash: String::new(),
                 status: "fresh".to_string(),
                 stale_reason: None,
+                structured: None,
             },
         );
 
