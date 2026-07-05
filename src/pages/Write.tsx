@@ -114,6 +114,26 @@ const getQualityStatusFromIssues = (issues: QualityReport['issues']): QualityRep
     return 'pass';
 };
 
+const AI_RESOLVABLE_QUALITY_CODES = new Set([
+    'required_beats_missing',
+    'opening_bridge_missing',
+]);
+
+const isAiResolvableQualityIssue = (issue: QualityReport['issues'][number]) => (
+    issue.severity === 'warning' && AI_RESOLVABLE_QUALITY_CODES.has(issue.code)
+);
+
+const dedupeSuggestedActions = (issues: QualityReport['issues']) => {
+    const actions: string[] = [];
+    issues.forEach(issue => {
+        const action = issue.suggested_action?.trim();
+        if (action && !actions.includes(action)) {
+            actions.push(action);
+        }
+    });
+    return actions;
+};
+
 const mergeQualityStatus = (
     localStatus?: QualityStatus,
     aiStatus?: QualityStatus,
@@ -125,38 +145,66 @@ const mergeQualityStatus = (
     return localStatus;
 };
 
-const applyAiRequiredBeatReviewToLocalReport = (
+const applyAiReviewToLocalReport = (
     localReport: QualityReport,
     aiReport: AiQualityReviewReport,
 ): QualityReport => {
+    const aiSemanticPass = aiReport.status === 'pass' && aiReport.issues.length === 0;
     const review = aiReport.required_beat_review;
-    if (!review || review.total <= 0 || localReport.metrics.required_beats_total <= 0) {
-        return localReport;
-    }
-    if (review.total < localReport.metrics.required_beats_total && (review.coverage?.length || 0) < localReport.metrics.required_beats_total) {
-        return localReport;
-    }
-
-    const explicitMissing = (review.missing || []).map(item => item.trim()).filter(Boolean);
-    const coverageMissing = (review.coverage || [])
-        .filter(item => !item.covered)
-        .map(item => item.beat.trim())
-        .filter(Boolean);
-    const effectiveMissing = explicitMissing.length > 0 ? explicitMissing : coverageMissing;
-    const inferredMissingCount = Math.max(0, review.total - review.covered);
-    const nextMissingCount = Math.min(
-        localReport.metrics.required_beats_total,
-        effectiveMissing.length || inferredMissingCount,
+    let nextRequiredBeatsMissing = localReport.metrics.required_beats_missing;
+    const canUseRequiredBeatReview = Boolean(
+        review
+        && localReport.metrics.required_beats_total > 0
+        && (
+            review.total >= localReport.metrics.required_beats_total
+            || (review.coverage?.length || 0) >= localReport.metrics.required_beats_total
+            || (review.missing || []).length > 0
+            || review.covered > 0
+        )
     );
 
-    if (nextMissingCount >= localReport.metrics.required_beats_missing) {
-        return localReport;
+    if (review && canUseRequiredBeatReview) {
+        const explicitMissing = (review.missing || []).map(item => item.trim()).filter(Boolean);
+        const coverageMissing = (review.coverage || [])
+            .filter(item => !item.covered)
+            .map(item => item.beat.trim())
+            .filter(Boolean);
+        const effectiveMissing = explicitMissing.length > 0 ? explicitMissing : coverageMissing;
+        const inferredMissingCount = Math.max(0, review.total - review.covered);
+        nextRequiredBeatsMissing = Math.min(
+            localReport.metrics.required_beats_total,
+            effectiveMissing.length || inferredMissingCount,
+        );
+    } else if (aiSemanticPass) {
+        nextRequiredBeatsMissing = 0;
     }
 
-    const baseIssues = localReport.issues.filter(issue => issue.code !== 'required_beats_missing');
-    const issues: QualityReport['issues'] = nextMissingCount > 0
+    const shouldClearSemanticWarnings = aiSemanticPass;
+    const baseIssues = localReport.issues.filter(issue => {
+        if (issue.code === 'required_beats_missing') {
+            return nextRequiredBeatsMissing > 0;
+        }
+        if (shouldClearSemanticWarnings && isAiResolvableQualityIssue(issue)) {
+            return false;
+        }
+        return true;
+    });
+
+    const hadRequiredBeatIssue = localReport.issues.some(issue => issue.code === 'required_beats_missing');
+    const shouldRewriteRequiredBeatIssue = hadRequiredBeatIssue
+        && nextRequiredBeatsMissing > 0
+        && nextRequiredBeatsMissing < localReport.metrics.required_beats_missing;
+
+    const effectiveMissing = review
         ? [
-            ...baseIssues,
+            ...(review.missing || []),
+            ...(review.coverage || []).filter(item => !item.covered).map(item => item.beat),
+        ].map(item => item.trim()).filter(Boolean)
+        : [];
+
+    const issues: QualityReport['issues'] = shouldRewriteRequiredBeatIssue
+        ? [
+            ...baseIssues.filter(issue => issue.code !== 'required_beats_missing'),
             {
                 code: 'required_beats_missing',
                 severity: 'warning',
@@ -167,18 +215,26 @@ const applyAiRequiredBeatReviewToLocalReport = (
         ]
         : baseIssues;
 
-    return {
+    const nextReport: QualityReport = {
         ...localReport,
         status: getQualityStatusFromIssues(issues),
         issues,
         metrics: {
             ...localReport.metrics,
-            required_beats_missing: nextMissingCount,
+            required_beats_missing: nextRequiredBeatsMissing,
         },
-        suggested_actions: nextMissingCount > 0
-            ? localReport.suggested_actions
-            : localReport.suggested_actions.filter(action => !action.includes('缺失剧情点') && !action.includes('必写')),
+        suggested_actions: dedupeSuggestedActions(issues),
     };
+
+    const changed = nextReport.status !== localReport.status
+        || nextReport.metrics.required_beats_missing !== localReport.metrics.required_beats_missing
+        || nextReport.issues.length !== localReport.issues.length
+        || nextReport.issues.some((issue, index) => issue.code !== localReport.issues[index]?.code || issue.message !== localReport.issues[index]?.message);
+
+    if (!changed) {
+        return localReport;
+    }
+    return nextReport;
 };
 
 const chapterFilename = (title: string) => `${title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
@@ -776,9 +832,10 @@ export function Write() {
                 setAiQualityError('AI 复检失败，请查看模型调试日志或稍后重试');
                 return;
             }
-            const syncedLocalReport = applyAiRequiredBeatReviewToLocalReport(latestLocalReport, report);
+            const syncedLocalReport = applyAiReviewToLocalReport(latestLocalReport, report);
             const aiAdjustedRequiredBeats = syncedLocalReport.metrics.required_beats_missing < latestLocalReport.metrics.required_beats_missing;
-            if (aiAdjustedRequiredBeats) {
+            const aiResolvedSemanticWarnings = syncedLocalReport.issues.length < latestLocalReport.issues.length;
+            if (syncedLocalReport !== latestLocalReport) {
                 setQualityReport(syncedLocalReport);
                 setIsQualityStale(false);
                 setQualityCheckedAt(new Date().toLocaleTimeString());
@@ -789,6 +846,8 @@ export function Write() {
             showToast(
                 aiAdjustedRequiredBeats
                     ? 'AI 复检完成，已同步必写点语义覆盖结果'
+                    : aiResolvedSemanticWarnings
+                        ? 'AI 复检通过，已同步语义质检结果'
                     : report.status === 'pass' ? 'AI 复检通过' : 'AI 复检发现可优化项',
                 report.status === 'pass' && !aiAdjustedRequiredBeats ? 'success' : 'warning',
             );
@@ -1046,12 +1105,21 @@ export function Write() {
             const latestQuality = (!qualityReport || isQualityStale)
                 ? await runQualityCheck({ content, expectStoryTags: false })
                 : qualityReport;
+            const activeAiQualityReport = aiQualityReport && !isAiQualityStale ? aiQualityReport : null;
+            const effectiveQuality = latestQuality && activeAiQualityReport
+                ? applyAiReviewToLocalReport(latestQuality, activeAiQualityReport)
+                : latestQuality;
+            if (effectiveQuality && effectiveQuality !== latestQuality) {
+                setQualityReport(effectiveQuality);
+                setIsQualityStale(false);
+                setQualityCheckedAt(new Date().toLocaleTimeString());
+            }
             const latestCombinedStatus = mergeQualityStatus(
-                latestQuality?.status,
-                aiQualityReport?.status,
-                isAiQualityStale,
+                effectiveQuality?.status,
+                activeAiQualityReport?.status,
+                false,
             );
-            const canUpdateMemory = latestCombinedStatus !== 'blocked' && latestCombinedStatus !== 'warning';
+            const canUpdateMemory = latestCombinedStatus === 'pass';
 
             await invoke('save_chapter', {
                 projectPath,

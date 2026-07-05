@@ -61,11 +61,12 @@
 - Skill rolling memory no longer silently writes placeholder chapter summaries when model `rolling_update` is missing or incomplete; it replaces empty/placeholder summaries with deterministic source-text anchors and surfaces the fallback in analysis progress.
 - Writing Skill injection now uses deterministic fixed-dimension recall before chapter-specific query: style guide, narrative voice, pacing, dialogue, scene, emotion, transition, and foreshadowing entries are injected into ContextPackV2, while query-style Skill lookup remains optional supplement.
 - Mobile Write page now lets existing chapter text expand the editor height for page-level scrolling on Android WebView, and active Skill cards use stable sizing to reduce flicker when multiple Skills are selected
-- Write page quality review now treats stale AI review as expired instead of green/pass, and the story editor traps wheel/touch overscroll at text boundaries so the whole page does not move while reading a long chapter.
+- Write page quality review now treats stale AI review as expired instead of green/pass, AI pass can resolve deterministic semantic warnings for required beats/opening bridge, and the story editor traps wheel/touch overscroll at text boundaries so the whole page does not move while reading a long chapter.
 - Public update channel is implemented: CNB tag builds sync the app version from `vX.Y.Z`, publish Android/Linux artifacts into `acmecloud/software/zhimeng`, generate stable/latest manifests, and the app checks updates on startup and from About with platform-aware installer selection.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Fixed AI-review/local-quality synchronization for memory gating: a current passing AI review now clears semantic local warnings such as required-beat keyword misses and opening-bridge keyword misses, and save uses the synchronized quality report before deciding whether long-term memory work may continue.
 - Clarified writing quality states and editor scrolling: stale AI review cards now show an expired neutral state with guidance to rerun AI review, local deterministic warnings remain visible, and the chapter editor prevents boundary overscroll from moving the surrounding page.
 - Disabled active CNB Windows release entries after CNB reported no global `cnb:os:windows` runner; Android/Linux tag releases remain automatic, Windows scripts stay as dormant self-hosted-runner templates, and the update UI still avoids "recommended package" wording.
 - Optimized writing context previous-chapter selection: saved chapter files are ordered by outline sequence, recent/foundation/checkpoint context can cross volume boundaries, filename-like chapter IDs no longer match another volume, and context packs expose full-book indexes plus cross-volume markers.
@@ -136,6 +137,7 @@
 - Test the Write page on desktop and Android: stale AI review should no longer appear green, and scrolling at the top/bottom of long chapter text should not drag the whole page.
 
 ## Verification Baseline
+- `npm run build` passed for AI-review/local-quality synchronization with the existing large Vite chunk warning.
 - `npm run build` passed for stale AI review UI and editor boundary-scroll handling with the existing large Vite chunk warning.
 - `npm run build` passed for CNB release-entry and update-reminder wording changes with the existing large Vite chunk warning.
 - CNB YAML parsing passed for `.cnb.yml` and `.cnb/web_trigger.yml` via local `js-yaml`, including after disabling active Windows release entries.
