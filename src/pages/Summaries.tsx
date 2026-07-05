@@ -43,6 +43,28 @@ interface OutlineNode {
     children?: OutlineNode[]
 }
 
+interface SummarySlot {
+    exists: boolean
+    dirty: boolean
+    summary?: TieredSummary
+}
+
+interface VolumeSummaryStatus {
+    t1: SummarySlot[]
+    t2: SummarySlot
+    t3: SummarySlot
+    dirtyCount: number
+}
+
+const isDirtySummary = (summary?: TieredSummary | null) =>
+    summary?.status === 'stale' || summary?.status === 'missing_source'
+
+const summarySlot = (summary?: TieredSummary): SummarySlot => ({
+    exists: Boolean(summary),
+    dirty: isDirtySummary(summary),
+    summary
+})
+
 export default function Summaries() {
     const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmMaxTokens } = useAppStore()
     const isMobile = isMobilePlatform()
@@ -57,6 +79,19 @@ export default function Summaries() {
     const [genLogs, setGenLogs] = useState<string[]>([])
     const [expandedVolumes, setExpandedVolumes] = useState<string[]>([])
 
+    const applySummaries = (nextSummaries: TieredSummary[]) => {
+        setSummaries(nextSummaries)
+        setSelectedSummary(prev => {
+            if (!prev) return prev
+            return nextSummaries.find(s => s.id === prev.id) || nextSummaries.find(s =>
+                s.volume === prev.volume &&
+                s.tier === prev.tier &&
+                s.start_chapter === prev.start_chapter &&
+                s.end_chapter === prev.end_chapter
+            ) || prev
+        })
+    }
+
     const loadData = async () => {
         if (!projectPath) return
         setLoading(true)
@@ -65,7 +100,7 @@ export default function Summaries() {
                 invoke('list_summaries', { projectPath }) as Promise<TieredSummary[]>,
                 invoke('load_outline', { projectPath }) as Promise<any>
             ])
-            setSummaries(sumRes)
+            applySummaries(sumRes)
             const outlineData = outRes.data ? JSON.parse(outRes.data) : { volumes: [] }
             const volumes = outlineData.volumes || []
             setOutline(volumes)
@@ -87,27 +122,35 @@ export default function Summaries() {
 
     // 计算状态：哪些章节范围还需要 T1 总结
     const summaryStatus = useMemo(() => {
-        const statusMap: Record<string, { t1: boolean[]; t2: boolean; t3: boolean }> = {}
+        const statusMap: Record<string, VolumeSummaryStatus> = {}
 
         outline.forEach(vol => {
             if (vol.type !== 'volume') return
             const chapters = vol.children || []
             const totalChapters = chapters.length
-            const t1Status = new Array(Math.ceil(totalChapters / 5)).fill(false)
-
-            // 检查 T1
-            summaries.filter(s => s.volume === vol.title && s.tier === 1).forEach(s => {
-                const index = Math.floor((s.start_chapter - 1) / 5)
-                if (index >= 0 && index < t1Status.length) t1Status[index] = true
+            const volumeSummaries = summaries.filter(s => s.volume === vol.title)
+            const t1Status = Array.from({ length: Math.ceil(totalChapters / 5) }, (_, index) => {
+                const start = index * 5 + 1
+                const end = Math.min((index + 1) * 5, totalChapters)
+                const found = volumeSummaries.find(s =>
+                    s.tier === 1 &&
+                    s.start_chapter === start &&
+                    s.end_chapter === end
+                ) || volumeSummaries.find(s =>
+                    s.tier === 1 &&
+                    s.start_chapter === start
+                )
+                return summarySlot(found)
             })
 
-            // 检查 T3
-            const hasT3 = summaries.some(s => s.volume === vol.title && s.tier === 3)
+            const t2 = summarySlot(volumeSummaries.find(s => s.tier === 2))
+            const t3 = summarySlot(volumeSummaries.find(s => s.tier === 3))
 
             statusMap[vol.id] = {
                 t1: t1Status,
-                t2: summaries.some(s => s.volume === vol.title && s.tier === 2),
-                t3: hasT3
+                t2,
+                t3,
+                dirtyCount: [...t1Status, t2, t3].filter(slot => slot.dirty).length
             }
         })
         return statusMap
@@ -135,10 +178,9 @@ export default function Summaries() {
 
         try {
             // 自动化编排逻辑：
-            // 1. 检查缺失的 T1 并生成
-            // 2. 检查缺失的 T2 并生成
-            // 3. 检查缺失的 T3 并生成
-            // 这里我们调用后端一个聚合指令，或者前端循环调用
+            // 1. 缺失或过期的 T1 直接重算
+            // 2. 任意 T1 更新后强制重算 T2，避免父级摘要继续引用旧子摘要
+            // 3. T2 更新或 T3 自身过期时重算 T3
 
             const vol = outline.find(v => v.title === volTitle)
             if (!vol) throw new Error('Volume not found')
@@ -147,18 +189,35 @@ export default function Summaries() {
             const numT1Groups = Math.ceil(chapters.length / 5)
 
             let currentSummaries = [...summaries]
+            let regeneratedCount = 0
+            let t1Regenerated = false
+            let t2Regenerated = false
 
-            // Step 1: 扫描并生成缺失的 T1
+            const reloadSummaries = async () => {
+                const updated = await invoke<TieredSummary[]>('list_summaries', { projectPath })
+                currentSummaries = updated
+                applySummaries(updated)
+            }
+
+            // Step 1: 扫描并生成缺失/过期的 T1
             for (let i = 0; i < numT1Groups; i++) {
                 const start = i * 5 + 1
                 const end = Math.min((i + 1) * 5, chapters.length)
 
                 const exists = currentSummaries.find(s =>
+                    s.volume === volTitle &&
+                    s.tier === 1 &&
+                    s.start_chapter === start &&
+                    s.end_chapter === end
+                ) || currentSummaries.find(s =>
                     s.volume === volTitle && s.tier === 1 && s.start_chapter === start
                 )
 
-                if (!exists) {
-                    setGenProgress(`正在提炼 T1 简报：第 ${start}~${end} 章...`)
+                if (!exists || isDirtySummary(exists)) {
+                    setGenProgress(exists
+                        ? `正在重算过期 T1 简报：第 ${start}~${end} 章...`
+                        : `正在提炼 T1 简报：第 ${start}~${end} 章...`
+                    )
                     await invoke('generate_tiered_summary', {
                         projectPath,
                         volume: volTitle,
@@ -173,22 +232,26 @@ export default function Summaries() {
                         proxyUrl: llmProxyUrl,
                         maxTokens: normalizeMaxTokens(llmMaxTokens)
                     })
+                    t1Regenerated = true
+                    regeneratedCount += 1
                     // 重新加载并更新局部数据缓存
-                    const updated = await invoke<TieredSummary[]>('list_summaries', { projectPath })
-                    currentSummaries = updated
-                    setSummaries(updated)
+                    await reloadSummaries()
                 }
             }
 
-            // Step 2: 聚合 T2 (如果满足条件且缺失)
+            // Step 2: 聚合 T2。子摘要变化会影响父级摘要，所以 T1 重算后也需要刷新 T2。
             const t1Ids = currentSummaries
                 .filter(s => s.volume === volTitle && s.tier === 1)
+                .sort((a, b) => a.start_chapter - b.start_chapter)
                 .map(s => s.id)
 
             if (t1Ids.length >= 2) { // 降低门槛：只要有两组 T1 (即10章) 就生成 T2
                 const t2Exists = currentSummaries.find(s => s.volume === volTitle && s.tier === 2)
-                if (!t2Exists) {
-                    setGenProgress('所有一级简报已就绪，正在递归生成 Tier 2 卷期提纲...')
+                if (!t2Exists || isDirtySummary(t2Exists) || t1Regenerated) {
+                    setGenProgress(t2Exists
+                        ? '一级简报已变化，正在刷新 Tier 2 卷期提纲...'
+                        : '所有一级简报已就绪，正在递归生成 Tier 2 卷期提纲...'
+                    )
                     await invoke('generate_tiered_summary', {
                         projectPath,
                         volume: volTitle,
@@ -203,21 +266,25 @@ export default function Summaries() {
                         proxyUrl: llmProxyUrl,
                         maxTokens: normalizeMaxTokens(llmMaxTokens)
                     })
-                    const updated = await invoke<TieredSummary[]>('list_summaries', { projectPath })
-                    currentSummaries = updated
-                    setSummaries(updated)
+                    t2Regenerated = true
+                    regeneratedCount += 1
+                    await reloadSummaries()
                 }
             }
 
             // Step 3: 聚合 T3
             const t2Ids = currentSummaries
                 .filter(s => s.volume === volTitle && s.tier === 2)
+                .sort((a, b) => a.start_chapter - b.start_chapter)
                 .map(s => s.id)
 
             if (t2Ids.length > 0) {
                 const t3Exists = currentSummaries.find(s => s.volume === volTitle && s.tier === 3)
-                if (!t3Exists) {
-                    setGenProgress('正在铸就终极卷宗 (Tier 3)...')
+                if (!t3Exists || isDirtySummary(t3Exists) || t2Regenerated) {
+                    setGenProgress(t3Exists
+                        ? '卷期提纲已变化，正在刷新终极卷宗 (Tier 3)...'
+                        : '正在铸就终极卷宗 (Tier 3)...'
+                    )
                     await invoke('generate_tiered_summary', {
                         projectPath,
                         volume: volTitle,
@@ -232,13 +299,12 @@ export default function Summaries() {
                         proxyUrl: llmProxyUrl,
                         maxTokens: normalizeMaxTokens(llmMaxTokens)
                     })
-                    const updated = await invoke<TieredSummary[]>('list_summaries', { projectPath })
-                    currentSummaries = updated
-                    setSummaries(updated)
+                    regeneratedCount += 1
+                    await reloadSummaries()
                 }
             }
 
-            setGenProgress('编排任务已圆满完成！')
+            setGenProgress(regeneratedCount > 0 ? `编排任务已完成，更新 ${regeneratedCount} 个摘要节点。` : '摘要链已是最新状态。')
             setTimeout(() => setIsGenerating(false), 2000)
 
         } catch (err: any) {
@@ -294,21 +360,42 @@ export default function Summaries() {
                     </div>
 
                     <div className={cn("flex-1 min-h-0 overflow-y-auto custom-scrollbar", isMobile ? "p-3" : "p-4")}>
-                        {outline.map(vol => (
-                            <div key={vol.id} className="mb-6">
-                                <button
-                                    onClick={() => toggleVolume(vol.id)}
-                                    className="w-full flex items-center group py-2 px-1 hover:bg-primary/5 rounded-lg transition-colors mb-2"
-                                >
-                                    {expandedVolumes.includes(vol.id) ? <ChevronDown className="w-4 h-4 mr-2 text-primary" /> : <ChevronRight className="w-4 h-4 mr-2" />}
-                                    <span className="font-bold text-sm truncate">{vol.title}</span>
-                                    <div className="ml-auto opacity-0 group-hover:opacity-100 transition-opacity">
-                                        <Zap
-                                            onClick={(e) => { e.stopPropagation(); handleAutoOrchestrate(vol.title); }}
-                                            className="w-4 h-4 text-amber-500 hover:scale-125 transition-transform cursor-pointer"
-                                        />
+                        {outline.map(vol => {
+                            const volStatus = summaryStatus[vol.id]
+                            const dirtyCount = volStatus?.dirtyCount || 0
+                            return (
+                                <div key={vol.id} className="mb-6">
+                                    <div className="w-full flex items-center group py-2 px-1 hover:bg-primary/5 rounded-lg transition-colors mb-2">
+                                        <button
+                                            type="button"
+                                            onClick={() => toggleVolume(vol.id)}
+                                            className="flex min-w-0 flex-1 items-center text-left"
+                                        >
+                                            {expandedVolumes.includes(vol.id) ? <ChevronDown className="w-4 h-4 mr-2 text-primary shrink-0" /> : <ChevronRight className="w-4 h-4 mr-2 shrink-0" />}
+                                            <span className="font-bold text-sm truncate">{vol.title}</span>
+                                        </button>
+                                        {dirtyCount > 0 && (
+                                            <span className="ml-2 rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[10px] font-bold text-amber-600">
+                                                过期 {dirtyCount}
+                                            </span>
+                                        )}
+                                        <button
+                                            type="button"
+                                            onClick={() => handleAutoOrchestrate(vol.title)}
+                                            disabled={isGenerating}
+                                            className={cn(
+                                                "ml-2 flex shrink-0 items-center gap-1 rounded-full px-2 py-1 text-[10px] font-bold transition-all",
+                                                dirtyCount > 0
+                                                    ? "bg-amber-500/10 text-amber-600 hover:bg-amber-500/20"
+                                                    : "text-muted-foreground opacity-100 hover:bg-primary/10 hover:text-primary md:opacity-0 md:group-hover:opacity-100",
+                                                isGenerating && "cursor-wait opacity-60"
+                                            )}
+                                            title={dirtyCount > 0 ? '重算过期摘要链' : '自动补全摘要链'}
+                                        >
+                                            {isGenerating ? <Loader2 className="w-3 h-3 animate-spin" /> : <Zap className="w-3 h-3" />}
+                                            <span>{dirtyCount > 0 ? '重算' : '编排'}</span>
+                                        </button>
                                     </div>
-                                </button>
 
                                 <AnimatePresence>
                                     {expandedVolumes.includes(vol.id) && (
@@ -321,7 +408,7 @@ export default function Summaries() {
                                             {/* Tier 3 node */}
                                             <SummaryNode
                                                 tier={3}
-                                                active={summaryStatus[vol.id]?.t3}
+                                                slot={volStatus?.t3}
                                                 onClick={() => {
                                                     const s = summaries.find(s => s.volume === vol.title && s.tier === 3)
                                                     if (s) setSelectedSummary(s)
@@ -331,7 +418,7 @@ export default function Summaries() {
                                             {/* Tier 2 node */}
                                             <SummaryNode
                                                 tier={2}
-                                                active={summaryStatus[vol.id]?.t2}
+                                                slot={volStatus?.t2}
                                                 onClick={() => {
                                                     const s = summaries.find(s => s.volume === vol.title && s.tier === 2)
                                                     if (s) setSelectedSummary(s)
@@ -342,26 +429,28 @@ export default function Summaries() {
                                             <div className="pt-2">
                                                 <div className="text-[10px] font-bold text-muted-foreground/60 mb-2 mt-1">TIER 1 碎片</div>
                                                 <div className="grid grid-cols-5 gap-2">
-                                                    {summaryStatus[vol.id]?.t1.map((active, idx) => (
+                                                    {volStatus?.t1.map((slot, idx) => (
                                                         <button
                                                             key={idx}
                                                             onClick={() => {
-                                                                const s = summaries.find(s =>
+                                                                const s = slot.summary || summaries.find(s =>
                                                                     s.volume === vol.title &&
                                                                     s.tier === 1 &&
                                                                     s.start_chapter === (idx * 5 + 1)
                                                                 )
                                                                 if (s) setSelectedSummary(s)
                                                             }}
+                                                            disabled={!slot.exists}
                                                             className={cn(
                                                                 "w-full aspect-square rounded-md flex items-center justify-center transition-all border",
-                                                                active
-                                                                    ? "bg-primary/20 border-primary/30 text-primary shadow-sm shadow-primary/10"
-                                                                    : "bg-muted/30 border-border/50 text-muted-foreground/30 hover:bg-muted/50"
+                                                                slot.exists && !slot.dirty && "bg-primary/20 border-primary/30 text-primary shadow-sm shadow-primary/10",
+                                                                slot.exists && slot.dirty && slot.summary?.status === 'stale' && "bg-red-500/10 border-red-500/30 text-red-600 shadow-sm shadow-red-500/10",
+                                                                slot.exists && slot.dirty && slot.summary?.status === 'missing_source' && "bg-amber-500/10 border-amber-500/30 text-amber-600 shadow-sm shadow-amber-500/10",
+                                                                !slot.exists && "bg-muted/30 border-border/50 text-muted-foreground/30 hover:bg-muted/50"
                                                             )}
                                                             title={`第 ${idx * 5 + 1} ~ ${Math.min((idx + 1) * 5, (vol.children?.length || 0))} 章`}
                                                         >
-                                                            {active ? <CheckCircle2 className="w-3.5 h-3.5" /> : idx + 1}
+                                                            {slot.exists ? <CheckCircle2 className="w-3.5 h-3.5" /> : idx + 1}
                                                         </button>
                                                     ))}
                                                 </div>
@@ -369,8 +458,9 @@ export default function Summaries() {
                                         </motion.div>
                                     )}
                                 </AnimatePresence>
-                            </div>
-                        ))}
+                                </div>
+                            )
+                        })}
                     </div>
 
                     <div className={cn("bg-muted/10 border-t border-border/50", isMobile ? "p-3" : "p-4")}>
@@ -500,10 +590,13 @@ export default function Summaries() {
     )
 }
 
-function SummaryNode({ tier, active, onClick }: { tier: number, active: boolean, onClick: () => void }) {
+function SummaryNode({ tier, slot, onClick }: { tier: number, slot?: SummarySlot, onClick: () => void }) {
     const labels = [null, '碎片简报', '卷期提纲', '终极卷宗']
     const icons = [null, ScrollText, Layers, FileText]
     const Icon = icons[tier]!
+    const active = Boolean(slot?.exists)
+    const dirty = Boolean(slot?.dirty)
+    const missingSource = slot?.summary?.status === 'missing_source'
 
     return (
         <button
@@ -511,14 +604,18 @@ function SummaryNode({ tier, active, onClick }: { tier: number, active: boolean,
             disabled={!active}
             className={cn(
                 "w-full flex items-center gap-3 p-3 rounded-xl border transition-all relative overflow-hidden group",
-                active
-                    ? "bg-muted/30 border-border/50 hover:border-primary/50 hover:shadow-lg"
-                    : "opacity-40 grayscale cursor-not-allowed border-dashed border-border"
+                active && !dirty && "bg-muted/30 border-border/50 hover:border-primary/50 hover:shadow-lg",
+                active && dirty && missingSource && "bg-amber-500/10 border-amber-500/25 hover:border-amber-500/50",
+                active && dirty && !missingSource && "bg-red-500/10 border-red-500/25 hover:border-red-500/50",
+                !active && "opacity-40 grayscale cursor-not-allowed border-dashed border-border"
             )}
         >
             <div className={cn(
                 "p-2 rounded-lg transition-colors",
-                active ? "bg-primary/10 text-primary" : "bg-muted text-muted-foreground"
+                active && !dirty && "bg-primary/10 text-primary",
+                active && dirty && missingSource && "bg-amber-500/10 text-amber-600",
+                active && dirty && !missingSource && "bg-red-500/10 text-red-600",
+                !active && "bg-muted text-muted-foreground"
             )}>
                 <Icon className="w-4 h-4" />
             </div>
@@ -526,7 +623,15 @@ function SummaryNode({ tier, active, onClick }: { tier: number, active: boolean,
                 <div className="text-[10px] uppercase font-bold tracking-tighter opacity-50">Tier {tier}</div>
                 <div className="text-xs font-bold truncate">{labels[tier]}</div>
             </div>
-            {active && <CheckCircle2 className="w-4 h-4 text-primary shrink-0 opacity-50 group-hover:opacity-100 transition-opacity" />}
+            {active && dirty && (
+                <span className={cn(
+                    "shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold",
+                    missingSource ? "bg-amber-500/10 text-amber-600" : "bg-red-500/10 text-red-600"
+                )}>
+                    {missingSource ? '缺源' : '过期'}
+                </span>
+            )}
+            {active && !dirty && <CheckCircle2 className="w-4 h-4 text-primary shrink-0 opacity-50 group-hover:opacity-100 transition-opacity" />}
         </button>
     )
 }

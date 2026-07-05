@@ -66,9 +66,11 @@
 - Public update channel is implemented: CNB tag builds sync the app version from `vX.Y.Z`, publish Android/Linux artifacts into `acmecloud/software/zhimeng`, generate stable/latest manifests, and the app checks updates on startup and from About with platform-aware installer selection.
 - Tiered storyline summaries now carry source refs, source hash, freshness status, stale reason, and updated time; generation upserts by volume/tier/range, and ContextPackV2 excludes stale/missing summaries while preferring fresh summaries near the current chapter.
 - Tiered summary maintenance now runs on chapter save: saving a chapter refreshes summary freshness without model calls, and stale child summaries propagate to parent T2/T3 summaries through child status-aware fingerprints.
+- Summary page now surfaces stale/missing T1/T2/T3 arc summaries, shows per-volume dirty counts, and can one-click regenerate affected summary chains using the existing upsert generation path.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added targeted Summary page dirty-summary regeneration: stale/missing T1/T2/T3 nodes are visible in the tier tree, per-volume badges show affected counts, and auto-orchestration refreshes dirty child summaries before regenerating parent T2/T3 summaries.
 - Added automatic tiered-summary maintenance on chapter save: the backend refreshes summary freshness after successful chapter writes, T2/T3 source hashes include child summary status, and freshness refresh iterates so stale T1 summaries propagate upward immediately.
 - Hardened stage/arc summary governance: T1 summaries fingerprint their source chapter files, T2/T3 summaries fingerprint child summaries, list/context reads refresh stale state, duplicate same-range summaries are replaced, and the Summary page shows freshness status.
 - Fixed LLM provider-channel settings isolation: OpenAI, DeepSeek, and custom endpoints now keep independent endpoint/key/model values, legacy single-provider settings migrate into the active channel, and persisted provider configs deep-merge with defaults.
@@ -140,9 +142,11 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Add targeted regeneration controls for dirty arc summaries: show affected stale T1/T2/T3 groups and allow one-click regenerate impacted summaries after quality review passes.
+- Upgrade arc summaries toward a structured schema: separate plot progress, character-state changes, unresolved hooks, style/tonal continuity, and parent-summary merge rules so ContextPackV2 can inject more precise long-form continuity.
 
 ## Verification Baseline
+- `npm run build` passed for Summary page dirty-regeneration controls with the existing large Vite chunk warning.
+- `git diff --check -- src/pages/Summaries.tsx docs/DEVELOPMENT_MEMORY.md` passed for Summary page dirty-regeneration controls with only Windows LF-to-CRLF warnings.
 - `rustfmt --edition 2021 src-tauri\src\commands\summaries.rs src-tauri\src\commands\agent.rs src-tauri\src\commands\chapter.rs` passed for automatic summary maintenance.
 - `cargo check --manifest-path src-tauri/Cargo.toml` passed for automatic summary maintenance.
 - `cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run` passed; directly running `summaries::tests::freshness_propagates_stale_child_to_parent_summary` still fails at process start on this Windows host with `STATUS_ENTRYPOINT_NOT_FOUND`.
