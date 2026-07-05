@@ -71,6 +71,14 @@ export interface QualityRuleConfig {
     shortOutputWarnChars: number
 }
 
+export interface LlmProviderConfig {
+    endpoint: string
+    apiKey: string
+    model: string
+}
+
+export type LlmProviderConfigMap = Partial<Record<LlmProvider, LlmProviderConfig>>
+
 export const DEFAULT_QUALITY_RULE_CONFIG: QualityRuleConfig = {
     aiFlavorCheckEnabled: true,
     aiFlavorTerms: '作为AI\n作为 ai\n语言模型\n我将根据\n以下是',
@@ -125,6 +133,8 @@ interface AppState {
     llmApiKey: string
     /** 默认使用的模型名称 */
     llmModel: string
+    /** 每个渠道独立保存的 endpoint/key/model，避免切换“其他”时覆盖官方渠道配置 */
+    llmProviderConfigs: LlmProviderConfigMap
     /** 是否为模型请求启用代理 */
     llmProxyEnabled: boolean
     /** 模型请求代理地址，支持 http/https/socks5 */
@@ -167,6 +177,7 @@ interface AppState {
     setLlmEndpoint: (endpoint: string) => void
     setLlmApiKey: (key: string) => void
     setLlmModel: (model: string) => void
+    setLlmProviderConfig: (provider: LlmProvider, config: LlmProviderConfig) => void
     setLlmProxyEnabled: (enabled: boolean) => void
     setLlmProxyUrl: (url: string) => void
     setLlmDebugEnabled: (enabled: boolean) => void
@@ -200,6 +211,11 @@ export const useAppStore = create<AppState>()(
             llmEndpoint: 'https://api.openai.com/v1',
             llmApiKey: '',
             llmModel: '',
+            llmProviderConfigs: {
+                openai: { endpoint: 'https://api.openai.com/v1', apiKey: '', model: '' },
+                deepseek: { endpoint: 'https://api.deepseek.com', apiKey: '', model: 'deepseek-v4-flash' },
+                custom: { endpoint: '', apiKey: '', model: '' },
+            },
             llmProxyEnabled: false,
             llmProxyUrl: 'socks5://127.0.0.1:10808',
             llmDebugEnabled: false,
@@ -226,6 +242,15 @@ export const useAppStore = create<AppState>()(
             setLlmEndpoint: (endpoint) => set({ llmEndpoint: endpoint }),
             setLlmApiKey: (key) => set({ llmApiKey: key }),
             setLlmModel: (model) => set({ llmModel: model }),
+            setLlmProviderConfig: (provider, config) => set((state) => ({
+                llmProviderConfigs: {
+                    ...state.llmProviderConfigs,
+                    [provider]: {
+                        ...state.llmProviderConfigs[provider],
+                        ...config,
+                    },
+                },
+            })),
             setLlmProxyEnabled: (enabled) => set({ llmProxyEnabled: enabled }),
             setLlmProxyUrl: (url) => set({ llmProxyUrl: url }),
             setLlmDebugEnabled: (enabled) => set({ llmDebugEnabled: enabled }),
@@ -264,6 +289,7 @@ export const useAppStore = create<AppState>()(
                 llmEndpoint: state.llmEndpoint,
                 llmApiKey: state.llmApiKey,
                 llmModel: state.llmModel,
+                llmProviderConfigs: state.llmProviderConfigs,
                 llmProxyEnabled: state.llmProxyEnabled,
                 llmProxyUrl: state.llmProxyUrl,
                 llmDebugEnabled: state.llmDebugEnabled,
@@ -279,6 +305,23 @@ export const useAppStore = create<AppState>()(
                 recentProjects: state.recentProjects,
                 activeSkillIds: state.activeSkillIds,
             }),
+            merge: (persistedState, currentState) => {
+                const persisted = (persistedState ?? {}) as Partial<AppState>;
+                return {
+                    ...currentState,
+                    ...persisted,
+                    llmProviderConfigs: {
+                        ...currentState.llmProviderConfigs,
+                        ...(persisted.llmProviderConfigs ?? {}),
+                    },
+                    llmMaxTokens: normalizeMaxTokens(persisted.llmMaxTokens ?? currentState.llmMaxTokens),
+                    qualityRuleConfig: {
+                        ...DEFAULT_QUALITY_RULE_CONFIG,
+                        ...currentState.qualityRuleConfig,
+                        ...(persisted.qualityRuleConfig ?? {}),
+                    },
+                };
+            },
         }
     )
 )

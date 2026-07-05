@@ -19,6 +19,7 @@
 - Model max output tokens are configurable in Settings, defaulting to 32000, and are shared by chat, initialization, writing, summaries, knowledge extraction, and skill analysis calls.
 - Model debug mode is implemented for common LLM request paths, with in-memory frontend logs and backend request/response/error/stream-complete events that omit API keys and include stream finish reasons.
 - Provider tool compatibility now uses a conservative capability matrix for OpenAI, DeepSeek, Qwen, MiniMax, Kimi, xAI/Grok, and generic OpenAI-compatible endpoints.
+- Settings now stores Endpoint/API Key/model separately for each LLM provider channel, while proxy, debug, long-context, maxTokens, and quality rules remain global shared preferences.
 - P6 knowledge identity normalization is implemented: character entries persist `aliases`/`canonical_key`, upserts can merge by unique alias, relationship entries persist `relationship_key` by participant pair/direction, and knowledge-base cards show aliases.
 - P6 plot/timeline governance is implemented: plot threads normalize to a six-state state machine with clue/status history, and timeline events carry `event_order`, `story_time`, `chapter_order`, and stable sort keys.
 - P6 character identity conflict handling is implemented: same-name/alias character collisions are marked `conflicted` for review instead of being auto-merged by normalized name.
@@ -66,6 +67,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Fixed LLM provider-channel settings isolation: OpenAI, DeepSeek, and custom endpoints now keep independent endpoint/key/model values, legacy single-provider settings migrate into the active channel, and persisted provider configs deep-merge with defaults.
 - Fixed AI-review/local-quality synchronization for memory gating: a current passing AI review now clears semantic local warnings such as required-beat keyword misses and opening-bridge keyword misses, and save uses the synchronized quality report before deciding whether long-term memory work may continue.
 - Clarified writing quality states and editor scrolling: stale AI review cards now show an expired neutral state with guidance to rerun AI review, local deterministic warnings remain visible, and the chapter editor prevents boundary overscroll from moving the surrounding page.
 - Disabled active CNB Windows release entries after CNB reported no global `cnb:os:windows` runner; Android/Linux tag releases remain automatic, Windows scripts stay as dormant self-hosted-runner templates, and the update UI still avoids "recommended package" wording.
@@ -134,9 +136,11 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Test the Write page on desktop and Android: stale AI review should no longer appear green, and scrolling at the top/bottom of long chapter text should not drag the whole page.
+- Manually test Settings on desktop/mobile: enter different OpenAI, DeepSeek, and custom endpoint/key/model values, switch channels repeatedly, and confirm each channel restores its own config.
 
 ## Verification Baseline
+- `npm run build` passed for LLM provider-channel settings isolation with the existing large Vite chunk warning.
+- `git diff --check -- src/store/index.ts src/pages/Settings.tsx` passed for provider settings isolation with only Windows LF-to-CRLF warnings.
 - `npm run build` passed for AI-review/local-quality synchronization with the existing large Vite chunk warning.
 - `npm run build` passed for stale AI review UI and editor boundary-scroll handling with the existing large Vite chunk warning.
 - `npm run build` passed for CNB release-entry and update-reminder wording changes with the existing large Vite chunk warning.

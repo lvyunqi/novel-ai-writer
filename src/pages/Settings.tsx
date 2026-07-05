@@ -1,10 +1,55 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { fetchModels } from '../lib/api';
 import { RefreshCw, Moon, Sun, CheckCircle2, Eye, EyeOff, Wifi, WifiOff, Loader2, Bug, Trash2, Copy, Maximize2, ShieldCheck } from 'lucide-react';
-import { useAppStore } from '../store';
+import { useAppStore, type LlmProviderConfig, type LlmProviderConfigMap } from '../store';
 import { cn } from '../lib/utils';
 import { showToast } from '../components/ui/ToastContainer';
 import { getLongContextModel, getProviderPreset, LLM_PROVIDER_PRESETS, LLM_MAX_TOKENS_MIN, normalizeMaxTokens, prefersLongContextModel, type LlmProvider } from '../lib/llmProviders';
+
+const getDefaultProviderConfig = (provider: LlmProvider): LlmProviderConfig => {
+    const preset = getProviderPreset(provider);
+    return {
+        endpoint: preset.endpoint,
+        apiKey: '',
+        model: preset.defaultModel,
+    };
+};
+
+const normalizeProviderConfig = (provider: LlmProvider, config?: Partial<LlmProviderConfig> | null): LlmProviderConfig => {
+    const defaults = getDefaultProviderConfig(provider);
+    return {
+        endpoint: config?.endpoint?.trim() ? config.endpoint : defaults.endpoint,
+        apiKey: config?.apiKey ?? defaults.apiKey,
+        model: config?.model?.trim() ? config.model : defaults.model,
+    };
+};
+
+const hasMeaningfulProviderConfig = (provider: LlmProvider, config?: Partial<LlmProviderConfig> | null): boolean => {
+    if (!config) return false;
+    const defaults = getDefaultProviderConfig(provider);
+    return Boolean(
+        config.apiKey?.trim()
+        || (config.endpoint?.trim() && config.endpoint.trim() !== defaults.endpoint)
+        || (config.model?.trim() && config.model.trim() !== defaults.model)
+    );
+};
+
+const resolveProviderConfig = (
+    provider: LlmProvider,
+    configs: LlmProviderConfigMap | undefined,
+    activeProvider: LlmProvider,
+    legacyActiveConfig: LlmProviderConfig,
+): LlmProviderConfig => {
+    const storedConfig = configs?.[provider];
+    if (
+        provider === activeProvider
+        && hasMeaningfulProviderConfig(provider, legacyActiveConfig)
+        && !hasMeaningfulProviderConfig(provider, storedConfig)
+    ) {
+        return normalizeProviderConfig(provider, legacyActiveConfig);
+    }
+    return normalizeProviderConfig(provider, storedConfig);
+};
 
 /**
  * 设置与偏好页面
@@ -18,6 +63,7 @@ export function Settings() {
         llmEndpoint, setLlmEndpoint,
         llmApiKey, setLlmApiKey,
         llmModel, setLlmModel,
+        llmProviderConfigs, setLlmProviderConfig,
         llmProxyEnabled, setLlmProxyEnabled,
         llmProxyUrl, setLlmProxyUrl,
         llmDebugEnabled, setLlmDebugEnabled,
@@ -29,9 +75,15 @@ export function Settings() {
 
     // 本地编辑态
     const [provider, setProvider] = useState<LlmProvider>(llmProvider);
-    const [endpoint, setEndpoint] = useState(llmEndpoint);
-    const [apiKey, setApiKey] = useState(llmApiKey);
-    const [selectedModel, setSelectedModel] = useState(llmModel);
+    const initialProviderConfig = resolveProviderConfig(
+        llmProvider,
+        llmProviderConfigs,
+        llmProvider,
+        { endpoint: llmEndpoint, apiKey: llmApiKey, model: llmModel },
+    );
+    const [endpoint, setEndpoint] = useState(initialProviderConfig.endpoint);
+    const [apiKey, setApiKey] = useState(initialProviderConfig.apiKey);
+    const [selectedModel, setSelectedModel] = useState(initialProviderConfig.model);
     const [proxyEnabled, setProxyEnabled] = useState(llmProxyEnabled);
     const [proxyUrl, setProxyUrl] = useState(llmProxyUrl);
     const [debugEnabled, setDebugEnabled] = useState(llmDebugEnabled);
@@ -58,10 +110,16 @@ export function Settings() {
 
     // 当 store 变化时同步
     useEffect(() => {
+        const activeConfig = resolveProviderConfig(
+            llmProvider,
+            llmProviderConfigs,
+            llmProvider,
+            { endpoint: llmEndpoint, apiKey: llmApiKey, model: llmModel },
+        );
         setProvider(llmProvider);
-        setEndpoint(llmEndpoint);
-        setApiKey(llmApiKey);
-        setSelectedModel(llmModel);
+        setEndpoint(activeConfig.endpoint);
+        setApiKey(activeConfig.apiKey);
+        setSelectedModel(activeConfig.model);
         setProxyEnabled(llmProxyEnabled);
         setProxyUrl(llmProxyUrl);
         setDebugEnabled(llmDebugEnabled);
@@ -75,7 +133,7 @@ export function Settings() {
         setMinTargetRatio(String(Math.round(qualityRuleConfig.minTargetRatio * 100)));
         setShortOutputBlockChars(String(qualityRuleConfig.shortOutputBlockChars));
         setShortOutputWarnChars(String(qualityRuleConfig.shortOutputWarnChars));
-    }, [llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, qualityRuleConfig]);
+    }, [llmProvider, llmEndpoint, llmApiKey, llmModel, llmProviderConfigs, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, qualityRuleConfig]);
 
     // 自动保存：每次本地编辑态变化后 1.5 秒自动同步到 store
     const scheduleAutoSave = useCallback(() => {
@@ -85,6 +143,7 @@ export function Settings() {
             setLlmEndpoint(endpoint);
             setLlmApiKey(apiKey);
             setLlmModel(selectedModel);
+            setLlmProviderConfig(provider, { endpoint, apiKey, model: selectedModel });
             setLlmProxyEnabled(proxyEnabled);
             setLlmProxyUrl(proxyUrl);
             setLlmDebugEnabled(debugEnabled);
@@ -103,7 +162,7 @@ export function Settings() {
             setAutoSaved(true);
             setTimeout(() => setAutoSaved(false), 2500);
         }, 1500);
-    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, maxTokens, aiFlavorCheckEnabled, aiFlavorTerms, forbiddenTerms, blockedRuleCodes, warningRuleCodes, minTargetRatio, shortOutputBlockChars, shortOutputWarnChars, setLlmProvider, setLlmEndpoint, setLlmApiKey, setLlmModel, setLlmProxyEnabled, setLlmProxyUrl, setLlmDebugEnabled, setLlmLongContextEnabled, setLlmMaxTokens, setQualityRuleConfig]);
+    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, maxTokens, aiFlavorCheckEnabled, aiFlavorTerms, forbiddenTerms, blockedRuleCodes, warningRuleCodes, minTargetRatio, shortOutputBlockChars, shortOutputWarnChars, setLlmProvider, setLlmEndpoint, setLlmApiKey, setLlmModel, setLlmProviderConfig, setLlmProxyEnabled, setLlmProxyUrl, setLlmDebugEnabled, setLlmLongContextEnabled, setLlmMaxTokens, setQualityRuleConfig]);
 
     useEffect(() => {
         scheduleAutoSave();
@@ -111,15 +170,36 @@ export function Settings() {
     }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, maxTokens, aiFlavorCheckEnabled, aiFlavorTerms, forbiddenTerms, blockedRuleCodes, warningRuleCodes, minTargetRatio, shortOutputBlockChars, shortOutputWarnChars, scheduleAutoSave]);
 
     const handleProviderChange = (nextProvider: LlmProvider) => {
-        const preset = getProviderPreset(nextProvider);
-        setProvider(nextProvider);
-        setModels([]);
-        if (nextProvider !== 'custom') {
-            setEndpoint(preset.endpoint);
-            if (!selectedModel || provider !== nextProvider) {
-                setSelectedModel(preset.defaultModel);
-            }
+        if (nextProvider === provider) return;
+        if (autoSaveRef.current) {
+            clearTimeout(autoSaveRef.current);
+            autoSaveRef.current = null;
         }
+
+        const currentConfig = { endpoint, apiKey, model: selectedModel };
+        const nextConfigs = {
+            ...(llmProviderConfigs ?? {}),
+            [provider]: currentConfig,
+        };
+        const nextConfig = resolveProviderConfig(
+            nextProvider,
+            nextConfigs,
+            llmProvider,
+            { endpoint: llmEndpoint, apiKey: llmApiKey, model: llmModel },
+        );
+
+        setLlmProviderConfig(provider, currentConfig);
+        setLlmProviderConfig(nextProvider, nextConfig);
+        setLlmProvider(nextProvider);
+        setLlmEndpoint(nextConfig.endpoint);
+        setLlmApiKey(nextConfig.apiKey);
+        setLlmModel(nextConfig.model);
+        setProvider(nextProvider);
+        setEndpoint(nextConfig.endpoint);
+        setApiKey(nextConfig.apiKey);
+        setSelectedModel(nextConfig.model);
+        setModels([]);
+        setTestStatus('idle');
     };
 
     const themes = [
@@ -230,6 +310,9 @@ export function Settings() {
                                 </button>
                             ))}
                         </div>
+                        <p className="text-xs text-muted-foreground leading-relaxed">
+                            Endpoint、API Key 和模型按供应商单独保存；代理、调试、长上下文、最大 Tokens 与质检规则仍为全局共享。
+                        </p>
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
