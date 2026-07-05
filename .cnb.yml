@@ -143,8 +143,6 @@ $:
       <<: *android-tag-release
     - name: Linux desktop tag release
       <<: *linux-desktop-tag-release
-    - name: Windows desktop tag release
-      <<: *windows-desktop-tag-release
 
 main:
   push:
@@ -210,9 +208,6 @@ manual:
   linux-desktop-release:
     - name: Manual Linux desktop release
       <<: *linux-desktop-release
-  windows-desktop-release:
-    - name: Manual Windows desktop release
-      <<: *windows-desktop-release
 
 "**":
   web_trigger_android_release:
@@ -221,6 +216,3 @@ manual:
   web_trigger_linux_desktop_release:
     - name: Linux desktop release
       <<: *linux-desktop-release
-  web_trigger_windows_desktop_release:
-    - name: Windows desktop release
-      <<: *windows-desktop-release

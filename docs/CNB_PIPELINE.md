@@ -5,23 +5,22 @@
 ## 已配置入口
 
 - `main.push`：只执行 `npm run build` 和 `cargo check`，用于日常提交验证。
-- `tag_push`：推送 `vX.Y.Z` 等 tag 到 CNB 时自动构建 Android arm64 APK/AAB、Linux 桌面 deb/rpm/AppImage、Windows 桌面 exe/msi，创建同名 CNB Release 并上传附件。
+- `tag_push`：推送 `vX.Y.Z` 等 tag 到 CNB 时自动构建 Android arm64 APK/AAB 和 Linux 桌面 deb/rpm/AppImage，创建同名 CNB Release 并上传附件。
 - `web_trigger_android_release`：在 CNB 分支详情页点击“构建 Android 发布包”，默认构建 `aarch64` / `arm64-v8a` APK/AAB、创建 CNB Release 并上传附件。默认 Release 标签为 `android-latest`，每次覆盖更新；也可以在按钮里手动输入其他 CNB Release 标签。
 - `web_trigger_linux_desktop_release`：在 CNB 分支详情页点击“构建 Linux 桌面发布包”，构建 deb/rpm/AppImage、创建 CNB Release 并上传附件。默认 Release 标签为 `linux-latest`。
-- `web_trigger_windows_desktop_release`：在 CNB 分支详情页点击“构建 Windows 桌面发布包”，构建 exe/msi、创建 CNB Release 并上传附件。默认 Release 标签为 `windows-latest`。
 
-CNB 默认是 Linux Docker 构建环境；Windows 构建依赖 `cnb:os:windows` Runner。若没有可调度的 Windows Runner，tag 发布里的 Windows job 会排队或失败，但 Android/Linux 不受影响。macOS、iOS 仍需要后续接入 CNB Mac Runner 后再补齐，不能由 Linux Docker 原生生成可信的 `.dmg/.ipa`。
+CNB 默认是 Linux Docker 构建环境；当前官方全局节点没有 `cnb:os:windows` Runner。仓库保留了 `.cnb/scripts/build-windows-desktop.ps1` 和 Windows job 模板，但不会挂到 tag/manual/web 入口，避免发布时在 prepare 阶段报 `No runner for namespace: global tags: cnb:os:windows`。后续接入自托管 Windows Runner 后，再恢复 Windows 入口。macOS、iOS 仍需要后续接入 CNB Mac Runner 后再补齐，不能由 Linux Docker 原生生成可信的 `.dmg/.ipa`。
 
 ## Tag 发布
 
-后续需要自动发布 Android + Linux + Windows 桌面包时，推送 tag 到 CNB：
+后续需要自动发布 Android + Linux 桌面包时，推送 tag 到 CNB：
 
 ```bash
 git tag v0.3.0
 git push cnb v0.3.0
 ```
 
-CNB 会使用 tag 名作为 Release 标签，例如 `v0.3.0`，并上传 Android arm64 APK/AAB、Linux deb/rpm/AppImage、Windows exe/msi。手动按钮仍使用 `android-latest` / `linux-latest` / `windows-latest`，用于不发版本号的日常安装测试。
+CNB 会使用 tag 名作为 Release 标签，例如 `v0.3.0`，并上传 Android arm64 APK/AAB 与 Linux deb/rpm/AppImage。手动按钮仍使用 `android-latest` / `linux-latest`，用于不发版本号的日常安装测试。
 
 ## Android 签名密钥
 
@@ -81,9 +80,9 @@ Linux 桌面发布按钮会生成：
 
 Linux 构建使用 `.cnb/desktop-linux.Dockerfile`，安装 WebKitGTK、AppIndicator、librsvg、patchelf、rpm、fakeroot、libfuse2 等 Tauri Linux 打包依赖，并通过 `.cnb/scripts/build-linux-desktop.sh` 收集 release 附件。
 
-Windows 桌面发布按钮和 tag 发布会生成：
+Windows 桌面构建脚本预留给自托管 Windows Runner。恢复 Windows 入口后会生成：
 
 - `*.exe`：Windows NSIS 安装包。
 - `*.msi`：Windows MSI 安装包。
 
-Windows 构建使用 CNB Windows Runner，脚本为 `.cnb/scripts/build-windows-desktop.ps1`，会同步 tag 版本号、执行 `npm ci` 与 `npx tauri build --ci`，再收集 exe/msi 附件。
+Windows 构建使用自托管 CNB Windows Runner，脚本为 `.cnb/scripts/build-windows-desktop.ps1`，会同步 tag 版本号、执行 `npm ci` 与 `npx tauri build --ci`，再收集 exe/msi 附件。
