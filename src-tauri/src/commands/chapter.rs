@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 use super::common::GenericResult;
+use super::summaries::{read_summary_store, refresh_summary_store_freshness, write_summary_store};
 
 /// 章节信息条目
 #[derive(Serialize, Deserialize, Debug)]
@@ -115,11 +116,19 @@ pub async fn save_chapter(
     let chapter_path = chapter_dir.join(&filename);
 
     match std::fs::write(&chapter_path, &content) {
-        Ok(_) => Ok(GenericResult {
-            success: true,
-            data: Some("章节保存成功".to_string()),
-            error: None,
-        }),
+        Ok(_) => {
+            // 保存章节后只刷新摘要状态，不自动调用模型重写摘要，避免质检前污染长期记忆。
+            let mut summary_store = read_summary_store(&project_path);
+            if refresh_summary_store_freshness(&project_path, &mut summary_store) {
+                let _ = write_summary_store(&project_path, &summary_store);
+            }
+
+            Ok(GenericResult {
+                success: true,
+                data: Some("章节保存成功".to_string()),
+                error: None,
+            })
+        }
         Err(e) => Ok(GenericResult {
             success: false,
             data: None,

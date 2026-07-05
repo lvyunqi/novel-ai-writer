@@ -213,6 +213,8 @@ fn source_hash_from_children(store: &[TieredSummary], ids: &[String]) -> Option<
         source.push('\n');
         source.push_str(&summary.updated_at);
         source.push('\n');
+        source.push_str(&summary.status);
+        source.push('\n');
     }
     Some(stable_summary_hash(&source))
 }
@@ -256,9 +258,25 @@ fn compute_summary_source_hash(
 }
 
 pub fn refresh_summary_store_freshness(project_path: &str, store: &mut TieredSummaryStore) -> bool {
+    let mut changed = false;
+    // 下级摘要变 stale 后，上级摘要需要基于新的下级状态再计算一次。
+    for _ in 0..4 {
+        let pass_changed = refresh_summary_store_freshness_once(project_path, store);
+        changed |= pass_changed;
+        if !pass_changed {
+            break;
+        }
+    }
+
+    changed
+}
+
+fn refresh_summary_store_freshness_once(
+    project_path: &str,
+    store: &mut TieredSummaryStore,
+) -> bool {
     let snapshot = store.summaries.clone();
     let mut changed = false;
-
     for summary in &mut store.summaries {
         if summary.source_hash.is_empty()
             && summary.source_refs.is_empty()
@@ -430,6 +448,68 @@ mod tests {
         refresh_summary_store_freshness(dir.to_str().unwrap(), &mut store);
         assert_eq!(store.summaries[0].status, "stale");
         assert!(store.summaries[0].stale_reason.is_some());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn freshness_propagates_stale_child_to_parent_summary() {
+        let dir = temp_summary_project();
+        let volume_dir = dir.join("chapters").join("Volume_1");
+        fs::create_dir_all(&volume_dir).unwrap();
+        fs::write(volume_dir.join("001.md"), "# Chapter 1\nold content").unwrap();
+
+        let materials = collect_chapter_summary_sources(dir.to_str().unwrap(), "Volume_1", 1, 1)
+            .expect("source should be collected");
+        let t1 = TieredSummary {
+            id: "t1-1".to_string(),
+            volume: "Volume_1".to_string(),
+            tier: 1,
+            start_chapter: 1,
+            end_chapter: 1,
+            title: "T1".to_string(),
+            content: "old t1".to_string(),
+            created_at: "2026-07-06 12:00:00".to_string(),
+            sub_summary_ids: Vec::new(),
+            updated_at: "2026-07-06 12:00:00".to_string(),
+            source_refs: materials
+                .iter()
+                .map(|item| item.reference.clone())
+                .collect(),
+            source_hash: source_hash_from_materials(&materials),
+            status: "fresh".to_string(),
+            stale_reason: None,
+        };
+        let mut t2 = TieredSummary {
+            id: "t2-1".to_string(),
+            volume: "Volume_1".to_string(),
+            tier: 2,
+            start_chapter: 1,
+            end_chapter: 1,
+            title: "T2".to_string(),
+            content: "old t2".to_string(),
+            created_at: "2026-07-06 12:10:00".to_string(),
+            sub_summary_ids: vec!["t1-1".to_string()],
+            updated_at: "2026-07-06 12:10:00".to_string(),
+            source_refs: vec!["summary:t1-1".to_string()],
+            source_hash: String::new(),
+            status: "fresh".to_string(),
+            stale_reason: None,
+        };
+        t2.source_hash = source_hash_from_children(&[t1.clone(), t2.clone()], &t2.sub_summary_ids)
+            .expect("parent hash should be computed");
+
+        let mut store = TieredSummaryStore {
+            summaries: vec![t1, t2],
+        };
+        refresh_summary_store_freshness(dir.to_str().unwrap(), &mut store);
+        assert_eq!(store.summaries[0].status, "fresh");
+        assert_eq!(store.summaries[1].status, "fresh");
+
+        fs::write(volume_dir.join("001.md"), "# Chapter 1\nnew content").unwrap();
+        refresh_summary_store_freshness(dir.to_str().unwrap(), &mut store);
+        assert_eq!(store.summaries[0].status, "stale");
+        assert_eq!(store.summaries[1].status, "stale");
 
         let _ = fs::remove_dir_all(dir);
     }

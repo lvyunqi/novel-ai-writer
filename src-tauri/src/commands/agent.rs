@@ -19,8 +19,9 @@ use super::llm_shared::{
 };
 use super::skill::{get_writing_style_guide_internal, query_writing_skill_internal};
 use super::summaries::{
-    collect_chapter_summary_sources, read_summary_store, source_hash_from_materials,
-    stable_summary_hash, upsert_tiered_summary, write_summary_store, TieredSummary,
+    collect_chapter_summary_sources, read_summary_store, refresh_summary_store_freshness,
+    source_hash_from_materials, stable_summary_hash, upsert_tiered_summary, write_summary_store,
+    TieredSummary,
 };
 
 static CHAPTER_GENERATION_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -173,7 +174,10 @@ pub async fn generate_tiered_summary(
         }
         format!("{} 第{}~{}章 阶段简报", volume, start_chapter, end_chapter)
     } else {
-        let store = read_summary_store(&project_path);
+        let mut store = read_summary_store(&project_path);
+        if refresh_summary_store_freshness(&project_path, &mut store) {
+            let _ = write_summary_store(&project_path, &store);
+        }
         let mut child_hash_source = String::new();
         for id in &sub_summary_ids {
             if let Some(s) = store.summaries.iter().find(|x| x.id == *id) {
@@ -187,6 +191,8 @@ pub async fn generate_tiered_summary(
                 }
                 child_hash_source.push('\n');
                 child_hash_source.push_str(&s.updated_at);
+                child_hash_source.push('\n');
+                child_hash_source.push_str(&s.status);
                 child_hash_source.push('\n');
                 source_content.push_str(&format!(
                     "\n\n--- 子摘要 [{}] ---\n{}\n",
