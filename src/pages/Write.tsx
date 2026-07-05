@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, type TouchEvent, type WheelEvent } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, ArrowUp, ArrowDown, FileText, StopCircle, Brain, X, ShieldCheck, AlertTriangle, Copy, Bug, RotateCcw, ShieldAlert } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
@@ -264,6 +264,7 @@ export function Write() {
     const editorRef = useRef<HTMLTextAreaElement | null>(null);
     const editorScrollFrameRef = useRef<number | null>(null);
     const shouldFollowGenerationRef = useRef(true);
+    const editorTouchYRef = useRef<number | null>(null);
     const activeSkillIdsRef = useRef<string[]>(activeSkillIds);
 
     useEffect(() => {
@@ -300,6 +301,37 @@ export function Write() {
         const distanceToBottom = editor.scrollHeight - editor.scrollTop - editor.clientHeight;
         shouldFollowGenerationRef.current = distanceToBottom < 140;
     }, [isGenerating]);
+
+    // 正文滚动到顶/底时阻止事件继续传给页面，避免读文时带动整页滚动。
+    const shouldTrapEditorScrollBoundary = (editor: HTMLTextAreaElement, deltaY: number) => {
+        if (deltaY === 0 || editor.scrollHeight <= editor.clientHeight + 1) {
+            return false;
+        }
+        const atTop = editor.scrollTop <= 0;
+        const atBottom = editor.scrollTop + editor.clientHeight >= editor.scrollHeight - 1;
+        return (deltaY < 0 && atTop) || (deltaY > 0 && atBottom);
+    };
+
+    const handleEditorWheel = useCallback((event: WheelEvent<HTMLTextAreaElement>) => {
+        if (!shouldTrapEditorScrollBoundary(event.currentTarget, event.deltaY)) return;
+        event.preventDefault();
+        event.stopPropagation();
+    }, []);
+
+    const handleEditorTouchStart = useCallback((event: TouchEvent<HTMLTextAreaElement>) => {
+        editorTouchYRef.current = event.touches[0]?.clientY ?? null;
+    }, []);
+
+    const handleEditorTouchMove = useCallback((event: TouchEvent<HTMLTextAreaElement>) => {
+        const lastY = editorTouchYRef.current;
+        const currentY = event.touches[0]?.clientY;
+        if (lastY === null || currentY === undefined) return;
+        const deltaY = lastY - currentY;
+        editorTouchYRef.current = currentY;
+        if (!shouldTrapEditorScrollBoundary(event.currentTarget, deltaY)) return;
+        event.preventDefault();
+        event.stopPropagation();
+    }, []);
 
     const promoteActiveSkill = useCallback((skillId: string) => {
         const current = activeSkillIdsRef.current;
@@ -1580,12 +1612,15 @@ export function Write() {
         });
     };
 
+    const hasStaleAiQualityReport = Boolean(aiQualityReport && isAiQualityStale);
     const combinedQualityStatus = mergeQualityStatus(qualityReport?.status, aiQualityReport?.status, isAiQualityStale);
     const qualityHasActiveAiIssues = Boolean(aiQualityReport && !isAiQualityStale && (aiQualityReport.status !== 'pass' || aiQualityReport.issues.length > 0));
     const qualityStatusText = combinedQualityStatus === 'pass'
         ? '质检通过'
         : combinedQualityStatus === 'warning'
-            ? qualityHasActiveAiIssues ? '质检提醒 · AI复检' : '质检提醒'
+            ? qualityHasActiveAiIssues
+                ? '质检提醒 · AI复检'
+                : hasStaleAiQualityReport ? '质检提醒 · AI已过期' : '质检提醒'
             : combinedQualityStatus === 'blocked'
                 ? '质检阻断'
                 : '未质检';
@@ -1613,14 +1648,18 @@ export function Write() {
         : contextPreview?.opening_bridge?.available
             ? '未命中'
             : '无上章';
-    const aiQualityStatusText = aiQualityReport?.status === 'pass'
+    const aiQualityStatusText = isAiQualityStale && aiQualityReport
+        ? 'AI复检已过期'
+        : aiQualityReport?.status === 'pass'
         ? 'AI复检通过'
         : aiQualityReport?.status === 'warning'
             ? 'AI复检提醒'
             : aiQualityReport?.status === 'blocked'
                 ? 'AI复检阻断'
                 : '未复检';
-    const aiQualityStatusClass = aiQualityReport?.status === 'pass'
+    const aiQualityStatusClass = isAiQualityStale && aiQualityReport
+        ? 'text-muted-foreground bg-muted/30 border-border/50'
+        : aiQualityReport?.status === 'pass'
         ? 'text-green-500 bg-green-500/10 border-green-500/20'
         : aiQualityReport?.status === 'warning'
             ? 'text-amber-500 bg-amber-500/10 border-amber-500/20'
@@ -1791,6 +1830,9 @@ export function Write() {
                             value={content}
                             onChange={(e) => handleContentChange(e.target.value)}
                             onScroll={handleEditorScroll}
+                            onWheel={handleEditorWheel}
+                            onTouchStart={handleEditorTouchStart}
+                            onTouchMove={handleEditorTouchMove}
                             className={cn(
                                 "w-full h-full resize-none bg-transparent focus:outline-none leading-loose font-serif text-foreground/90 custom-scrollbar overscroll-contain touch-pan-y",
                                 isMobile ? "overflow-y-auto p-4 text-base" : "overflow-y-auto p-8 md:px-12 text-lg"
@@ -2299,6 +2341,11 @@ export function Write() {
                                                     没有发现空白、截断、复读或工程提示泄漏。
                                                 </p>
                                             )}
+                                            {hasStaleAiQualityReport && (
+                                                <p className="text-[11px] rounded-lg border border-border/60 bg-muted/30 p-2 text-muted-foreground">
+                                                    AI 复检基于旧正文，已不参与当前质检状态；请重新点击 AI复检，让模型复核当前正文。
+                                                </p>
+                                            )}
                                             {combinedQualityStatus && combinedQualityStatus !== 'pass' && (
                                                 <p className={`text-[11px] rounded-lg p-2 border ${combinedQualityStatus === 'blocked' ? 'text-red-500 bg-red-500/10 border-red-500/20' : 'text-amber-500 bg-amber-500/10 border-amber-500/20'}`}>
                                                     质检或 AI 复检仍有问题；不会阻止手动保存，但会阻止自动知识提取，避免污染长期记忆。
@@ -2351,6 +2398,11 @@ export function Write() {
                                                                 </div>
                                                                 <div className="text-xs font-bold">{aiQualityReport.score}/100</div>
                                                             </div>
+                                                            {isAiQualityStale && (
+                                                                <p className="text-[11px] leading-relaxed opacity-80">
+                                                                    正文已在本次 AI 复检后修改，此结果仅供参考；重新 AI复检后才会参与保存前判断。
+                                                                </p>
+                                                            )}
                                                             <p className="text-xs leading-relaxed text-foreground/80">{aiQualityReport.summary}</p>
                                                             {aiQualityReport.strengths.length > 0 && (
                                                                 <div className="space-y-1">
