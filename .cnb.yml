@@ -143,6 +143,8 @@ $:
       <<: *android-tag-release
     - name: Linux desktop tag release
       <<: *linux-desktop-tag-release
+    - name: Windows desktop tag release
+      <<: *windows-desktop-tag-release
 
 main:
   push:

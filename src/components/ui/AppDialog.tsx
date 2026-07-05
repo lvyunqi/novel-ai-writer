@@ -112,7 +112,7 @@ function DialogBody({ dialog }: { dialog: DialogRequest }) {
         </div>
         {artifact ? (
           <div className="rounded-xl border border-border/50 bg-background/70 p-3 text-sm text-muted-foreground">
-            <div className="font-medium text-foreground">推荐安装包</div>
+            <div className="font-medium text-foreground">已为当前系统匹配</div>
             <div className="mt-2 break-all">{artifact.filename}</div>
             <div className="mt-1">大小：{formatBytes(artifact.size_bytes)}</div>
             <div className="mt-1 break-all">SHA256：{artifact.sha256.slice(0, 24)}...</div>
@@ -120,7 +120,7 @@ function DialogBody({ dialog }: { dialog: DialogRequest }) {
           </div>
         ) : (
           <div className="rounded-xl border border-amber-500/25 bg-amber-500/10 p-3 text-sm text-amber-500">
-            当前平台暂未匹配到专用安装包，将打开更新清单页面。
+            当前系统暂未匹配到可直接下载的安装包，将打开更新清单页面。
           </div>
         )}
       </div>

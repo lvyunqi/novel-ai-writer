@@ -45,7 +45,7 @@
 - Mobile root scrolling is hardened for Android WebView variants: the mobile app shell has vh/svh/dvh fallbacks, the main content uses a dedicated touch scroll root, mobile transform animation is disabled on the scroll container, and hidden scrollbars no longer use `display: none`.
 - Mobile release CI now preflights Android PKCS12 signing secrets before APK signing and pins the iOS simulator build to `macos-15` / Xcode 16.4 to avoid Xcode 26 Swift compatibility linker failures.
 - CNB is now the intended release-build home: `.cnb.yml` defines development workspace setup, main/PR verification, daily health checks, manual verification, manual Android release, and web-triggered Android release; `.cnb/web_trigger.yml` exposes the release button, and `docs/CNB_PIPELINE.md` documents CNB signing secrets and artifact expectations.
-- CNB `tag_push` now creates tag-named Android arm64 and Linux desktop Releases automatically, while web triggers keep `android-latest` and `linux-latest` manual testing paths.
+- CNB `tag_push` now creates tag-named Android arm64, Linux desktop, and Windows desktop Releases automatically, while web triggers keep `android-latest`, `linux-latest`, and `windows-latest` manual testing paths.
 - CNB Android release defaults to a single `aarch64` target and cleans generated JNI intermediates before release/debug builds to avoid Tauri/Gradle duplicate `libtauri_app_lib.so` resources during split-per-ABI builds.
 - CNB Android signing now retries PKCS12 private-key resolution with `ANDROID_KEY_PASSWORD`, `ANDROID_KEYSTORE_PASSWORD`, and apksigner default key-password mode to handle mismatched/blank key-password secrets more gracefully.
 - CNB/GitHub Android builds now configure Gradle Maven mirrors and retry/timeout settings before Tauri Android packaging to reduce `trove4j`/Maven TLS handshake failures during `buildSrc` dependency resolution.
@@ -61,10 +61,11 @@
 - Skill rolling memory no longer silently writes placeholder chapter summaries when model `rolling_update` is missing or incomplete; it replaces empty/placeholder summaries with deterministic source-text anchors and surfaces the fallback in analysis progress.
 - Writing Skill injection now uses deterministic fixed-dimension recall before chapter-specific query: style guide, narrative voice, pacing, dialogue, scene, emotion, transition, and foreshadowing entries are injected into ContextPackV2, while query-style Skill lookup remains optional supplement.
 - Mobile Write page now lets existing chapter text expand the editor height for page-level scrolling on Android WebView, and active Skill cards use stable sizing to reduce flicker when multiple Skills are selected
-- Public update channel is implemented: CNB tag builds sync the app version from `vX.Y.Z`, publish Android/Linux artifacts into `acmecloud/software/zhimeng`, generate stable/latest manifests, and the app checks updates on startup and from About with platform-aware installer selection.
+- Public update channel is implemented: CNB tag builds sync the app version from `vX.Y.Z`, publish Android/Linux/Windows artifacts into `acmecloud/software/zhimeng`, generate stable/latest manifests, and the app checks updates on startup and from About with platform-aware installer selection.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added Windows desktop to CNB tag releases and cleaned update reminder wording: pushing a CNB tag now also schedules the Windows desktop release job, and startup/About update UI says the package is matched for the current system instead of "recommended".
 - Optimized writing context previous-chapter selection: saved chapter files are ordered by outline sequence, recent/foundation/checkpoint context can cross volume boundaries, filename-like chapter IDs no longer match another volume, and context packs expose full-book indexes plus cross-volume markers.
 - Fixed writing-page draft scrolling and generation tracking: removed mobile textarea auto-growth, kept the text area scrollable, replaced the blocking generation overlay with a compact floating status panel, and auto-scrolls streaming text to the newest content while respecting manual scroll-up.
 - Recorded release discipline: future release tags are CNB-only and should not be pushed to GitHub tags.
@@ -130,9 +131,11 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Verify context preview and live generation on a multi-volume project: the first chapter of a new volume should read the previous volume ending as prior context.
+- Push the next CNB-only release tag and verify Android, Linux, and Windows tag jobs all attach artifacts to the same CNB Release.
 
 ## Verification Baseline
+- `npm run build` passed for CNB Windows tag entry and update-reminder wording changes with the existing large Vite chunk warning.
+- CNB YAML parsing passed for `.cnb.yml` and `.cnb/web_trigger.yml` via local `js-yaml`.
 - `rustfmt --edition 2021 src-tauri/src/commands/agent_context.rs` passed for full-book previous-chapter context ordering.
 - `cargo check --manifest-path src-tauri/Cargo.toml` passed for full-book previous-chapter context ordering.
 - `cargo test --manifest-path src-tauri/Cargo.toml agent_context --no-run` passed; this Windows host still treats test-binary execution as a separate runtime check because previous runs failed at process start with `STATUS_ENTRYPOINT_NOT_FOUND`.

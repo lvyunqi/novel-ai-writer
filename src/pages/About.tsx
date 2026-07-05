@@ -36,7 +36,7 @@ const text = {
   currentVersion: '\u5f53\u524d\u7248\u672c',
   latestVersion: '\u6700\u65b0\u7248\u672c',
   updateAvailable: '\u53d1\u73b0\u53ef\u7528\u66f4\u65b0\u3002',
-  recommendedPackage: '\u63a8\u8350\u5b89\u88c5\u5305\uff1a',
+  matchedPackage: '\u5f53\u524d\u7cfb\u7edf\u5b89\u88c5\u5305\uff1a',
   size: '\u5927\u5c0f\uff1a',
   download: '\u4e0b\u8f7d\u5b89\u88c5\u5305',
   copyright: '\u7248\u6743\u4fe1\u606f',
@@ -232,7 +232,7 @@ export function About() {
                   <p className="font-medium text-foreground">{updateInfo.summary || text.updateAvailable}</p>
                   {artifact && (
                     <div className="mt-2 space-y-1 text-muted-foreground">
-                      <p>{text.recommendedPackage}{artifact.filename}</p>
+                      <p>{text.matchedPackage}{artifact.filename}</p>
                       <p>{text.size}{formatBytes(artifact.size_bytes)}</p>
                       <p className="break-all">SHA256: {artifact.sha256.slice(0, 16)}...</p>
                       {artifact.install_hint && <p>{artifact.install_hint}</p>}
