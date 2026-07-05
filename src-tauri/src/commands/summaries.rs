@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 use std::fs;
+use std::path::Path;
 
 use super::common::GenericResult;
 
@@ -19,6 +19,16 @@ pub struct TieredSummary {
     pub content: String,
     pub created_at: String,
     pub sub_summary_ids: Vec<String>, // 关联的下级摘要 ID
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub source_refs: Vec<String>,
+    #[serde(default)]
+    pub source_hash: String,
+    #[serde(default = "default_summary_status")]
+    pub status: String,
+    #[serde(default)]
+    pub stale_reason: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -26,8 +36,300 @@ pub struct TieredSummaryStore {
     pub summaries: Vec<TieredSummary>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SummarySourceMaterial {
+    pub reference: String,
+    pub title: String,
+    pub content: String,
+}
+
+fn default_summary_status() -> String {
+    "unknown".to_string()
+}
+
+fn sanitize_fs_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect()
+}
+
+pub fn stable_summary_hash(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in input.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("fnv64:{:016x}", hash)
+}
+
+fn find_volume_dir(project_path: &str, volume: &str) -> Option<std::path::PathBuf> {
+    let chapters_dir = Path::new(project_path).join("chapters");
+    let candidates = [volume.to_string(), sanitize_fs_name(volume)];
+    for candidate in candidates {
+        let path = chapters_dir.join(candidate);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+
+    let volume_key = sanitize_fs_name(volume);
+    let entries = fs::read_dir(chapters_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        if name == volume || sanitize_fs_name(&name) == volume_key {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn source_ref_to_path(project_path: &str, reference: &str) -> Option<std::path::PathBuf> {
+    let normalized = reference.replace('\\', "/");
+    if normalized.contains("..") {
+        return None;
+    }
+    let mut parts = normalized.split('/').filter(|part| !part.is_empty());
+    let volume = parts.next()?;
+    let filename = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(
+        Path::new(project_path)
+            .join("chapters")
+            .join(volume)
+            .join(filename),
+    )
+}
+
+pub fn collect_chapter_summary_sources(
+    project_path: &str,
+    volume: &str,
+    start_chapter: usize,
+    end_chapter: usize,
+) -> Result<Vec<SummarySourceMaterial>, String> {
+    let volume_dir =
+        find_volume_dir(project_path, volume).ok_or_else(|| "卷目录不存在".to_string())?;
+    let volume_name = volume_dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+
+    let mut chapter_files: Vec<std::path::PathBuf> = fs::read_dir(&volume_dir)
+        .map_err(|e| format!("读取卷目录失败: {}", e))?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().map_or(false, |ext| ext == "md"))
+        .collect();
+    chapter_files.sort();
+
+    let start_idx = (start_chapter.max(1) - 1).min(chapter_files.len());
+    let end_idx = end_chapter.min(chapter_files.len());
+    if start_idx >= end_idx {
+        return Err("章节范围无效".to_string());
+    }
+
+    let mut materials = Vec::new();
+    for path in chapter_files[start_idx..end_idx].iter() {
+        let filename = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let content = fs::read_to_string(path).unwrap_or_default();
+        let title = content
+            .lines()
+            .next()
+            .map(|line| line.trim_start_matches('#').trim().to_string())
+            .filter(|line| !line.is_empty())
+            .unwrap_or_else(|| {
+                path.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string()
+            });
+        materials.push(SummarySourceMaterial {
+            reference: format!("{}/{}", volume_name, filename),
+            title,
+            content,
+        });
+    }
+    Ok(materials)
+}
+
+pub fn source_hash_from_materials(materials: &[SummarySourceMaterial]) -> String {
+    let mut source = String::new();
+    for material in materials {
+        source.push_str(&material.reference);
+        source.push('\n');
+        source.push_str(&stable_summary_hash(&material.content));
+        source.push('\n');
+    }
+    stable_summary_hash(&source)
+}
+
+fn source_hash_from_refs(project_path: &str, refs: &[String]) -> Option<String> {
+    if refs.is_empty() {
+        return None;
+    }
+    let mut source = String::new();
+    for reference in refs {
+        let path = source_ref_to_path(project_path, reference)?;
+        let content = fs::read_to_string(path).ok()?;
+        source.push_str(reference);
+        source.push('\n');
+        source.push_str(&stable_summary_hash(&content));
+        source.push('\n');
+    }
+    Some(stable_summary_hash(&source))
+}
+
+fn source_hash_from_children(store: &[TieredSummary], ids: &[String]) -> Option<String> {
+    if ids.is_empty() {
+        return None;
+    }
+    let mut source = String::new();
+    for id in ids {
+        let summary = store.iter().find(|item| &item.id == id)?;
+        source.push_str(id);
+        source.push('\n');
+        if summary.source_hash.is_empty() {
+            source.push_str(&stable_summary_hash(&summary.content));
+        } else {
+            source.push_str(&summary.source_hash);
+        }
+        source.push('\n');
+        source.push_str(&summary.updated_at);
+        source.push('\n');
+    }
+    Some(stable_summary_hash(&source))
+}
+
+fn compute_summary_source_hash(
+    project_path: &str,
+    summary: &TieredSummary,
+    snapshot: &[TieredSummary],
+) -> Option<String> {
+    if summary.tier == 1 {
+        let chapter_refs = summary
+            .source_refs
+            .iter()
+            .filter(|reference| !reference.starts_with("summary:"))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !chapter_refs.is_empty() {
+            return source_hash_from_refs(project_path, &chapter_refs);
+        }
+        return collect_chapter_summary_sources(
+            project_path,
+            &summary.volume,
+            summary.start_chapter,
+            summary.end_chapter,
+        )
+        .ok()
+        .map(|materials| source_hash_from_materials(&materials));
+    }
+
+    if !summary.sub_summary_ids.is_empty() {
+        return source_hash_from_children(snapshot, &summary.sub_summary_ids);
+    }
+
+    let ids = summary
+        .source_refs
+        .iter()
+        .filter_map(|reference| reference.strip_prefix("summary:"))
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>();
+    source_hash_from_children(snapshot, &ids)
+}
+
+pub fn refresh_summary_store_freshness(project_path: &str, store: &mut TieredSummaryStore) -> bool {
+    let snapshot = store.summaries.clone();
+    let mut changed = false;
+
+    for summary in &mut store.summaries {
+        if summary.source_hash.is_empty()
+            && summary.source_refs.is_empty()
+            && summary.sub_summary_ids.is_empty()
+        {
+            let next_status = "unknown".to_string();
+            let next_reason =
+                Some("摘要缺少来源指纹；建议重新生成以纳入严格过期检测。".to_string());
+            if summary.status != next_status || summary.stale_reason != next_reason {
+                summary.status = next_status;
+                summary.stale_reason = next_reason;
+                changed = true;
+            }
+            continue;
+        }
+
+        let computed = compute_summary_source_hash(project_path, summary, &snapshot);
+        let (next_status, next_reason) = match computed {
+            Some(_) if summary.source_hash.is_empty() => (
+                "unknown".to_string(),
+                Some("摘要缺少来源指纹；建议重新生成以纳入严格过期检测。".to_string()),
+            ),
+            Some(current_hash) if current_hash == summary.source_hash => {
+                ("fresh".to_string(), None)
+            }
+            Some(_) => (
+                "stale".to_string(),
+                Some("来源章节或下级摘要已变化，需要重新生成。".to_string()),
+            ),
+            None => (
+                "missing_source".to_string(),
+                Some("无法找到摘要对应的来源章节或下级摘要。".to_string()),
+            ),
+        };
+
+        if summary.status != next_status || summary.stale_reason != next_reason {
+            summary.status = next_status;
+            summary.stale_reason = next_reason;
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+pub fn upsert_tiered_summary(store: &mut TieredSummaryStore, summary: TieredSummary) -> String {
+    if let Some(existing) = store.summaries.iter_mut().find(|item| {
+        item.volume == summary.volume
+            && item.tier == summary.tier
+            && item.start_chapter == summary.start_chapter
+            && item.end_chapter == summary.end_chapter
+    }) {
+        let id = existing.id.clone();
+        let created_at = existing.created_at.clone();
+        *existing = TieredSummary {
+            id: id.clone(),
+            created_at,
+            ..summary
+        };
+        id
+    } else {
+        let id = summary.id.clone();
+        store.summaries.push(summary);
+        id
+    }
+}
+
 pub fn read_summary_store(project_path: &str) -> TieredSummaryStore {
-    let path = Path::new(project_path).join("summaries").join("tiered_summaries.json");
+    let path = Path::new(project_path)
+        .join("summaries")
+        .join("tiered_summaries.json");
     if let Ok(content) = fs::read_to_string(path) {
         serde_json::from_str(&content).unwrap_or_default()
     } else {
@@ -47,13 +349,22 @@ pub fn write_summary_store(project_path: &str, store: &TieredSummaryStore) -> Re
 
 #[tauri::command]
 pub async fn list_summaries(project_path: String) -> Result<Vec<TieredSummary>, String> {
-    let store = read_summary_store(&project_path);
+    let mut store = read_summary_store(&project_path);
+    if refresh_summary_store_freshness(&project_path, &mut store) {
+        let _ = write_summary_store(&project_path, &store);
+    }
     Ok(store.summaries)
 }
 
 #[tauri::command]
-pub async fn read_summary(project_path: String, summary_id: String) -> Result<GenericResult, String> {
-    let store = read_summary_store(&project_path);
+pub async fn read_summary(
+    project_path: String,
+    summary_id: String,
+) -> Result<GenericResult, String> {
+    let mut store = read_summary_store(&project_path);
+    if refresh_summary_store_freshness(&project_path, &mut store) {
+        let _ = write_summary_store(&project_path, &store);
+    }
     if let Some(s) = store.summaries.iter().find(|s| s.id == summary_id) {
         Ok(GenericResult {
             success: true,
@@ -66,5 +377,107 @@ pub async fn read_summary(project_path: String, summary_id: String) -> Result<Ge
             data: None,
             error: Some("摘要不存在".to_string()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_summary_project() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "novel-ai-writer-summary-{}",
+            stable_summary_hash(&format!("{:?}", std::time::SystemTime::now()))
+        ))
+    }
+
+    #[test]
+    fn freshness_marks_summary_stale_when_source_changes() {
+        let dir = temp_summary_project();
+        let volume_dir = dir.join("chapters").join("第一卷");
+        fs::create_dir_all(&volume_dir).unwrap();
+        fs::write(volume_dir.join("001.md"), "# 第一章\n旧内容").unwrap();
+
+        let materials = collect_chapter_summary_sources(dir.to_str().unwrap(), "第一卷", 1, 1)
+            .expect("source should be collected");
+        let source_hash = source_hash_from_materials(&materials);
+        let mut store = TieredSummaryStore {
+            summaries: vec![TieredSummary {
+                id: "sum-1".to_string(),
+                volume: "第一卷".to_string(),
+                tier: 1,
+                start_chapter: 1,
+                end_chapter: 1,
+                title: "第一章阶段简报".to_string(),
+                content: "旧摘要".to_string(),
+                created_at: "2026-07-06 12:00:00".to_string(),
+                sub_summary_ids: Vec::new(),
+                updated_at: "2026-07-06 12:00:00".to_string(),
+                source_refs: materials
+                    .iter()
+                    .map(|item| item.reference.clone())
+                    .collect(),
+                source_hash,
+                status: "fresh".to_string(),
+                stale_reason: None,
+            }],
+        };
+
+        refresh_summary_store_freshness(dir.to_str().unwrap(), &mut store);
+        assert_eq!(store.summaries[0].status, "fresh");
+
+        fs::write(volume_dir.join("001.md"), "# 第一章\n新内容").unwrap();
+        refresh_summary_store_freshness(dir.to_str().unwrap(), &mut store);
+        assert_eq!(store.summaries[0].status, "stale");
+        assert!(store.summaries[0].stale_reason.is_some());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upsert_preserves_id_and_replaces_same_range() {
+        let mut store = TieredSummaryStore {
+            summaries: vec![TieredSummary {
+                id: "old-id".to_string(),
+                volume: "第一卷".to_string(),
+                tier: 1,
+                start_chapter: 1,
+                end_chapter: 5,
+                title: "旧标题".to_string(),
+                content: "旧内容".to_string(),
+                created_at: "2026-07-06 12:00:00".to_string(),
+                sub_summary_ids: Vec::new(),
+                updated_at: String::new(),
+                source_refs: Vec::new(),
+                source_hash: String::new(),
+                status: "unknown".to_string(),
+                stale_reason: None,
+            }],
+        };
+
+        let id = upsert_tiered_summary(
+            &mut store,
+            TieredSummary {
+                id: "new-id".to_string(),
+                volume: "第一卷".to_string(),
+                tier: 1,
+                start_chapter: 1,
+                end_chapter: 5,
+                title: "新标题".to_string(),
+                content: "新内容".to_string(),
+                created_at: "2026-07-06 13:00:00".to_string(),
+                sub_summary_ids: Vec::new(),
+                updated_at: "2026-07-06 13:00:00".to_string(),
+                source_refs: Vec::new(),
+                source_hash: String::new(),
+                status: "fresh".to_string(),
+                stale_reason: None,
+            },
+        );
+
+        assert_eq!(id, "old-id");
+        assert_eq!(store.summaries.len(), 1);
+        assert_eq!(store.summaries[0].title, "新标题");
+        assert_eq!(store.summaries[0].created_at, "2026-07-06 12:00:00");
     }
 }

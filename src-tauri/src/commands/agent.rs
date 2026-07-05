@@ -1,6 +1,5 @@
 use chrono::Local;
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use tauri::Emitter;
 use uuid::Uuid;
@@ -19,7 +18,10 @@ use super::llm_shared::{
     StreamEmitOptions, DEFAULT_LLM_MAX_TOKENS,
 };
 use super::skill::{get_writing_style_guide_internal, query_writing_skill_internal};
-use super::summaries::{read_summary_store, write_summary_store, TieredSummary};
+use super::summaries::{
+    collect_chapter_summary_sources, read_summary_store, source_hash_from_materials,
+    stable_summary_hash, upsert_tiered_summary, write_summary_store, TieredSummary,
+};
 
 static CHAPTER_GENERATION_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 const WRITING_PROMPT_VERSION: &str = "novel_ai_writer.write.v2.1";
@@ -131,31 +133,26 @@ pub async fn generate_tiered_summary(
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     // 1. 收集素材
     let mut source_content = String::new();
+    let mut source_refs: Vec<String> = Vec::new();
+    let source_hash: String;
 
     let title = if tier == 1 {
-        // T1: 直接读取章节
-        let chapters_dir = Path::new(&project_path).join("chapters").join(&volume);
-        if !chapters_dir.exists() {
-            return Ok(GenericResult {
-                success: false,
-                data: None,
-                error: Some("卷目录不存在".to_string()),
-            });
-        }
-        let mut chapter_files: Vec<std::path::PathBuf> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&chapters_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().map_or(false, |e| e == "md") {
-                    chapter_files.push(path);
-                }
+        let materials = match collect_chapter_summary_sources(
+            &project_path,
+            &volume,
+            start_chapter,
+            end_chapter,
+        ) {
+            Ok(materials) => materials,
+            Err(err) => {
+                return Ok(GenericResult {
+                    success: false,
+                    data: None,
+                    error: Some(err),
+                });
             }
-        }
-        chapter_files.sort();
-
-        let start_idx = (start_chapter.max(1) - 1).min(chapter_files.len());
-        let end_idx = end_chapter.min(chapter_files.len());
-        if start_idx >= end_idx {
+        };
+        if materials.is_empty() {
             return Ok(GenericResult {
                 success: false,
                 data: None,
@@ -163,35 +160,47 @@ pub async fn generate_tiered_summary(
             });
         }
 
-        for (i, path) in chapter_files[start_idx..end_idx].iter().enumerate() {
-            let fname = path.file_stem().unwrap_or_default().to_string_lossy();
-            let content = std::fs::read_to_string(path).unwrap_or_default();
+        source_hash = source_hash_from_materials(&materials);
+        for (i, material) in materials.iter().enumerate() {
+            source_refs.push(material.reference.clone());
             source_content.push_str(&format!(
-                "\n\n--- 第{}章「{}」---\n{}",
+                "\n\n--- 第{}章《{}》 [{}] ---\n{}",
                 start_chapter + i,
-                fname,
-                content
+                material.title,
+                material.reference,
+                material.content
             ));
         }
         format!("{} 第{}~{}章 阶段简报", volume, start_chapter, end_chapter)
     } else {
-        // T2/T3: 读取下级摘要数据
         let store = read_summary_store(&project_path);
+        let mut child_hash_source = String::new();
         for id in &sub_summary_ids {
             if let Some(s) = store.summaries.iter().find(|x| x.id == *id) {
+                source_refs.push(format!("summary:{}", id));
+                child_hash_source.push_str(id);
+                child_hash_source.push('\n');
+                if s.source_hash.is_empty() {
+                    child_hash_source.push_str(&stable_summary_hash(&s.content));
+                } else {
+                    child_hash_source.push_str(&s.source_hash);
+                }
+                child_hash_source.push('\n');
+                child_hash_source.push_str(&s.updated_at);
+                child_hash_source.push('\n');
                 source_content.push_str(&format!(
                     "\n\n--- 子摘要 [{}] ---\n{}\n",
                     s.title, s.content
                 ));
             }
         }
+        source_hash = stable_summary_hash(&child_hash_source);
         if tier == 2 {
             format!("{} 第{}~{}章 卷期提纲", volume, start_chapter, end_chapter)
         } else {
             format!("{} 全卷终极卷理", volume)
         }
     };
-
     if source_content.is_empty() {
         return Ok(GenericResult {
             success: false,
@@ -385,6 +394,7 @@ pub async fn generate_tiered_summary(
 
     // 3. 保存入库
     let mut store = read_summary_store(&project_path);
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let new_summary = TieredSummary {
         id: Uuid::new_v4().to_string(),
         volume: volume.clone(),
@@ -393,17 +403,22 @@ pub async fn generate_tiered_summary(
         end_chapter,
         title,
         content: final_content,
-        created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        created_at: now.clone(),
         sub_summary_ids,
+        updated_at: now,
+        source_refs,
+        source_hash,
+        status: "fresh".to_string(),
+        stale_reason: None,
     };
-    store.summaries.push(new_summary.clone());
+    let summary_id = upsert_tiered_summary(&mut store, new_summary);
     write_summary_store(&project_path, &store)?;
 
     let _ = app.emit("chat-done", "summary_complete");
 
     Ok(GenericResult {
         success: true,
-        data: Some(new_summary.id),
+        data: Some(summary_id),
         error: None,
     })
 }

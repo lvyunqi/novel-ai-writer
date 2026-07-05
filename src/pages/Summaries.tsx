@@ -29,6 +29,11 @@ interface TieredSummary {
     content: string
     created_at: string
     sub_summary_ids: string[]
+    updated_at?: string
+    source_refs?: string[]
+    source_hash?: string
+    status?: string
+    stale_reason?: string | null
 }
 
 interface OutlineNode {
@@ -407,6 +412,7 @@ export default function Summaries() {
                             <div className={cn("border-b border-border/50 shrink-0", isMobile ? "p-4" : "p-8")}>
                                 <div className={cn("flex items-center gap-3", isMobile ? "mb-3 flex-wrap" : "mb-4")}>
                                     <TierBadge tier={selectedSummary.tier} />
+                                    <SummaryStatusBadge status={selectedSummary.status} />
                                     <span className="text-xs text-muted-foreground font-mono">{selectedSummary.created_at}</span>
                                 </div>
                                 <h2 className={cn(
@@ -418,6 +424,11 @@ export default function Summaries() {
                                 <p className="text-muted-foreground text-sm">
                                     范围: 第 {selectedSummary.start_chapter} 至 {selectedSummary.end_chapter} 章
                                 </p>
+                                {selectedSummary.stale_reason && (
+                                    <p className="mt-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                                        {selectedSummary.stale_reason}
+                                    </p>
+                                )}
                             </div>
                             <div className={cn(
                                 "flex-1 min-h-0 overflow-y-auto overscroll-contain custom-scrollbar prose prose-sm dark:prose-invert max-w-none",
@@ -526,6 +537,30 @@ function TierBadge({ tier }: { tier: number }) {
     return (
         <span className={cn("px-2.5 py-1 rounded-md text-[10px] font-black tracking-tighter border", colors[tier])}>
             {labels[tier]}
+        </span>
+    )
+}
+
+function SummaryStatusBadge({ status }: { status?: string }) {
+    const normalized = status || 'unknown'
+    const labelMap: Record<string, string> = {
+        fresh: '已同步',
+        stale: '已过期',
+        missing_source: '缺来源',
+        unknown: '未校验',
+    }
+    const colorMap: Record<string, string> = {
+        fresh: 'bg-emerald-500/10 text-emerald-600 border-emerald-500/20',
+        stale: 'bg-red-500/10 text-red-600 border-red-500/20',
+        missing_source: 'bg-amber-500/10 text-amber-600 border-amber-500/20',
+        unknown: 'bg-muted/40 text-muted-foreground border-border/60',
+    }
+    return (
+        <span className={cn(
+            "px-2.5 py-1 rounded-md text-[10px] font-bold border",
+            colorMap[normalized] || colorMap.unknown
+        )}>
+            {labelMap[normalized] || normalized}
         </span>
     )
 }

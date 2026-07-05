@@ -64,9 +64,11 @@
 - Mobile Write page now lets existing chapter text expand the editor height for page-level scrolling on Android WebView, and active Skill cards use stable sizing to reduce flicker when multiple Skills are selected
 - Write page quality review now treats stale AI review as expired instead of green/pass, AI pass can resolve deterministic semantic warnings for required beats/opening bridge, and the story editor traps wheel/touch overscroll at text boundaries so the whole page does not move while reading a long chapter.
 - Public update channel is implemented: CNB tag builds sync the app version from `vX.Y.Z`, publish Android/Linux artifacts into `acmecloud/software/zhimeng`, generate stable/latest manifests, and the app checks updates on startup and from About with platform-aware installer selection.
+- Tiered storyline summaries now carry source refs, source hash, freshness status, stale reason, and updated time; generation upserts by volume/tier/range, and ContextPackV2 excludes stale/missing summaries while preferring fresh summaries near the current chapter.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Hardened stage/arc summary governance: T1 summaries fingerprint their source chapter files, T2/T3 summaries fingerprint child summaries, list/context reads refresh stale state, duplicate same-range summaries are replaced, and the Summary page shows freshness status.
 - Fixed LLM provider-channel settings isolation: OpenAI, DeepSeek, and custom endpoints now keep independent endpoint/key/model values, legacy single-provider settings migrate into the active channel, and persisted provider configs deep-merge with defaults.
 - Fixed AI-review/local-quality synchronization for memory gating: a current passing AI review now clears semantic local warnings such as required-beat keyword misses and opening-bridge keyword misses, and save uses the synchronized quality report before deciding whether long-term memory work may continue.
 - Clarified writing quality states and editor scrolling: stale AI review cards now show an expired neutral state with guidance to rerun AI review, local deterministic warnings remain visible, and the chapter editor prevents boundary overscroll from moving the surrounding page.
@@ -136,9 +138,14 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Manually test Settings on desktop/mobile: enter different OpenAI, DeepSeek, and custom endpoint/key/model values, switch channels repeatedly, and confirm each channel restores its own config.
+- Add an automatic post-save summary maintenance path: after a chapter is saved and quality-gated, mark affected T1/T2/T3 summaries dirty and optionally regenerate the affected arc summaries.
 
 ## Verification Baseline
+- `rustfmt --edition 2021 src-tauri\src\commands\summaries.rs src-tauri\src\commands\agent.rs src-tauri\src\commands\agent_context.rs src-tauri\src\commands\state_delta.rs` passed for tiered summary governance.
+- `cargo check --manifest-path src-tauri/Cargo.toml` passed for tiered summary governance.
+- `npm run build` passed for Summary page freshness UI with the existing large Vite chunk warning.
+- `cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run` passed; running filtered test binaries still fails on this Windows host at process start with `STATUS_ENTRYPOINT_NOT_FOUND`.
+- `git diff --check -- src-tauri/src/commands/summaries.rs src-tauri/src/commands/agent.rs src-tauri/src/commands/agent_context.rs src-tauri/src/commands/state_delta.rs src/pages/Summaries.tsx` passed with only Windows LF-to-CRLF warnings.
 - `npm run build` passed for LLM provider-channel settings isolation with the existing large Vite chunk warning.
 - `git diff --check -- src/store/index.ts src/pages/Settings.tsx` passed for provider settings isolation with only Windows LF-to-CRLF warnings.
 - `npm run build` passed for AI-review/local-quality synchronization with the existing large Vite chunk warning.

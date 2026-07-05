@@ -1573,6 +1573,11 @@ fn build_confirmed_delta_summary(
         content: lines.join("\n"),
         created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         sub_summary_ids: Vec::new(),
+        updated_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        source_refs: Vec::new(),
+        source_hash: String::new(),
+        status: "unknown".to_string(),
+        stale_reason: None,
     })
 }
 
@@ -2227,6 +2232,11 @@ mod tests {
                         content: "守闸人失踪".to_string(),
                         created_at: "2026-07-02 12:00:00".to_string(),
                         sub_summary_ids: Vec::new(),
+                        updated_at: "2026-07-02 12:00:00".to_string(),
+                        source_refs: Vec::new(),
+                        source_hash: String::new(),
+                        status: "unknown".to_string(),
+                        stale_reason: None,
                     },
                     TieredSummary {
                         id: "other-summary".to_string(),
@@ -2238,6 +2248,11 @@ mod tests {
                         content: "水声异常".to_string(),
                         created_at: "2026-07-02 11:00:00".to_string(),
                         sub_summary_ids: Vec::new(),
+                        updated_at: "2026-07-02 11:00:00".to_string(),
+                        source_refs: Vec::new(),
+                        source_hash: String::new(),
+                        status: "unknown".to_string(),
+                        stale_reason: None,
                     },
                 ],
             },

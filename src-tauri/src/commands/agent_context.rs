@@ -12,7 +12,9 @@ use super::skill::{
     get_writing_style_guide_internal, query_writing_skill_internal,
     top_writing_skill_entries_internal, SkillKBEntry,
 };
-use super::summaries::read_summary_store;
+use super::summaries::{
+    read_summary_store, refresh_summary_store_freshness, write_summary_store, TieredSummary,
+};
 
 /// 写作上下文包请求。字段来自前端章节定位，也可以由模型工具调用时显式传入。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -184,6 +186,31 @@ fn truncate_middle(text: &str, max_chars: usize) -> String {
         .rev()
         .collect();
     format!("{}\n\n...(中间内容已截断)...\n\n{}", head, tail)
+}
+
+fn summary_status_rank(summary: &TieredSummary) -> i32 {
+    match summary.status.as_str() {
+        "fresh" => 0,
+        "unknown" | "" => 1,
+        _ => 9,
+    }
+}
+
+fn summary_is_context_usable(summary: &TieredSummary) -> bool {
+    matches!(summary.status.as_str(), "fresh" | "unknown" | "")
+}
+
+fn summary_distance_to_chapter(summary: &TieredSummary, chapter_index: Option<usize>) -> usize {
+    let Some(chapter) = chapter_index else {
+        return 0;
+    };
+    if chapter >= summary.start_chapter && chapter <= summary.end_chapter {
+        return 0;
+    }
+    if summary.end_chapter < chapter {
+        return chapter.saturating_sub(summary.end_chapter);
+    }
+    summary.start_chapter.saturating_sub(chapter) + 1000
 }
 
 fn tail_excerpt(text: &str, max_chars: usize) -> String {
@@ -1736,18 +1763,32 @@ async fn build_legacy_chapter_context_pack(
     }
 
     let summaries = if request.include_summaries {
-        let store = read_summary_store(project_path);
+        let mut store = read_summary_store(project_path);
+        if refresh_summary_store_freshness(project_path, &mut store) {
+            let _ = write_summary_store(project_path, &store);
+        }
         let mut matched = store
             .summaries
             .into_iter()
             .filter(|summary| {
-                summary.volume == volume_title
-                    || summary.volume == volume_folder
-                    || summary.volume.contains(volume_title)
-                    || volume_title.contains(&summary.volume)
+                summary_is_context_usable(summary)
+                    && (summary.volume == volume_title
+                        || summary.volume == volume_folder
+                        || summary.volume.contains(volume_title)
+                        || volume_title.contains(&summary.volume))
             })
             .collect::<Vec<_>>();
-        matched.sort_by(|a, b| b.tier.cmp(&a.tier).then(b.created_at.cmp(&a.created_at)));
+        matched.sort_by(|a, b| {
+            summary_status_rank(a)
+                .cmp(&summary_status_rank(b))
+                .then(b.tier.cmp(&a.tier))
+                .then(
+                    summary_distance_to_chapter(a, request.chapter_index)
+                        .cmp(&summary_distance_to_chapter(b, request.chapter_index)),
+                )
+                .then(b.updated_at.cmp(&a.updated_at))
+                .then(b.created_at.cmp(&a.created_at))
+        });
         matched
             .into_iter()
             .take(summary_limit)
@@ -1756,7 +1797,10 @@ async fn build_legacy_chapter_context_pack(
                     "id": summary.id,
                     "tier": summary.tier,
                     "title": summary.title,
+                    "status": summary.status,
+                    "stale_reason": summary.stale_reason,
                     "range": [summary.start_chapter, summary.end_chapter],
+                    "source_refs": summary.source_refs,
                     "content": truncate_middle(&summary.content, summary_chars),
                 })
             })
@@ -2762,6 +2806,11 @@ volumes:
                         .to_string(),
                     created_at: "2026-07-02 12:00:00".to_string(),
                     sub_summary_ids: Vec::new(),
+                    updated_at: "2026-07-02 12:00:00".to_string(),
+                    source_refs: Vec::new(),
+                    source_hash: String::new(),
+                    status: "unknown".to_string(),
+                    stale_reason: None,
                 }],
             },
         )
