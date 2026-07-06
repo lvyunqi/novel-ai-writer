@@ -117,6 +117,7 @@ const getQualityStatusFromIssues = (issues: QualityReport['issues']): QualityRep
 const AI_RESOLVABLE_QUALITY_CODES = new Set([
     'required_beats_missing',
     'opening_bridge_missing',
+    'opening_bridge_recap',
 ]);
 
 const isAiResolvableQualityIssue = (issue: QualityReport['issues'][number]) => (
@@ -2238,9 +2239,14 @@ export function Write() {
                                                 <div className="text-xs font-semibold text-foreground mb-1">前文承接</div>
                                                 <p className="text-xs text-muted-foreground leading-relaxed line-clamp-4">
                                                     {contextPreview.opening_bridge?.available
-                                                        ? contextPreview.opening_bridge.previous_tail_excerpt
+                                                        ? (contextPreview.opening_bridge.last_moment || contextPreview.opening_bridge.must_continue_from || contextPreview.opening_bridge.previous_tail_excerpt)
                                                         : contextPreview.opening_bridge?.gap || '没有上一章承接信息'}
                                                 </p>
+                                                {contextPreview.opening_bridge?.available && (contextPreview.opening_bridge.must_not_repeat || []).length > 0 && (
+                                                    <p className="text-[11px] text-amber-600 dark:text-amber-300 mt-2 leading-relaxed">
+                                                        避免复述：{(contextPreview.opening_bridge.must_not_repeat || []).slice(0, 2).join(' / ')}
+                                                    </p>
+                                                )}
                                             </div>
                                             {(contextPreview.context_gaps || []).length > 0 && (
                                                 <div className="rounded-lg border border-amber-500/20 bg-amber-500/10 p-3 space-y-1">

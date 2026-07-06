@@ -327,6 +327,23 @@ fn tail_excerpt(text: &str, max_chars: usize) -> String {
         .collect()
 }
 
+fn head_excerpt(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+fn recent_text_blocks(text: &str, max_blocks: usize, max_chars_each: usize) -> Vec<String> {
+    let mut blocks: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| head_excerpt(line, max_chars_each))
+        .collect();
+    if blocks.len() > max_blocks {
+        blocks = blocks.split_off(blocks.len() - max_blocks);
+    }
+    blocks
+}
+
 fn load_outline_data(project_path: &str) -> Option<OutlineData> {
     let path = Path::new(project_path).join("outline.yaml");
     let content = std::fs::read_to_string(path).ok()?;
@@ -799,11 +816,29 @@ fn build_opening_bridge(previous: &[serde_json::Value]) -> serde_json::Value {
             "available": false,
             "gap": "没有可读取的上一章正文，开头需要依据大纲和角色状态自然起笔。",
             "must_continue_from": "",
+            "continuity_rule": "没有上一章正文时，不要伪造前情；用当前章节契约中的地点、人物和动作直接起笔。",
         });
     };
 
     let tail = get_json_string(last, "tail_excerpt");
     let bridge_excerpt = tail_excerpt(&tail, 900);
+    let recent_tail_beats = recent_text_blocks(&tail, 5, 180);
+    let last_moment = recent_tail_beats
+        .last()
+        .cloned()
+        .unwrap_or_else(|| tail_excerpt(&bridge_excerpt, 180));
+    let content_mode = get_json_string(last, "content_mode");
+    let continuity_mode = if content_mode == "full_content" {
+        "full_previous_chapter_available"
+    } else {
+        "tail_excerpt_only"
+    };
+    let must_not_repeat = recent_tail_beats
+        .iter()
+        .rev()
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>();
     json!({
         "available": true,
         "source": {
@@ -811,8 +846,30 @@ fn build_opening_bridge(previous: &[serde_json::Value]) -> serde_json::Value {
             "filename": get_json_string(last, "filename"),
             "title": get_json_string(last, "title"),
         },
+        "continuity_mode": continuity_mode,
         "previous_tail_excerpt": bridge_excerpt,
-        "must_continue_from": "本章开头必须优先承接上一章末尾的地点、动作、人物情绪和未完成问题。",
+        "recent_tail_beats": recent_tail_beats,
+        "last_moment": last_moment,
+        "must_not_repeat": must_not_repeat,
+        "must_continue_from": "本章开头必须承接上一章末尾的动作结果、人物即时反应、未完成问题或新信息推进；承接不是复述上一章画面。",
+        "continuity_rule": "把上一章当作同一段连续正文来读。若 previous_chapters 中最近章节 content_mode=full_content，必须基于完整前文续写，不要只围绕 previous_tail_excerpt 的词语做关键词复现。",
+        "recommended_opening_moves": [
+            "从上一章最后一句命令、动作、发现或威胁造成的直接结果写起。",
+            "从在场人物对上一章最后信息的即时反应写起。",
+            "从上一章未完成动作的下一拍写起，并在两三段内推进新信息。",
+            "如需要环境，只写角色此刻注意到的新变化，不重新铺一遍已描述过的远景。"
+        ],
+        "forbidden_opening_moves": [
+            "不要重复上一章尾段的环境、船只、人物站位、光芒、物件状态等已交代镜头。",
+            "不要用“海风掠过”“夜色笼罩”“阳光照在”等通用环境句重新开场，除非它直接触发新动作或新发现。",
+            "不要重新介绍上一章已经出现的人物身份、服饰、站位；只写新的动作、表情、距离或威胁变化。",
+            "不要在章首输出章节号或章节标题。"
+        ],
+        "opening_success_criteria": [
+            "读者感觉只是翻页继续读，而不是进入新一集。",
+            "前三段至少出现一个新动作、新反应、新信息或新决策。",
+            "允许复用少量关键实体名，但不能整句或整段复刻上一章尾段。"
+        ],
     })
 }
 
@@ -2203,7 +2260,7 @@ async fn build_legacy_chapter_context_pack(
             "summary_limit": budget_plan.summary_limit,
             "max_output_tokens": request.max_output_tokens.unwrap_or(32_000),
         },
-        "usage_instruction": "写作前请优先依据 previous_chapters：content_mode=full_content 表示 tail_excerpt 字段内是完整前文章节，content_mode=tail_excerpt 表示只保留尾段；开头承接必须以最近章节和 opening_bridge 为准。arc_continuity 来自新结构化弧摘要，用于承接剧情进展、人物状态、未闭合伏笔、时间地点、风格语气和后续约束。角色外貌、说话风格、关系和伏笔必须以本上下文包为准。若缺少信息，再调用更细粒度工具补查。",
+        "usage_instruction": "写作前请优先依据 previous_chapters：content_mode=full_content 表示 tail_excerpt 字段内是完整前文章节，content_mode=tail_excerpt 表示只保留尾段。开头承接必须把最近章节当作连续正文来读；opening_bridge 是接缝规则和防复述约束，不是要求复刻上一章尾段关键词。arc_continuity 来自新结构化弧摘要，用于承接剧情进展、人物状态、未闭合伏笔、时间地点、风格语气和后续约束。角色外貌、说话风格、关系和伏笔必须以本上下文包为准。若缺少信息，再调用更细粒度工具补查。",
     });
 
     serde_json::to_string_pretty(&context).unwrap_or_else(|_| "{}".to_string())
@@ -2412,7 +2469,7 @@ pub async fn build_chapter_context_pack(
     context.insert("legacy".to_string(), legacy);
     context.insert(
         "usage_instruction".to_string(),
-        json!("写作前请优先读取 project_bible、chapter_contract、opening_bridge 与 arc_continuity；arc_continuity 来自新结构化弧摘要，用于承接剧情进展、人物状态、未闭合伏笔、时间地点、风格语气和后续约束；project_bible 来自初始化时确认的全书方向；continuity_facts 是不可违背事实源；knowledge_conflicts 与 context_gaps 中标记 must_not_invent 的信息不得自行补设定。旧字段保留在 legacy 和同名顶层字段中用于兼容。"),
+        json!("写作前请优先读取 project_bible、chapter_contract、previous_chapters、opening_bridge 与 arc_continuity；previous_chapters 若提供 full_content，应作为连续正文阅读；opening_bridge 用于接缝策略和防复述约束，不是复刻上一章尾段关键词；arc_continuity 来自新结构化弧摘要，用于承接剧情进展、人物状态、未闭合伏笔、时间地点、风格语气和后续约束；project_bible 来自初始化时确认的全书方向；continuity_facts 是不可违背事实源；knowledge_conflicts 与 context_gaps 中标记 must_not_invent 的信息不得自行补设定。旧字段保留在 legacy 和同名顶层字段中用于兼容。"),
     );
 
     serde_json::Value::Object(context)
@@ -3002,6 +3059,22 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("铜铃在雨夜响起"));
+        assert!(context["opening_bridge"]["continuity_rule"]
+            .as_str()
+            .unwrap_or("")
+            .contains("连续正文"));
+        assert!(!context["opening_bridge"]["must_not_repeat"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(!context["opening_bridge"]["recommended_opening_moves"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(!context["opening_bridge"]["forbidden_opening_moves"]
+            .as_array()
+            .unwrap()
+            .is_empty());
 
         let _ = std::fs::remove_dir_all(dir);
     }

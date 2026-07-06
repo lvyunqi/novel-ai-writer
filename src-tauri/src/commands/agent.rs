@@ -26,7 +26,7 @@ use super::summaries::{
 };
 
 static CHAPTER_GENERATION_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-const WRITING_PROMPT_VERSION: &str = "novel_ai_writer.write.v2.1";
+const WRITING_PROMPT_VERSION: &str = "novel_ai_writer.write.v2.2";
 
 struct ChapterGenerationLockGuard {
     key: String,
@@ -578,14 +578,16 @@ fn build_final_writing_prompt(context_pack: &str) -> String {
 ```json\n{context_pack}\n```\n\n\
 【硬性规则】\n\
 1. 必须兑现 `chapter_contract.required_beats`，不得遗漏或替换成无关事件。\n\
-2. 必须从 `opening_bridge` 自然承接；若存在缺口，只能按缺口处理，不得补设定。\n\
-3. 必须遵守 `chapter_contract.forbidden_moves`。\n\
-4. `project_bible` 是初始化时确认的全书方向，必须保持题材、核心冲突、主题表达、主角弧线、结局方向和本卷角色不漂移；它不替代当前章节契约，但限制临场乱改大方向。\n\
-5. `arc_continuity` 是阶段弧摘要提炼出的剧情进展、人物状态、未闭合伏笔、时间地点、语气和下一步重点；必须用于承接前方剧情，不得把已经解决的冲突重写成未发生。\n\
-6. 不得违背 `continuity_facts`；`context_gaps` 和 `knowledge_conflicts` 中的信息不得自行发明答案。\n\
-7. <story> 标签内只能写小说正文，不能写分析、提纲、读者说明、工具痕迹或 Markdown 报告。\n\n\
+2. 必须把最近一章当作同一段连续正文来读；若 `previous_chapters` 最近章节 `content_mode=full_content`，优先依据完整前文续写，而不是只抓 `previous_tail_excerpt` 的关键词。\n\
+3. 必须按 `opening_bridge.recommended_opening_moves` 翻页续写：从上一章最后动作的结果、人物即时反应、未完成问题或新信息推进起笔。\n\
+4. 严禁复述 `opening_bridge.must_not_repeat`，严禁使用 `opening_bridge.forbidden_opening_moves` 中的重新铺场、重新介绍人物、重复环境远景或输出章节号/标题。\n\
+5. 必须遵守 `chapter_contract.forbidden_moves`。\n\
+6. `project_bible` 是初始化时确认的全书方向，必须保持题材、核心冲突、主题表达、主角弧线、结局方向和本卷角色不漂移；它不替代当前章节契约，但限制临场乱改大方向。\n\
+7. `arc_continuity` 是阶段弧摘要提炼出的剧情进展、人物状态、未闭合伏笔、时间地点、语气和下一步重点；必须用于承接前方剧情，不得把已经解决的冲突重写成未发生。\n\
+8. 不得违背 `continuity_facts`；`context_gaps` 和 `knowledge_conflicts` 中的信息不得自行发明答案。\n\
+9. <story> 标签内只能写小说正文，不能写分析、提纲、读者说明、工具痕迹或 Markdown 报告。\n\n\
 【风格建议】\n\
-风格建议服务于可读性，不能覆盖硬性事实规则。保持前文衔接、动作和对话具体、描写克制、长篇连贯。\n\n\
+风格建议服务于可读性，不能覆盖硬性事实规则。章节开头要像读者翻页后继续读：少解释、少回放、少远景，优先写新动作、新反应、新信息。\n\n\
 现在禁止继续请求工具，只输出最终小说正文。必须使用 <story> 和 </story> 包裹正文，标签外不要输出任何解释。",
         version = WRITING_PROMPT_VERSION,
         context_pack = context_pack

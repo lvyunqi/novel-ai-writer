@@ -221,8 +221,16 @@ export interface ChapterContextPreview {
     opening_bridge?: {
         available?: boolean;
         gap?: string;
+        continuity_mode?: string;
+        continuity_rule?: string;
         must_continue_from?: string;
         previous_tail_excerpt?: string;
+        recent_tail_beats?: string[];
+        last_moment?: string;
+        must_not_repeat?: string[];
+        recommended_opening_moves?: string[];
+        forbidden_opening_moves?: string[];
+        opening_success_criteria?: string[];
         source?: Record<string, unknown>;
     };
     continuity_facts?: Array<Record<string, unknown>>;

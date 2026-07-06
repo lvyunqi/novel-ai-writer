@@ -1,6 +1,6 @@
 import type { AiQualityReviewReport, ChapterContextPreview, SkillMeta } from './api';
 
-export const WRITING_PROMPT_VERSION = 'novel_ai_writer.write.v2.1';
+export const WRITING_PROMPT_VERSION = 'novel_ai_writer.write.v2.2';
 
 interface ChapterPromptInput {
     volumeTitle: string;
@@ -116,11 +116,13 @@ ${customRequirements.trim() ? `## 本章特别要求（最高优先级，必须�
 4. 遇到 'context_gaps' 或未确认信息，只能按缺口处理，不得自行补设定。
 
 ## 写作风格建议
-1. **开头衔接**：从 'opening_bridge' 自然承接上一章末尾，不重复交代，不突兀换场。
-2. **结尾处理**：章节结尾随情节自然收束，按 'ending_hook' 处理钩子，不机械总结。
-3. **描写克制**：环境、心理、气氛描写服务于情节推进，避免堆砌。
-4. **内容翔实**：动作、对话、选择要具体，角色行为逻辑清晰。
-5. **章节一体性**：本章应像长篇连续阅读中的一段，而非独立短篇。
+1. **翻页续写**：把最近一章当作同一段连续正文来读；若 previous_chapters 最近章节 content_mode=full_content，优先依据完整前文续写，而不是只抓 opening_bridge.previous_tail_excerpt 的关键词。
+2. **开头接缝**：按 opening_bridge.recommended_opening_moves 起笔，从上一章最后动作的结果、人物即时反应、未完成问题或新信息推进开始。
+3. **禁止回放**：不得复述 opening_bridge.must_not_repeat，不得使用 opening_bridge.forbidden_opening_moves 中的重新铺场、重复环境远景、重新介绍人物或输出章节号/标题。
+4. **结尾处理**：章节结尾随情节自然收束，按 'ending_hook' 处理钩子，不机械总结。
+5. **描写克制**：环境、心理、气氛描写服务于情节推进；章首若写环境，只写角色此刻注意到的新变化。
+6. **内容翔实**：动作、对话、选择要具体，角色行为逻辑清晰。
+7. **章节一体性**：本章应像长篇连续阅读中的一段，而非独立短篇。
 
 ## 最终输出格式
 1. 必须将小说正文内容用 <story> 和 </story> 标签包裹。
@@ -211,11 +213,13 @@ context_pack_hash=${contextHash(contextPack)}
 【硬性事实规则】
 1. 上下文包是最高事实源；若工具结果、记忆或用户临时要求冲突，以用户确认后的上下文包、全书方向和章节契约为准。
 2. 'chapter_contract.required_beats' 必须兑现；不得遗漏、替换成无关事件或只用概述带过。
-3. 必须从 'opening_bridge' 自然承接上一章；若上下文包声明缺口，正文中不得自行补写未知前情。
-4. 必须遵守 'chapter_contract.forbidden_moves'，不得推进被禁止的剧情、关系、状态或设定。
-5. 'project_bible' 来自初始化确认稿，必须保持题材、核心冲突、主题、主角弧线、结局方向和本卷定位不漂移；它不替代章节契约，但禁止临场改写全书方向。
-6. 'continuity_facts' 是不可违背事实；'context_gaps' 和 'knowledge_conflicts' 只能作为缺口处理，不能编造答案。
-7. 正文不得输出分析、提纲、读者说明、工具痕迹、Markdown 报告或“我将如何写”等元叙述。
+3. 必须从 'opening_bridge' 翻页续写上一章：承接上一章最后动作的结果、人物即时反应、未完成问题或新信息推进；若上下文包声明缺口，正文中不得自行补写未知前情。
+4. 若 previous_chapters 最近章节 content_mode=full_content，必须优先依据完整前文续写，不得只复现 opening_bridge.previous_tail_excerpt 的关键词。
+5. 必须遵守 'chapter_contract.forbidden_moves'，不得推进被禁止的剧情、关系、状态或设定。
+6. 必须避开 opening_bridge.must_not_repeat 与 opening_bridge.forbidden_opening_moves，不要重新铺场、重复环境远景、重新介绍上一章已出现人物或输出章节号/标题。
+7. 'project_bible' 来自初始化确认稿，必须保持题材、核心冲突、主题、主角弧线、结局方向和本卷定位不漂移；它不替代章节契约，但禁止临场改写全书方向。
+8. 'continuity_facts' 是不可违背事实；'context_gaps' 和 'knowledge_conflicts' 只能作为缺口处理，不能编造答案。
+9. 正文不得输出分析、提纲、读者说明、工具痕迹、Markdown 报告或“我将如何写”等元叙述。
 
 【可用工具】
 • think_out_loud — 在执行其他操作前制定查阅计划；所有推演只能放在工具参数中。
@@ -246,7 +250,7 @@ ${skillList}
 ${hasSkills ? '5. 查询和执行 skill 时必须保留优先级：先查 P1，再按需要查 P2/P3；冲突时说明内部取舍并服从更高优先级。\n6. 写作技巧查询必须转化为“本章执行指令”：叙事节奏、对话方式、情绪推进、禁用句式或场景处理，不要停留在泛泛技巧。\n7. 最后再次调用 `think_out_loud`，整理只供内部使用的写前提纲，确认事实约束与风格建议已分清。' : '5. 最后再次调用 `think_out_loud`，整理只供内部使用的写前提纲，确认事实约束与风格建议已分清。'}
 
 【风格建议】
-• 开头无缝衔接上一章，但不要复述上一章。
+• 开头像翻页续写：承接上一章最后动作的下一拍，不复述上一章，不重新拉远景。
 • 章节结尾自然断章，避免机械悬念和总结腔。
 • 描写克制，动作、对话和选择推动情节。
 • 风格建议不能覆盖硬性事实规则；若冲突，优先服从事实规则。

@@ -70,11 +70,13 @@
 - Summary page now surfaces stale/missing T1/T2/T3 arc summaries, shows per-volume dirty counts, and can one-click regenerate affected summary chains using the existing upsert generation path.
 - Tiered arc summaries now have a structured machine-readable layer for plot progress, character-state changes, hooks, timeline/location continuity, tone, constraints, parent merge notes, and next writing focus; ContextPackV2 exposes these as `arc_continuity`.
 - Writing ContextPack now uses maxTokens-aware input budgeting: long-context mode can select more previous chapters, inject full prior chapter text when budget allows, fall back to tail excerpts only when needed, and expose previous/summary budget usage for debugging.
+- Writing continuity now has page-turn opening governance: `opening_bridge` carries last-moment, must-not-repeat, recommended opening moves, forbidden scene-reset moves, and Quality Gate can warn on recap-style openings instead of encouraging keyword replay.
 - Summary page can display structured arc-summary details directly, including plot progress, character changes, hooks, timeline/location continuity, tone, constraints, parent merge notes, and next writing focus.
 - OpenAI-compatible context-cache telemetry is always requested for streaming calls: requests include `stream_options.include_usage`, unsupported gateways auto-retry without that field, usage/cached-token fields are parsed across OpenAI/DeepSeek/common aliases, and project stats show token/cache totals.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added page-turn chapter continuity optimization: ContextPackV2 now separates previous-tail evidence from anti-recap constraints, writing prompt v2.2 prioritizes full previous prose and bans scene-reset/chapter-title openings, Write preview shows last-moment plus avoid-repeat text, and Quality Gate flags both scene reset and tail replay.
 - Added always-on context-cache/token telemetry: streaming OpenAI-compatible requests now request usage metrics with compatibility fallback, non-streaming project calls parse returned usage, writing/summary/quality/knowledge/inspiration/outline/terminal paths record project token usage, and Writing Progress shows total/today tokens plus cache-hit details.
 - Added cumulative update-note display: backend `check_app_update` now fetches `versions/index.json`, filters versions newer than the current app, falls back to the latest manifest if the index is unavailable, and the custom update dialog groups notes by version with expandable long history.
 - Added maxTokens-aware writing context budgeting: `preview_chapter_context` and `agent_write` now pass output-token reserves into ContextPack, long-context mode can select up to 80 prior chapters, recent chapters get budget priority, full prior chapter text is injected when safe, and summaries are selected within a dedicated budget.
@@ -153,9 +155,14 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Run one live OpenAI/DeepSeek smoke call with debug mode before the next release tag to confirm provider-returned usage/cached-token fields in real responses.
+- Run one live chapter-transition smoke generation with debug mode enabled, using the reported "放下舢板"/"黑船张执事" examples to confirm openings continue by action/reaction rather than recap.
 
 ## Verification Baseline
+- `rustfmt --edition 2021 --check src-tauri\src\commands\agent.rs src-tauri\src\commands\agent_context.rs src-tauri\src\commands\write_quality.rs` passed for page-turn chapter continuity optimization.
+- `cargo check --manifest-path src-tauri/Cargo.toml` passed for page-turn chapter continuity optimization.
+- `cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run` passed for page-turn chapter continuity optimization; direct filtered test execution still compiles but fails to start on this Windows host with the known `STATUS_ENTRYPOINT_NOT_FOUND`.
+- `npm run build` passed for page-turn chapter continuity optimization with the existing large Vite chunk warning.
+- `git diff --check` passed for page-turn chapter continuity optimization with only Windows LF-to-CRLF warnings.
 - `cargo check --manifest-path src-tauri/Cargo.toml` passed for context-cache/token telemetry.
 - `cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run` passed for context-cache/token telemetry; direct `llm_shared::tests` execution still compiles but cannot start on this Windows host with the known `STATUS_ENTRYPOINT_NOT_FOUND`.
 - `npm run build` passed for context-cache/token telemetry with the existing large Vite chunk warning.

@@ -337,6 +337,67 @@ fn split_paragraphs(text: &str) -> Vec<String> {
         .collect()
 }
 
+fn first_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+fn last_chars(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .rev()
+        .take(max_chars)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect()
+}
+
+fn recent_tail_blocks(text: &str, max_blocks: usize) -> Vec<String> {
+    let mut blocks = split_paragraphs(text);
+    if blocks.len() > max_blocks {
+        blocks = blocks.split_off(blocks.len() - max_blocks);
+    }
+    blocks
+}
+
+fn starts_with_scene_reset(opening: &str) -> bool {
+    let first: String = opening.chars().take(48).collect();
+    let trimmed = first.trim_start();
+    if trimmed.starts_with('“') || trimmed.starts_with('"') {
+        return false;
+    }
+    [
+        "海风", "夜色", "晨光", "阳光", "天光", "暮色", "月光", "风声", "雨声", "沙滩", "甲板",
+        "山风", "街上", "城中", "天空", "远处", "岛上",
+    ]
+    .iter()
+    .any(|pattern| trimmed.starts_with(pattern))
+}
+
+fn opening_replays_tail(opening: &str, tail: &str) -> Option<String> {
+    let normalized_opening = normalize_text(opening);
+    if normalized_opening.is_empty() {
+        return None;
+    }
+
+    for block in recent_tail_blocks(tail, 5).into_iter().rev() {
+        let normalized_block = normalize_text(&block);
+        if normalized_block.chars().count() >= 28 && normalized_opening.contains(&normalized_block)
+        {
+            return Some(block);
+        }
+        let repeated_long_chunks = cjk_chunks(&block, 14)
+            .into_iter()
+            .filter(|chunk| normalized_opening.contains(chunk.as_str()))
+            .take(3)
+            .count();
+        if repeated_long_chunks >= 2 {
+            return Some(block);
+        }
+    }
+
+    None
+}
+
 fn count_repeated_paragraphs(paragraphs: &[String], issues: &mut Vec<QualityIssue>) -> usize {
     let mut counts: HashMap<String, (usize, String)> = HashMap::new();
     for paragraph in paragraphs {
@@ -529,20 +590,23 @@ fn detect_opening_bridge_gap(
         return false;
     };
 
-    let opening: String = text.chars().take(350).collect();
+    let opening = first_chars(text, 420);
     let normalized_opening = normalize_text(&opening);
     if normalized_opening.is_empty() {
         return true;
     }
 
-    let tail: String = excerpt
-        .chars()
-        .rev()
-        .take(260)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let tail = last_chars(excerpt, 320);
+    if let Some(replayed) = opening_replays_tail(&opening, &tail) {
+        issues.push(make_issue(
+            "opening_bridge_recap",
+            QualitySeverity::Warning,
+            "本章开头疑似复述上一章尾段，读感可能像重新开场而不是翻页续写。",
+            Some(truncate_chars(&replayed, 180)),
+            "保留上一章造成的结果或人物反应，删去重复的环境、站位、物件状态和人物介绍。",
+        ));
+    }
+
     let keywords = unique_keywords(&tail, 2, 18);
     let matched_keywords = keywords
         .iter()
@@ -552,13 +616,13 @@ fn detect_opening_bridge_gap(
         .into_iter()
         .any(|chunk| normalized_opening.contains(&chunk));
 
-    if matched_keywords == 0 && !chunk_matched {
+    if matched_keywords == 0 && !chunk_matched && starts_with_scene_reset(&opening) {
         issues.push(make_issue(
             "opening_bridge_missing",
             QualitySeverity::Warning,
-            "本章开头没有明显承接上一章尾部关键词，可能存在章节断裂。",
+            "本章开头像重新铺场，缺少上一章动作结果、人物反应或未完成问题的直接承接。",
             Some(truncate_chars(excerpt, 160)),
-            "人工确认开头是否自然承接；如确实断裂，请补写上一章余波、地点、动作或在场人物。",
+            "让第一段承接上一章最后动作造成的结果或人物即时反应；环境描写只保留新变化，避免重置镜头。",
         ));
     }
 
@@ -1908,7 +1972,7 @@ mod tests {
     }
 
     #[test]
-    fn warns_when_opening_bridge_keywords_are_missing() {
+    fn warns_when_opening_bridge_restarts_scene_without_continuity() {
         let context = QualityContext {
             opening_bridge_excerpt: Some(
                 "上一章末尾，沈砚在城北水闸前点燃铜符，林照听见暗渠深处传来钟声。".to_string(),
@@ -1917,7 +1981,7 @@ mod tests {
             rule_config: None,
             ..Default::default()
         };
-        let story = "<story>天亮时，南山的桃花开得正盛。少女沿着山路慢慢走来，篮中放着刚采下的草药。</story>";
+        let story = "<story>海风掠过沙滩，远处的白浪一层层推来。一个陌生少女沿着山路慢慢走来，篮中放着刚采下的草药。</story>";
         let report = analyze_write_quality(
             "",
             Some(story),
@@ -1932,6 +1996,60 @@ mod tests {
             .issues
             .iter()
             .any(|issue| issue.code == "opening_bridge_missing"));
+    }
+
+    #[test]
+    fn accepts_action_continuation_without_keyword_replay() {
+        let context = QualityContext {
+            opening_bridge_excerpt: Some(
+                "上一章末尾，沈砚在城北水闸前点燃铜符，林照听见暗渠深处传来钟声。".to_string(),
+            ),
+            required_beats: None,
+            rule_config: None,
+            ..Default::default()
+        };
+        let story = "<story>那声响没有停。沈砚把手从符火旁收回来，指腹被烫得发红，却先看向林照的眼睛。</story>";
+        let report = analyze_write_quality(
+            "",
+            Some(story),
+            Some(100),
+            true,
+            Some("stop"),
+            Some(&context),
+        );
+
+        assert!(report.metrics.opening_bridge_checked);
+        assert!(!report
+            .issues
+            .iter()
+            .any(|issue| issue.code == "opening_bridge_missing"));
+    }
+
+    #[test]
+    fn warns_when_opening_replays_previous_tail() {
+        let context = QualityContext {
+            opening_bridge_excerpt: Some(
+                "黑船在浅滩外缓缓减速，船首激起白色的浪花。\n船头站着一个人，灰袍，腰间挂着一枚青玉佩。\n张执事。\n他身后还站着两个人。".to_string(),
+            ),
+            required_beats: None,
+            rule_config: None,
+            ..Default::default()
+        };
+        let story = "<story>黑船在浅滩外缓缓减速，船首激起白色的浪花。船头站着一个人，灰袍，腰间挂着一枚青玉佩。张执事没有立刻开口。</story>";
+        let report = analyze_write_quality(
+            "",
+            Some(story),
+            Some(100),
+            true,
+            Some("stop"),
+            Some(&context),
+        );
+
+        assert!(report.metrics.opening_bridge_checked);
+        assert!(report
+            .issues
+            .iter()
+            .any(|issue| issue.code == "opening_bridge_recap"));
     }
 
     #[test]
