@@ -101,6 +101,16 @@ export async function loadProject(path: string): Promise<LoadProjectResult> {
     }
 }
 
+/** 更新当前项目书名，并同步 outline.yaml 与 config/theme.yaml */
+export async function updateProjectBookTitle(projectPath: string, title: string): Promise<GenericResult> {
+    try {
+        return await invoke<GenericResult>('update_project_book_title', { projectPath, title });
+    } catch (error) {
+        console.error('Update project book title error:', error);
+        return { success: false, error: String(error) };
+    }
+}
+
 /** 检查公开更新通道，并由后端按当前平台挑选最合适安装包 */
 export async function checkAppUpdate(channelUrl?: string): Promise<AppUpdateInfo | null> {
     try {

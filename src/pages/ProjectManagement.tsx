@@ -1,8 +1,8 @@
 import { useState, useEffect } from 'react';
 import { useAppStore } from '../store';
 import { motion } from 'framer-motion';
-import { FolderOpen, FileText, Plus, Database, Settings, Search, Download, Clock, BookOpen, Layers, Hash, Upload } from 'lucide-react';
-import { loadProject, buildProjectTxt, exportProjectToTxt, listMobileProjects, exportMobileProjectBackup, importMobileProjectBackup, type MobileProjectEntry } from '../lib/api';
+import { FolderOpen, FileText, Plus, Database, Settings, Search, Download, Clock, BookOpen, Layers, Hash, Upload, Pencil, Check, X, Loader2 } from 'lucide-react';
+import { loadProject, updateProjectBookTitle, buildProjectTxt, exportProjectToTxt, listMobileProjects, exportMobileProjectBackup, importMobileProjectBackup, type MobileProjectEntry } from '../lib/api';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { writeTextFile } from '@tauri-apps/plugin-fs';
 import { invoke } from '@tauri-apps/api/core';
@@ -46,6 +46,9 @@ export function ProjectManagement() {
     const [mobileProjects, setMobileProjects] = useState<MobileProjectEntry[]>([]);
     const [mobileBackupBusy, setMobileBackupBusy] = useState(false);
     const [mobileTxtBusy, setMobileTxtBusy] = useState(false);
+    const [isEditingTitle, setIsEditingTitle] = useState(false);
+    const [titleDraft, setTitleDraft] = useState('');
+    const [titleSaving, setTitleSaving] = useState(false);
 
     // 加载项目元信息
     useEffect(() => {
@@ -80,6 +83,11 @@ export function ProjectManagement() {
             cancelled = true;
         };
     }, [isMobile, projectPath]);
+
+    useEffect(() => {
+        setTitleDraft(bookTitle || '');
+        setIsEditingTitle(false);
+    }, [bookTitle, projectPath]);
 
     const handleLoadProject = async (path?: string) => {
         const targetPath = path || pathInput.trim();
@@ -147,6 +155,50 @@ export function ProjectManagement() {
         } finally {
             if (isMobile) setMobileTxtBusy(false);
             else setLoading(false);
+        }
+    };
+
+    const beginEditTitle = () => {
+        setTitleDraft(bookTitle || '');
+        setIsEditingTitle(true);
+    };
+
+    const cancelEditTitle = () => {
+        setTitleDraft(bookTitle || '');
+        setIsEditingTitle(false);
+    };
+
+    const handleSaveTitle = async () => {
+        if (!projectPath) return;
+        const nextTitle = titleDraft.trim();
+        if (!nextTitle) {
+            await appAlert({ title: '书名不能为空', message: '请输入新的书名后再保存。', variant: 'warning' });
+            return;
+        }
+        if (nextTitle === (bookTitle || '').trim()) {
+            setIsEditingTitle(false);
+            return;
+        }
+
+        setTitleSaving(true);
+        try {
+            const res = await updateProjectBookTitle(projectPath, nextTitle);
+            if (!res.success) {
+                await appAlert({ title: '修改失败', message: res.error || '后端未返回具体错误。', variant: 'error' });
+                return;
+            }
+            const savedTitle = (res.data || nextTitle).trim();
+            setBookTitle(savedTitle);
+            setTitleDraft(savedTitle);
+            setIsEditingTitle(false);
+            if (isMobile) {
+                void refreshMobileProjects();
+            }
+            await appAlert({ title: '书名已更新', message: `当前项目书名已改为《${savedTitle}》。`, variant: 'success' });
+        } catch (e: any) {
+            await appAlert({ title: '修改异常', message: String(e?.message || e), variant: 'error' });
+        } finally {
+            setTitleSaving(false);
         }
     };
 
@@ -237,7 +289,7 @@ export function ProjectManagement() {
 
                             {/* 项目元信息卡片 */}
                             {projectMeta && (
-                                <div className="grid grid-cols-3 gap-3 mt-4">
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-4">
                                     <div className="bg-background/60 rounded-xl p-3 border border-border/30">
                                         <Layers className="w-4 h-4 text-primary mx-auto mb-1" />
                                         <div className="text-lg font-bold text-foreground">{projectMeta.volumeCount}</div>
@@ -257,6 +309,60 @@ export function ProjectManagement() {
                                     </div>
                                 </div>
                             )}
+
+                            <div className="rounded-2xl border border-border/40 bg-background/50 p-4 text-left">
+                                <div className="mb-2 flex items-center justify-between gap-3">
+                                    <div>
+                                        <div className="text-xs font-semibold text-muted-foreground">书名</div>
+                                        <div className="text-sm font-bold text-foreground truncate" title={bookTitle || '-'}>
+                                            {bookTitle || '-'}
+                                        </div>
+                                    </div>
+                                    {!isEditingTitle && (
+                                        <button
+                                            onClick={beginEditTitle}
+                                            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-secondary px-3 text-xs font-medium text-secondary-foreground transition-colors hover:bg-secondary/80"
+                                        >
+                                            <Pencil className="h-3.5 w-3.5" />
+                                            修改
+                                        </button>
+                                    )}
+                                </div>
+                                {isEditingTitle && (
+                                    <div className="flex flex-col gap-2 sm:flex-row">
+                                        <input
+                                            value={titleDraft}
+                                            onChange={(e) => setTitleDraft(e.target.value)}
+                                            onKeyDown={(e) => {
+                                                if (e.key === 'Enter') void handleSaveTitle();
+                                                if (e.key === 'Escape') cancelEditTitle();
+                                            }}
+                                            disabled={titleSaving}
+                                            maxLength={80}
+                                            className="min-w-0 flex-1 rounded-xl border border-border/60 bg-background px-3 py-2 text-sm font-medium text-foreground outline-none focus:border-primary focus:ring-2 focus:ring-primary/15 disabled:opacity-60"
+                                            autoFocus
+                                        />
+                                        <div className="flex gap-2">
+                                            <button
+                                                onClick={handleSaveTitle}
+                                                disabled={titleSaving}
+                                                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-60 sm:flex-none"
+                                            >
+                                                {titleSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+                                                保存
+                                            </button>
+                                            <button
+                                                onClick={cancelEditTitle}
+                                                disabled={titleSaving}
+                                                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-secondary px-4 py-2 text-sm font-medium text-secondary-foreground transition-colors hover:bg-secondary/80 disabled:opacity-60 sm:flex-none"
+                                            >
+                                                <X className="h-4 w-4" />
+                                                取消
+                                            </button>
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
 
                             <div className="flex flex-col justify-center gap-3 sm:flex-row sm:space-x-0 mt-6">
                                 <button

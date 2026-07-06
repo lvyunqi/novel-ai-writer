@@ -1,6 +1,7 @@
 # Development Memory
 
 ## Current State
+- Project book titles can be edited from Project Management; saves update `outline.yaml`, `config/theme.yaml`, and the live app store title used by sidebar/mobile navigation.
 - Streaming LLM/SSE responses now use incremental UTF-8 decoding across chunks for Chat Completions, OpenAI Responses, and Skill analysis, preventing split Chinese characters from becoming `�`.
 - Writing Quality Gate now blocks garbled text markers such as `�/��`, `锟斤拷`, mojibake fragments, and suspicious control characters so corrupted prose cannot silently enter saves or long-term memory.
 - Writing Agent four-stage modernization is locally implemented and verified: provider capabilities, strict tool schemas, staged tool state machine, deterministic context pack, and model-specific fallbacks.
@@ -81,6 +82,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added book-title editing: a new `update_project_book_title` command validates and persists titles, the frontend API exposes it, and Project Management provides edit/save/cancel controls with loading and success/error feedback.
 - Fixed garbled-symbol generation and review gaps: backend streaming no longer decodes each network chunk lossy, Skill analysis retries on UTF-8 stream corruption instead of persisting damaged analysis, local quality checks block replacement/mojibake characters, AI review prompt explicitly checks broken words such as `自��的`, and frontend quality metrics include garbled-text counters.
 - Added selectable OpenAI Responses streaming protocol: Settings persists a `chat_completions` / `responses` protocol switch, generic frontend `chat_stream` callers pass it through, backend normalizes `/v1/responses`, builds Responses request bodies with `instructions` / `input` / `max_output_tokens`, translates `response.output_text.delta` SSE events into existing token events, and parses nested Responses usage/cache telemetry.
 - Clarified context-cache read/write reporting after official docs review: backend usage parsing now stores `cache_read_tokens` and `cache_write_tokens`, stats preserve old `cached_tokens` history, and the Writing Progress UI shows cache reads plus miss/write estimates instead of a single ambiguous cache line.
@@ -164,9 +166,12 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Run one real debug-mode generation against a provider that previously produced `��`, and confirm the stream no longer emits replacement characters while Quality Gate blocks any remaining corrupted text.
+- Consider moving the inline book-title editor into a compact reusable metadata editor if more project-level fields such as author, genre, or target chapters become editable.
 
 ## Verification Baseline
+- `cargo check --manifest-path src-tauri\Cargo.toml` passed for book-title editing.
+- `cargo test --manifest-path src-tauri\Cargo.toml --lib --no-run` passed for book-title editing.
+- `npm run build` passed for book-title editing with the existing large Vite chunk warning.
 - `rustfmt --edition 2021 src-tauri\src\commands\llm_shared.rs src-tauri\src\commands\skill.rs src-tauri\src\commands\write_quality.rs` passed for streaming UTF-8 decoding and garbled-text Quality Gate.
 - `cargo check --manifest-path src-tauri\Cargo.toml` passed for streaming UTF-8 decoding and garbled-text Quality Gate.
 - `cargo test --manifest-path src-tauri\Cargo.toml --lib --no-run` passed for the new decoder/quality tests; direct filtered test execution still compiles but cannot start on this Windows host with the known `STATUS_ENTRYPOINT_NOT_FOUND`.

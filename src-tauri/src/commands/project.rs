@@ -512,6 +512,78 @@ pub async fn export_project_to_txt(
 }
 
 /// 加载或初始化本地小说项目
+fn read_yaml_value(path: &Path) -> Result<serde_json::Value, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|err| format!("读取 {} 失败: {}", path.display(), err))?;
+    serde_yaml::from_str::<serde_json::Value>(&content)
+        .map_err(|err| format!("解析 {} 失败: {}", path.display(), err))
+}
+
+fn write_yaml_value(path: &Path, value: &serde_json::Value) -> Result<(), String> {
+    let content = serde_yaml::to_string(value)
+        .map_err(|err| format!("序列化 {} 失败: {}", path.display(), err))?;
+    std::fs::write(path, content).map_err(|err| format!("写入 {} 失败: {}", path.display(), err))
+}
+
+/// 更新项目书名，并同步 outline.yaml 与 config/theme.yaml。
+#[tauri::command]
+pub async fn update_project_book_title(
+    project_path: String,
+    title: String,
+) -> Result<GenericResult, String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some("书名不能为空".to_string()),
+        });
+    }
+    if trimmed.chars().count() > 80 {
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some("书名过长，请控制在 80 个字符以内".to_string()),
+        });
+    }
+
+    let project_dir = Path::new(&project_path);
+    if !project_dir.is_dir() {
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some("项目路径不存在或不是目录".to_string()),
+        });
+    }
+
+    let outline_path = project_dir.join("outline.yaml");
+    if !outline_path.exists() {
+        return Ok(GenericResult {
+            success: false,
+            data: None,
+            error: Some("未找到 outline.yaml，无法更新项目书名".to_string()),
+        });
+    }
+
+    let title_value = serde_json::Value::String(trimmed.to_string());
+    let mut outline = read_yaml_value(&outline_path)?;
+    outline["title"] = title_value.clone();
+    write_yaml_value(&outline_path, &outline)?;
+
+    let theme_path = project_dir.join("config").join("theme.yaml");
+    if theme_path.exists() {
+        let mut theme = read_yaml_value(&theme_path)?;
+        theme["title"] = title_value;
+        write_yaml_value(&theme_path, &theme)?;
+    }
+
+    Ok(GenericResult {
+        success: true,
+        data: Some(trimmed.to_string()),
+        error: None,
+    })
+}
+
 #[tauri::command]
 pub async fn load_project(path: String) -> Result<LoadProjectResult, String> {
     let project_path = Path::new(&path);

@@ -19,6 +19,7 @@ pub fn run() {
             commands::llm::fetch_models,
             commands::llm::chat_stream,
             commands::project::load_project,
+            commands::project::update_project_book_title,
             commands::project::check_app_update,
             commands::project::build_project_txt,
             commands::project::export_project_to_txt,
