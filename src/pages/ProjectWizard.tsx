@@ -817,7 +817,7 @@ function parseProjectThemeFromText(fullText: string): ProjectThemeParseResult {
 }
 
 export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
-    const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, setProjectPath, setBookTitle, setActivePanel } = useAppStore();
+    const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmApiProtocol, llmMaxTokens, setProjectPath, setBookTitle, setActivePanel } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const isMobile = isMobilePlatform();
@@ -913,6 +913,7 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
                 proxyUrl: llmProxyUrl,
                 llmDebugEnabled,
                 llmLongContextEnabled,
+                llmApiProtocol,
                 messages: [{ role: 'user', content: prompt }],
                 temperature: 0.7,
                 maxTokens: normalizeMaxTokens(llmMaxTokens),

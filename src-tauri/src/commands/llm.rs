@@ -3,9 +3,11 @@ use tauri::Emitter;
 
 use super::common::GenericResult;
 use super::llm_shared::{
-    build_chat_completion_body, build_http_client, build_streaming_client, emit_llm_debug_log,
-    normalize_chat_url, normalize_openai_compatible_endpoint, send_streaming_request_with_options,
-    LlmDebugConfig, LlmProxyConfig, StreamEmitOptions, DEFAULT_LLM_MAX_TOKENS,
+    build_chat_completion_body, build_http_client, build_responses_body, build_streaming_client,
+    emit_llm_debug_log, normalize_chat_url, normalize_openai_compatible_endpoint,
+    normalize_responses_url, send_responses_streaming_request_with_options,
+    send_streaming_request_with_options, LlmDebugConfig, LlmProxyConfig, StreamEmitOptions,
+    DEFAULT_LLM_MAX_TOKENS,
 };
 use super::stats::record_llm_token_usage;
 
@@ -133,38 +135,68 @@ pub async fn chat_stream(
     proxy_url: Option<String>,
     llm_debug_enabled: Option<bool>,
     llm_long_context_enabled: Option<bool>,
+    llm_api_protocol: Option<String>,
 ) -> Result<GenericResult, String> {
-    let api_url = normalize_chat_url(&endpoint);
-    eprintln!("[chat_stream] URL={}, model={}", api_url, model);
+    let use_responses_api = llm_api_protocol
+        .as_deref()
+        .map(|protocol| protocol.eq_ignore_ascii_case("responses"))
+        .unwrap_or(false);
+    let api_url = if use_responses_api {
+        normalize_responses_url(&endpoint)
+    } else {
+        normalize_chat_url(&endpoint)
+    };
+    eprintln!(
+        "[chat_stream] URL={}, model={}, protocol={}",
+        api_url,
+        model,
+        if use_responses_api {
+            "responses"
+        } else {
+            "chat_completions"
+        }
+    );
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     // 长上下文只影响上下文包策略，输出预算统一由 max_tokens/设置页控制。
     let _ = llm_long_context_enabled;
+    let max_tokens = max_tokens.unwrap_or(DEFAULT_LLM_MAX_TOKENS);
 
-    let body = build_chat_completion_body(
-        model,
-        serde_json::json!(messages),
-        temperature.unwrap_or(0.7),
-        max_tokens.unwrap_or(DEFAULT_LLM_MAX_TOKENS),
-        true,
-        None,
-    );
+    let body = if use_responses_api {
+        build_responses_body(model, serde_json::json!(messages), max_tokens, true)
+    } else {
+        build_chat_completion_body(
+            model,
+            serde_json::json!(messages),
+            temperature.unwrap_or(0.7),
+            max_tokens,
+            true,
+            None,
+        )
+    };
 
     let client = build_streaming_client(&proxy_config)?;
 
-    match send_streaming_request_with_options(
-        &app,
-        &client,
-        &api_url,
-        &api_key,
-        &body,
-        StreamEmitOptions {
-            emit_content: true,
-            emit_reasoning: true,
-            debug: LlmDebugConfig::new(llm_debug_enabled, "chat_stream"),
-        },
-    )
-    .await
-    {
+    let emit_options = StreamEmitOptions {
+        emit_content: true,
+        emit_reasoning: true,
+        debug: LlmDebugConfig::new(llm_debug_enabled, "chat_stream"),
+    };
+    let stream_result = if use_responses_api {
+        send_responses_streaming_request_with_options(
+            &app,
+            &client,
+            &api_url,
+            &api_key,
+            &body,
+            emit_options,
+        )
+        .await
+    } else {
+        send_streaming_request_with_options(&app, &client, &api_url, &api_key, &body, emit_options)
+            .await
+    };
+
+    match stream_result {
         Ok(result) => {
             if let (Some(project_path), Some(usage)) =
                 (project_path.as_deref(), result.usage.as_ref())

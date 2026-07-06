@@ -445,7 +445,7 @@ function getVolumeWorkflowState(outline: OutlineNode[], selectedNode?: OutlineNo
 }
 
 export function OutlineEditor() {
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, setActivePanel, setPendingChapterId } = useAppStore();
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmApiProtocol, llmMaxTokens, setActivePanel, setPendingChapterId } = useAppStore();
     const isMobile = isMobilePlatform();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
@@ -644,6 +644,7 @@ export function OutlineEditor() {
                 proxyUrl: llmProxyUrl,
                 llmDebugEnabled,
                 llmLongContextEnabled,
+                llmApiProtocol,
                 messages: [{ role: 'user', content: prompt }],
                 temperature: 0.7,
                 maxTokens: normalizeMaxTokens(llmMaxTokens),
@@ -743,6 +744,7 @@ ${contextPack}
                 proxyUrl: llmProxyUrl,
                 llmDebugEnabled,
                 llmLongContextEnabled,
+                llmApiProtocol,
                 messages: [{ role: 'user', content: prompt }],
                 temperature: 0.7,
                 maxTokens: normalizeMaxTokens(llmMaxTokens),
@@ -957,6 +959,7 @@ ${targetList}
                         proxyUrl: llmProxyUrl,
                         llmDebugEnabled,
                         llmLongContextEnabled,
+                        llmApiProtocol,
                         messages: [
                             { role: 'system', content: '你是一个小说策划助手。你必须直接输出合法的原始 JSON 数组，禁止使用 Markdown 格式、代码围栏或任何非 JSON 文字。' },
                             { role: 'user', content: prompt }
@@ -1098,6 +1101,7 @@ ${chapterList}
                         proxyUrl: llmProxyUrl,
                         llmDebugEnabled,
                         llmLongContextEnabled,
+                        llmApiProtocol,
                         messages: [
                             { role: 'system', content: '你是一个小说命名助手。你必须直接输出合法的原始 JSON 数组，禁止使用 Markdown 格式、代码围栏或任何非 JSON 文字。' },
                             { role: 'user', content: prompt }

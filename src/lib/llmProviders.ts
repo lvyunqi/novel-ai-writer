@@ -1,4 +1,5 @@
 export type LlmProvider = 'openai' | 'deepseek' | 'custom'
+export type LlmApiProtocol = 'chat_completions' | 'responses'
 
 export interface LlmProviderPreset {
     id: LlmProvider
@@ -11,6 +12,24 @@ export interface LlmProviderPreset {
 export const DEFAULT_LLM_MAX_TOKENS = 32000
 export const LLM_MAX_TOKENS_MIN = 1
 export const LLM_MAX_TOKENS_TRANSPORT_MAX = 4_294_967_295
+export const DEFAULT_LLM_API_PROTOCOL: LlmApiProtocol = 'chat_completions'
+
+export const LLM_API_PROTOCOL_OPTIONS: Array<{
+    id: LlmApiProtocol
+    label: string
+    description: string
+}> = [
+    {
+        id: 'chat_completions',
+        label: 'Chat Completions 兼容流',
+        description: '默认协议，适合 OpenAI-compatible 网关、DeepSeek、Qwen、Kimi、MiniMax、Grok 等兼容接口。',
+    },
+    {
+        id: 'responses',
+        label: 'OpenAI Responses API',
+        description: 'OpenAI 官方新流式协议，当前用于通用聊天/初始化/大纲流式生成；带工具调用的写作 Agent 仍走兼容流。',
+    },
+]
 
 export const LLM_PROVIDER_PRESETS: Record<LlmProvider, LlmProviderPreset> = {
     openai: {

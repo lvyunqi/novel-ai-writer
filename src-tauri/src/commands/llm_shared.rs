@@ -20,6 +20,7 @@ pub const DEFAULT_LLM_MAX_TOKENS: u32 = 32000;
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatibleEndpoint {
     pub chat_url: String,
+    pub responses_url: String,
     pub models_url: String,
 }
 
@@ -378,6 +379,8 @@ pub fn normalize_openai_compatible_endpoint(endpoint: &str) -> OpenAiCompatibleE
     let raw = endpoint.trim().trim_end_matches('/').to_string();
     let base_url = if raw.ends_with("/chat/completions") {
         raw.trim_end_matches("/chat/completions").to_string()
+    } else if raw.ends_with("/responses") {
+        raw.trim_end_matches("/responses").to_string()
     } else if raw.ends_with("/chat") {
         raw.trim_end_matches("/chat").to_string()
     } else {
@@ -386,6 +389,7 @@ pub fn normalize_openai_compatible_endpoint(endpoint: &str) -> OpenAiCompatibleE
 
     OpenAiCompatibleEndpoint {
         chat_url: format!("{}/chat/completions", base_url),
+        responses_url: format!("{}/responses", base_url),
         models_url: format!("{}/models", base_url),
     }
 }
@@ -393,6 +397,11 @@ pub fn normalize_openai_compatible_endpoint(endpoint: &str) -> OpenAiCompatibleE
 /// 规范化端点 URL，确保以 `/chat/completions` 结尾
 pub fn normalize_chat_url(endpoint: &str) -> String {
     normalize_openai_compatible_endpoint(endpoint).chat_url
+}
+
+/// Normalize an OpenAI base URL or full endpoint to the Responses API path.
+pub fn normalize_responses_url(endpoint: &str) -> String {
+    normalize_openai_compatible_endpoint(endpoint).responses_url
 }
 
 /// 构建 OpenAI-compatible 请求体，并按供应商能力决定是否附加 JSON 输出约束。
@@ -455,7 +464,79 @@ pub fn build_chat_completion_body_with_capabilities(
     body
 }
 
-/// 根据用户设置为 reqwest 客户端附加代理。
+/// Build a first-stage OpenAI Responses request for generic streaming flows.
+///
+/// Tool-calling writing agents still use Chat Completions because Responses
+/// tool-call streaming has a different event model and requires its own state
+/// machine.
+pub fn build_responses_body(
+    model: String,
+    messages: serde_json::Value,
+    max_tokens: u32,
+    stream: bool,
+) -> serde_json::Value {
+    let mut instructions: Vec<String> = Vec::new();
+    let mut input: Vec<serde_json::Value> = Vec::new();
+
+    if let Some(items) = messages.as_array() {
+        for item in items {
+            let role = item
+                .get("role")
+                .and_then(|value| value.as_str())
+                .unwrap_or("user")
+                .trim()
+                .to_ascii_lowercase();
+            let content = item
+                .get("content")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!(""));
+
+            if role == "system" || role == "developer" {
+                match content {
+                    serde_json::Value::String(text) if !text.trim().is_empty() => {
+                        instructions.push(text)
+                    }
+                    other if !other.is_null() => instructions.push(other.to_string()),
+                    _ => {}
+                }
+                continue;
+            }
+
+            let response_role = if role == "assistant" {
+                "assistant"
+            } else {
+                "user"
+            };
+
+            input.push(serde_json::json!({
+                "role": response_role,
+                "content": content,
+            }));
+        }
+    }
+
+    if input.is_empty() {
+        input.push(serde_json::json!({
+            "role": "user",
+            "content": "",
+        }));
+    }
+
+    let mut body = serde_json::json!({
+        "model": model,
+        "input": input,
+        "stream": stream,
+        "max_output_tokens": max_tokens,
+    });
+
+    if !instructions.is_empty() {
+        body["instructions"] = serde_json::json!(instructions.join("\n\n"));
+    }
+
+    body
+}
+
+/// 根据用户设置为 reqwest 客户端附加代理配置。
 ///
 /// reqwest 支持 `http://`、`https://`、`socks5://` 等 URL；这里保留原始错误，
 /// 便于前端提示代理格式或连接问题。
@@ -975,6 +1056,298 @@ async fn send_streaming_request_once(
 }
 
 /// 构建包含 tool_calls 数组的 assistant 消息 JSON
+fn response_event_type(event_name: Option<&str>, json: &serde_json::Value) -> String {
+    event_name
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_string())
+        .or_else(|| {
+            json.get("type")
+                .and_then(|value| value.as_str())
+                .map(|value| value.to_string())
+        })
+        .unwrap_or_default()
+}
+
+pub fn extract_responses_text_delta(
+    event_name: Option<&str>,
+    json: &serde_json::Value,
+) -> Option<String> {
+    let event_type = response_event_type(event_name, json);
+    if event_type == "response.output_text.delta" {
+        return json
+            .get("delta")
+            .and_then(|value| value.as_str())
+            .map(|value| value.to_string());
+    }
+
+    if event_type == "response.output_text.done" {
+        return json
+            .get("text")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_string());
+    }
+
+    None
+}
+
+pub fn parse_token_usage_from_responses_event(
+    event_json: &serde_json::Value,
+    api_url: &str,
+    fallback_model: &str,
+    label: &str,
+) -> Option<LlmTokenUsage> {
+    parse_token_usage_from_response(event_json, api_url, fallback_model, label).or_else(|| {
+        event_json.get("response").and_then(|response| {
+            parse_token_usage_from_response(response, api_url, fallback_model, label)
+        })
+    })
+}
+
+fn responses_event_error_message(event_type: &str, json: &serde_json::Value) -> Option<String> {
+    if !(event_type == "error"
+        || event_type == "response.failed"
+        || event_type == "response.incomplete")
+    {
+        return None;
+    }
+
+    let direct_message = json
+        .get("error")
+        .and_then(|error| error.get("message").or(Some(error)))
+        .and_then(|value| value.as_str())
+        .map(|value| value.to_string());
+    if direct_message.is_some() {
+        return direct_message;
+    }
+
+    json.get("response")
+        .and_then(|response| {
+            response
+                .get("error")
+                .and_then(|error| error.get("message").or(Some(error)))
+                .and_then(|value| value.as_str())
+                .map(|value| value.to_string())
+                .or_else(|| {
+                    response
+                        .get("incomplete_details")
+                        .and_then(|details| details.get("reason"))
+                        .and_then(|value| value.as_str())
+                        .map(|value| value.to_string())
+                })
+        })
+        .or_else(|| Some(json.to_string()))
+}
+
+/// Stream an OpenAI official Responses API request and translate text events
+/// into the existing frontend chat-token/chat-done event channel.
+pub async fn send_responses_streaming_request_with_options(
+    app: &tauri::AppHandle,
+    client: &reqwest::Client,
+    api_url: &str,
+    api_key: &str,
+    body: &serde_json::Value,
+    emit_options: StreamEmitOptions,
+) -> Result<StreamRoundResult, String> {
+    eprintln!(
+        "[llm_shared] send_responses_streaming_request -> POST {}",
+        api_url
+    );
+    let started_at = Instant::now();
+    emit_llm_debug_log(
+        app,
+        &emit_options.debug,
+        "request",
+        "POST",
+        api_url,
+        Some(body),
+        None,
+        None,
+        None,
+    );
+
+    let response = client
+        .post(api_url)
+        .header("Authorization", format!("Bearer {}", api_key))
+        .header("Content-Type", "application/json")
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| {
+            let msg = format!("请求失败: {}", e);
+            emit_llm_debug_log(
+                app,
+                &emit_options.debug,
+                "error",
+                "POST",
+                api_url,
+                Some(body),
+                None,
+                Some(started_at.elapsed().as_millis()),
+                Some(serde_json::json!({ "error": msg })),
+            );
+            emit_llm_error(app, &msg);
+            msg
+        })?;
+
+    let status = response.status();
+    emit_llm_debug_log(
+        app,
+        &emit_options.debug,
+        "response",
+        "POST",
+        api_url,
+        Some(body),
+        Some(status.as_u16()),
+        Some(started_at.elapsed().as_millis()),
+        None,
+    );
+
+    if !status.is_success() {
+        let body_text = response.text().await.unwrap_or_default();
+        let err = format!("API 错误 HTTP {}: {}", status, body_text);
+        emit_llm_debug_log(
+            app,
+            &emit_options.debug,
+            "error",
+            "POST",
+            api_url,
+            Some(body),
+            Some(status.as_u16()),
+            Some(started_at.elapsed().as_millis()),
+            Some(serde_json::json!({ "error": err, "response_body": body_text })),
+        );
+        emit_llm_error(app, &body_text);
+        return Err(err);
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut buffer = String::new();
+    let mut content = String::new();
+    let mut finish_reason: Option<String> = None;
+    let mut terminal_error: Option<String> = None;
+    let request_model = body
+        .get("model")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut token_usage: Option<LlmTokenUsage> = None;
+    let mut current_event: Option<String> = None;
+    let read_timeout = std::time::Duration::from_secs(120);
+    let mut is_done = false;
+
+    while !is_done {
+        let chunk_result = match tokio::time::timeout(read_timeout, stream.next()).await {
+            Ok(Some(result)) => result,
+            Ok(None) => break,
+            Err(_) => {
+                if !content.is_empty() {
+                    break;
+                }
+                return Err("STALL: 服务端超过 120 秒无响应数据".to_string());
+            }
+        };
+
+        let chunk = chunk_result.map_err(|e| format!("流中断: {}", e))?;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].trim().to_string();
+            buffer = buffer[pos + 1..].to_string();
+
+            if line.is_empty() || line.starts_with(':') {
+                continue;
+            }
+
+            if let Some(event) = line.strip_prefix("event:") {
+                current_event = Some(event.trim().to_string());
+                continue;
+            }
+
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                is_done = true;
+                break;
+            }
+
+            let Ok(json) = serde_json::from_str::<serde_json::Value>(data) else {
+                current_event = None;
+                continue;
+            };
+            let event_type = response_event_type(current_event.as_deref(), &json);
+
+            if let Some(usage) = parse_token_usage_from_responses_event(
+                &json,
+                api_url,
+                &request_model,
+                &emit_options.debug.label,
+            ) {
+                token_usage = Some(usage);
+            }
+
+            if let Some(err) = responses_event_error_message(&event_type, &json) {
+                terminal_error = Some(err);
+                is_done = true;
+                break;
+            }
+
+            if let Some(delta) = extract_responses_text_delta(current_event.as_deref(), &json) {
+                if event_type == "response.output_text.done" && !content.is_empty() {
+                    current_event = None;
+                    continue;
+                }
+                content.push_str(&delta);
+                if emit_options.emit_content {
+                    let _ = app.emit("chat-token", delta);
+                }
+            }
+
+            if event_type == "response.completed" || event_type == "response.done" {
+                finish_reason = Some("completed".to_string());
+                is_done = true;
+                break;
+            }
+
+            current_event = None;
+        }
+    }
+
+    emit_llm_debug_log(
+        app,
+        &emit_options.debug,
+        "stream_complete",
+        "POST",
+        api_url,
+        Some(body),
+        Some(200),
+        Some(started_at.elapsed().as_millis()),
+        Some(serde_json::json!({
+            "protocol": "responses",
+            "content_chars": content.chars().count(),
+            "finish_reason": finish_reason,
+            "token_usage": token_usage.as_ref(),
+            "terminal_error": terminal_error,
+        })),
+    );
+
+    if content.is_empty() {
+        if let Some(err) = terminal_error {
+            emit_llm_error(app, &err);
+            return Err(err);
+        }
+    }
+
+    Ok(StreamRoundResult {
+        content,
+        reasoning_content: String::new(),
+        tool_calls: Vec::new(),
+        usage: token_usage,
+    })
+}
+
 pub fn build_assistant_tool_message(
     content: &str,
     reasoning_content: &str,
@@ -2020,5 +2393,101 @@ mod tests {
         assert!(context_tool["function"]["parameters"]
             .get("additionalProperties")
             .is_none());
+    }
+
+    #[test]
+    fn responses_url_normalizes_base_and_full_endpoints() {
+        assert_eq!(
+            normalize_responses_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            normalize_responses_url("https://api.openai.com/v1/chat/completions"),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            normalize_responses_url("https://api.openai.com/v1/responses"),
+            "https://api.openai.com/v1/responses"
+        );
+    }
+
+    #[test]
+    fn responses_body_splits_instructions_and_input_messages() {
+        let body = build_responses_body(
+            "gpt-5".to_string(),
+            serde_json::json!([
+                { "role": "system", "content": "system rules" },
+                { "role": "developer", "content": "developer rules" },
+                { "role": "user", "content": "hello" },
+                { "role": "assistant", "content": "hi" }
+            ]),
+            32000,
+            true,
+        );
+
+        assert_eq!(body["model"], serde_json::json!("gpt-5"));
+        assert_eq!(body["stream"], serde_json::json!(true));
+        assert_eq!(body["max_output_tokens"], serde_json::json!(32000));
+        assert_eq!(
+            body["instructions"],
+            serde_json::json!("system rules\n\ndeveloper rules")
+        );
+        assert_eq!(
+            body["input"],
+            serde_json::json!([
+                { "role": "user", "content": "hello" },
+                { "role": "assistant", "content": "hi" }
+            ])
+        );
+    }
+
+    #[test]
+    fn responses_delta_parser_reads_event_name_and_type_fallback() {
+        let named = serde_json::json!({ "delta": "hello" });
+        let typed = serde_json::json!({
+            "type": "response.output_text.delta",
+            "delta": " world"
+        });
+
+        assert_eq!(
+            extract_responses_text_delta(Some("response.output_text.delta"), &named),
+            Some("hello".to_string())
+        );
+        assert_eq!(
+            extract_responses_text_delta(None, &typed),
+            Some(" world".to_string())
+        );
+    }
+
+    #[test]
+    fn responses_usage_parser_reads_nested_response_usage() {
+        let event = serde_json::json!({
+            "type": "response.completed",
+            "response": {
+                "model": "gpt-5",
+                "usage": {
+                    "input_tokens": 1000,
+                    "output_tokens": 200,
+                    "input_tokens_details": { "cached_tokens": 640 },
+                    "output_tokens_details": { "reasoning_tokens": 32 }
+                }
+            }
+        });
+
+        let usage = parse_token_usage_from_responses_event(
+            &event,
+            "https://api.openai.com/v1/responses",
+            "fallback-model",
+            "responses-test",
+        )
+        .expect("Responses usage should parse");
+
+        assert_eq!(usage.provider, "openai");
+        assert_eq!(usage.model, "gpt-5");
+        assert_eq!(usage.prompt_tokens, 1000);
+        assert_eq!(usage.completion_tokens, 200);
+        assert_eq!(usage.cache_read_tokens, 640);
+        assert_eq!(usage.cache_write_tokens, 360);
+        assert_eq!(usage.reasoning_tokens, 32);
     }
 }

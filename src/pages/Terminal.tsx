@@ -27,7 +27,7 @@ export function Terminal() {
             timestamp: new Date().toLocaleTimeString()
         }
     ]);
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens } = useAppStore();
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmApiProtocol, llmMaxTokens } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const [input, setInput] = useState('');
@@ -145,6 +145,7 @@ export function Terminal() {
                 proxyUrl: llmProxyUrl,
                 llmDebugEnabled,
                 llmLongContextEnabled,
+                llmApiProtocol,
                 messages: chatHistory,
                 temperature: 0.7,
                 maxTokens: normalizeMaxTokens(llmMaxTokens),
@@ -161,7 +162,7 @@ export function Terminal() {
             unlistenToken();
             unlistenDone();
         }
-    }, [input, isStreaming, messages, projectPath, fallbackEndpoint, llmApiKey, llmModel, fallbackModel, llmProxyEnabled, llmProxyUrl, llmLongContextEnabled, llmMaxTokens]);
+    }, [input, isStreaming, messages, projectPath, fallbackEndpoint, llmApiKey, llmModel, fallbackModel, llmProxyEnabled, llmProxyUrl, llmLongContextEnabled, llmApiProtocol, llmMaxTokens]);
 
     return (
         <div className="h-full w-full flex flex-col pt-0">

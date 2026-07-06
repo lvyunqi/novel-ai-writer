@@ -75,9 +75,11 @@
 - Summary page can display structured arc-summary details directly, including plot progress, character changes, hooks, timeline/location continuity, tone, constraints, parent merge notes, and next writing focus.
 - OpenAI-compatible context-cache telemetry is always requested for streaming calls: requests include `stream_options.include_usage`, unsupported gateways auto-retry without that field, usage/cached-token fields are parsed across OpenAI/DeepSeek/common aliases, and project stats show token/cache totals.
 - Token/cache telemetry now distinguishes cache read hits from miss/write estimates: OpenAI `cached_tokens` and DeepSeek `prompt_cache_hit_tokens` are surfaced as cache reads, while miss or creation aliases feed a separate write-estimate metric in writing progress stats.
+- Generic `chat_stream` can now switch between default OpenAI-compatible Chat Completions streaming and OpenAI official Responses streaming for Terminal, project initialization, outline expansion, volume deepening, chapter outline batches, and chapter naming; writing Agent/tool-call flows intentionally remain on Chat Completions until Responses tool-call streaming gets its own state machine.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added selectable OpenAI Responses streaming protocol: Settings persists a `chat_completions` / `responses` protocol switch, generic frontend `chat_stream` callers pass it through, backend normalizes `/v1/responses`, builds Responses request bodies with `instructions` / `input` / `max_output_tokens`, translates `response.output_text.delta` SSE events into existing token events, and parses nested Responses usage/cache telemetry.
 - Clarified context-cache read/write reporting after official docs review: backend usage parsing now stores `cache_read_tokens` and `cache_write_tokens`, stats preserve old `cached_tokens` history, and the Writing Progress UI shows cache reads plus miss/write estimates instead of a single ambiguous cache line.
 - Fixed update changelog scope: CNB publishing now fetches tag history before generating release notes, falls back to the release commit only when no previous tag is available, omits duplicate summary lines from manifest changelogs, the update dialog deduplicates notes with a safe fallback, and the current public `v0.2.22` software manifest/index were repaired to contain only the `0.2.21 -> 0.2.22` changes.
 - Added page-turn chapter continuity optimization: ContextPackV2 now separates previous-tail evidence from anti-recap constraints, writing prompt v2.2 prioritizes full previous prose and bans scene-reset/chapter-title openings, Write preview shows last-moment plus avoid-repeat text, and Quality Gate flags both scene reset and tail replay.
@@ -159,9 +161,15 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Evaluate provider-specific OpenAI `prompt_cache_key` / `prompt_cache_retention` controls as an optional advanced setting without sending non-standard cache parameters to generic OpenAI-compatible providers.
+- Design a separate Responses API tool-call streaming state machine for the writing Agent only if we decide to move tool-using正文生成 off the current compatible Chat Completions path.
 
 ## Verification Baseline
+- Official OpenAI Responses streaming docs checked: `stream: true` emits SSE events including `response.output_text.delta`, completed/failed/incomplete terminal events, `input` message lists, `instructions`, `max_output_tokens`, and nested `usage` with cached/reasoning token details.
+- `rustfmt --edition 2021 src-tauri\src\commands\llm_shared.rs src-tauri\src\commands\llm.rs` passed for OpenAI Responses protocol support.
+- `cargo check --manifest-path src-tauri\Cargo.toml` passed for OpenAI Responses protocol support.
+- `cargo test --manifest-path src-tauri\Cargo.toml --lib --no-run` passed for OpenAI Responses protocol support; direct `llm_shared::tests` execution still compiles but cannot start on this Windows host with the known `STATUS_ENTRYPOINT_NOT_FOUND`.
+- `npm run build` passed for OpenAI Responses protocol support with the existing large Vite chunk warning.
+- `git diff --check` passed for OpenAI Responses protocol support with only Windows LF-to-CRLF warnings.
 - Official docs checked: OpenAI Prompt Caching and DeepSeek Context Caching confirm cache hits are reported as `cached_tokens` / `prompt_cache_hit_tokens`, while DeepSeek also reports `prompt_cache_miss_tokens`.
 - `rustfmt --edition 2021 --check src-tauri\src\commands\llm_shared.rs src-tauri\src\commands\stats.rs` passed for cache read/write telemetry.
 - `cargo check --manifest-path src-tauri\Cargo.toml` passed for cache read/write telemetry.

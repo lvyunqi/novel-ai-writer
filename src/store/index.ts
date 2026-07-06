@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import { persist, createJSONStorage, StateStorage } from 'zustand/middleware'
 import { load } from '@tauri-apps/plugin-store'
-import { DEFAULT_LLM_MAX_TOKENS, normalizeMaxTokens, type LlmProvider } from '../lib/llmProviders'
+import { DEFAULT_LLM_API_PROTOCOL, DEFAULT_LLM_MAX_TOKENS, normalizeMaxTokens, type LlmApiProtocol, type LlmProvider } from '../lib/llmProviders'
 
 // 延迟初始化 Tauri 本地文件 Store
 const tauriStorePromise = load('settings.json')
@@ -143,6 +143,8 @@ interface AppState {
     llmDebugEnabled: boolean
     /** 是否允许应用在支持模型上使用长上下文预算 */
     llmLongContextEnabled: boolean
+    /** 通用流式请求协议；写作 Agent 带工具调用路径暂时仍固定使用 Chat Completions */
+    llmApiProtocol: LlmApiProtocol
     /** 模型请求最大输出 token 数 */
     llmMaxTokens: number
     /** 最近的模型请求调试日志，仅保存在内存中 */
@@ -182,6 +184,7 @@ interface AppState {
     setLlmProxyUrl: (url: string) => void
     setLlmDebugEnabled: (enabled: boolean) => void
     setLlmLongContextEnabled: (enabled: boolean) => void
+    setLlmApiProtocol: (protocol: LlmApiProtocol) => void
     setLlmMaxTokens: (tokens: number) => void
     addLlmDebugLog: (log: LlmDebugLog) => void
     clearLlmDebugLogs: () => void
@@ -220,6 +223,7 @@ export const useAppStore = create<AppState>()(
             llmProxyUrl: 'socks5://127.0.0.1:10808',
             llmDebugEnabled: false,
             llmLongContextEnabled: false,
+            llmApiProtocol: DEFAULT_LLM_API_PROTOCOL,
             llmMaxTokens: DEFAULT_LLM_MAX_TOKENS,
             llmDebugLogs: [],
             qualityRuleConfig: DEFAULT_QUALITY_RULE_CONFIG,
@@ -255,6 +259,7 @@ export const useAppStore = create<AppState>()(
             setLlmProxyUrl: (url) => set({ llmProxyUrl: url }),
             setLlmDebugEnabled: (enabled) => set({ llmDebugEnabled: enabled }),
             setLlmLongContextEnabled: (enabled) => set({ llmLongContextEnabled: enabled }),
+            setLlmApiProtocol: (protocol) => set({ llmApiProtocol: protocol }),
             setLlmMaxTokens: (tokens) => set({ llmMaxTokens: normalizeMaxTokens(tokens) }),
             addLlmDebugLog: (log) => set((state) => ({
                 llmDebugLogs: [log, ...state.llmDebugLogs].slice(0, 80)
@@ -294,6 +299,7 @@ export const useAppStore = create<AppState>()(
                 llmProxyUrl: state.llmProxyUrl,
                 llmDebugEnabled: state.llmDebugEnabled,
                 llmLongContextEnabled: state.llmLongContextEnabled,
+                llmApiProtocol: state.llmApiProtocol,
                 llmMaxTokens: normalizeMaxTokens(state.llmMaxTokens),
                 qualityRuleConfig: {
                     ...DEFAULT_QUALITY_RULE_CONFIG,
@@ -314,6 +320,7 @@ export const useAppStore = create<AppState>()(
                         ...currentState.llmProviderConfigs,
                         ...(persisted.llmProviderConfigs ?? {}),
                     },
+                    llmApiProtocol: persisted.llmApiProtocol ?? currentState.llmApiProtocol,
                     llmMaxTokens: normalizeMaxTokens(persisted.llmMaxTokens ?? currentState.llmMaxTokens),
                     qualityRuleConfig: {
                         ...DEFAULT_QUALITY_RULE_CONFIG,

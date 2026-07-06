@@ -4,7 +4,7 @@ import { RefreshCw, Moon, Sun, CheckCircle2, Eye, EyeOff, Wifi, WifiOff, Loader2
 import { useAppStore, type LlmProviderConfig, type LlmProviderConfigMap } from '../store';
 import { cn } from '../lib/utils';
 import { showToast } from '../components/ui/ToastContainer';
-import { getLongContextModel, getProviderPreset, LLM_PROVIDER_PRESETS, LLM_MAX_TOKENS_MIN, normalizeMaxTokens, prefersLongContextModel, type LlmProvider } from '../lib/llmProviders';
+import { getLongContextModel, getProviderPreset, LLM_API_PROTOCOL_OPTIONS, LLM_PROVIDER_PRESETS, LLM_MAX_TOKENS_MIN, normalizeMaxTokens, prefersLongContextModel, type LlmApiProtocol, type LlmProvider } from '../lib/llmProviders';
 
 const getDefaultProviderConfig = (provider: LlmProvider): LlmProviderConfig => {
     const preset = getProviderPreset(provider);
@@ -68,6 +68,7 @@ export function Settings() {
         llmProxyUrl, setLlmProxyUrl,
         llmDebugEnabled, setLlmDebugEnabled,
         llmLongContextEnabled, setLlmLongContextEnabled,
+        llmApiProtocol, setLlmApiProtocol,
         llmMaxTokens, setLlmMaxTokens,
         llmDebugLogs, clearLlmDebugLogs,
         qualityRuleConfig, setQualityRuleConfig,
@@ -88,6 +89,7 @@ export function Settings() {
     const [proxyUrl, setProxyUrl] = useState(llmProxyUrl);
     const [debugEnabled, setDebugEnabled] = useState(llmDebugEnabled);
     const [longContextEnabled, setLongContextEnabled] = useState(llmLongContextEnabled);
+    const [apiProtocol, setApiProtocol] = useState<LlmApiProtocol>(llmApiProtocol);
     const [maxTokens, setMaxTokens] = useState(String(normalizeMaxTokens(llmMaxTokens)));
     const [aiFlavorCheckEnabled, setAiFlavorCheckEnabled] = useState(qualityRuleConfig.aiFlavorCheckEnabled);
     const [aiFlavorTerms, setAiFlavorTerms] = useState(qualityRuleConfig.aiFlavorTerms);
@@ -124,6 +126,7 @@ export function Settings() {
         setProxyUrl(llmProxyUrl);
         setDebugEnabled(llmDebugEnabled);
         setLongContextEnabled(llmLongContextEnabled);
+        setApiProtocol(llmApiProtocol);
         setMaxTokens(String(normalizeMaxTokens(llmMaxTokens)));
         setAiFlavorCheckEnabled(qualityRuleConfig.aiFlavorCheckEnabled);
         setAiFlavorTerms(qualityRuleConfig.aiFlavorTerms);
@@ -133,7 +136,7 @@ export function Settings() {
         setMinTargetRatio(String(Math.round(qualityRuleConfig.minTargetRatio * 100)));
         setShortOutputBlockChars(String(qualityRuleConfig.shortOutputBlockChars));
         setShortOutputWarnChars(String(qualityRuleConfig.shortOutputWarnChars));
-    }, [llmProvider, llmEndpoint, llmApiKey, llmModel, llmProviderConfigs, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, qualityRuleConfig]);
+    }, [llmProvider, llmEndpoint, llmApiKey, llmModel, llmProviderConfigs, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmApiProtocol, llmMaxTokens, qualityRuleConfig]);
 
     // 自动保存：每次本地编辑态变化后 1.5 秒自动同步到 store
     const scheduleAutoSave = useCallback(() => {
@@ -148,6 +151,7 @@ export function Settings() {
             setLlmProxyUrl(proxyUrl);
             setLlmDebugEnabled(debugEnabled);
             setLlmLongContextEnabled(longContextEnabled);
+            setLlmApiProtocol(apiProtocol);
             setLlmMaxTokens(normalizeMaxTokens(maxTokens));
             setQualityRuleConfig({
                 aiFlavorCheckEnabled,
@@ -162,12 +166,12 @@ export function Settings() {
             setAutoSaved(true);
             setTimeout(() => setAutoSaved(false), 2500);
         }, 1500);
-    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, maxTokens, aiFlavorCheckEnabled, aiFlavorTerms, forbiddenTerms, blockedRuleCodes, warningRuleCodes, minTargetRatio, shortOutputBlockChars, shortOutputWarnChars, setLlmProvider, setLlmEndpoint, setLlmApiKey, setLlmModel, setLlmProviderConfig, setLlmProxyEnabled, setLlmProxyUrl, setLlmDebugEnabled, setLlmLongContextEnabled, setLlmMaxTokens, setQualityRuleConfig]);
+    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, apiProtocol, maxTokens, aiFlavorCheckEnabled, aiFlavorTerms, forbiddenTerms, blockedRuleCodes, warningRuleCodes, minTargetRatio, shortOutputBlockChars, shortOutputWarnChars, setLlmProvider, setLlmEndpoint, setLlmApiKey, setLlmModel, setLlmProviderConfig, setLlmProxyEnabled, setLlmProxyUrl, setLlmDebugEnabled, setLlmLongContextEnabled, setLlmApiProtocol, setLlmMaxTokens, setQualityRuleConfig]);
 
     useEffect(() => {
         scheduleAutoSave();
         return () => { if (autoSaveRef.current) clearTimeout(autoSaveRef.current); };
-    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, maxTokens, aiFlavorCheckEnabled, aiFlavorTerms, forbiddenTerms, blockedRuleCodes, warningRuleCodes, minTargetRatio, shortOutputBlockChars, shortOutputWarnChars, scheduleAutoSave]);
+    }, [provider, endpoint, apiKey, selectedModel, proxyEnabled, proxyUrl, debugEnabled, longContextEnabled, apiProtocol, maxTokens, aiFlavorCheckEnabled, aiFlavorTerms, forbiddenTerms, blockedRuleCodes, warningRuleCodes, minTargetRatio, shortOutputBlockChars, shortOutputWarnChars, scheduleAutoSave]);
 
     const handleProviderChange = (nextProvider: LlmProvider) => {
         if (nextProvider === provider) return;
@@ -360,6 +364,45 @@ export function Settings() {
                             自定义兼容端需要支持 OpenAI Chat Completions 协议、Bearer Key、/models 与 SSE 流式响应。
                         </div>
                     )}
+
+                    <div className="space-y-3 rounded-xl border border-border/50 bg-background/30 p-4">
+                        <div>
+                            <label className="text-sm font-medium text-muted-foreground">模型接口协议</label>
+                            <p className="text-xs text-muted-foreground mt-1">
+                                默认使用 Chat Completions 兼容流；OpenAI Responses API 仅建议在 OpenAI 官方端点上用于通用聊天、初始化和大纲生成。
+                            </p>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            {LLM_API_PROTOCOL_OPTIONS.map((option) => (
+                                <button
+                                    key={option.id}
+                                    type="button"
+                                    onClick={() => setApiProtocol(option.id)}
+                                    className={cn(
+                                        "text-left rounded-xl border px-4 py-3 transition-colors",
+                                        apiProtocol === option.id
+                                            ? "border-primary bg-primary/10 text-foreground"
+                                            : "border-border/50 bg-background/40 hover:border-primary/40"
+                                    )}
+                                >
+                                    <div className="font-medium text-sm">{option.label}</div>
+                                    <div className="text-xs text-muted-foreground mt-1 leading-relaxed">
+                                        {option.description}
+                                    </div>
+                                </button>
+                            ))}
+                        </div>
+                        {apiProtocol === 'responses' && provider !== 'openai' && (
+                            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-700 dark:text-amber-300">
+                                当前供应商更适合继续使用 Chat Completions 兼容流；DeepSeek、Qwen、Kimi、MiniMax、Grok 以及多数自定义网关通常不支持 OpenAI Responses SSE 事件格式。
+                            </div>
+                        )}
+                        {apiProtocol === 'responses' && (
+                            <div className="rounded-lg border border-blue-500/20 bg-blue-500/10 px-4 py-3 text-xs text-blue-700 dark:text-blue-300">
+                                写作 Agent、工具调用和正文生成暂时仍走兼容流，避免 Responses 函数调用事件差异影响稳定性。
+                            </div>
+                        )}
+                    </div>
 
                     <div className="space-y-3 rounded-xl border border-border/50 bg-background/30 p-4">
                         <div className="flex items-center justify-between gap-4">
