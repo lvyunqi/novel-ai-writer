@@ -65,6 +65,7 @@
 - Write page quality review now treats stale AI review as expired instead of green/pass, AI pass can resolve deterministic semantic warnings for required beats/opening bridge, and the story editor traps wheel/touch overscroll at text boundaries so the whole page does not move while reading a long chapter.
 - Public update channel is implemented: CNB tag builds sync the app version from `vX.Y.Z`, publish Android/Linux artifacts into `acmecloud/software/zhimeng`, generate stable/latest manifests, and the app checks updates on startup and from About with platform-aware installer selection.
 - Update reminders now include accumulated release notes: `check_app_update` reads the public version index, returns every version newer than the installed app, and the custom update dialog shows multi-version changelogs with long content collapsed behind "查看全部".
+- Update changelog publishing now scopes each version to the previous semver tag and keeps `summary` separate from extra `changelog` lines, so update dialogs show only changes between the installed version and the latest version.
 - Tiered storyline summaries now carry source refs, source hash, freshness status, stale reason, and updated time; generation upserts by volume/tier/range, and ContextPackV2 excludes stale/missing summaries while preferring fresh summaries near the current chapter.
 - Tiered summary maintenance now runs on chapter save: saving a chapter refreshes summary freshness without model calls, and stale child summaries propagate to parent T2/T3 summaries through child status-aware fingerprints.
 - Summary page now surfaces stale/missing T1/T2/T3 arc summaries, shows per-volume dirty counts, and can one-click regenerate affected summary chains using the existing upsert generation path.
@@ -76,6 +77,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Fixed update changelog scope: CNB publishing now fetches tag history before generating release notes, falls back to the release commit only when no previous tag is available, omits duplicate summary lines from manifest changelogs, the update dialog deduplicates notes with a safe fallback, and the current public `v0.2.22` software manifest/index were repaired to contain only the `0.2.21 -> 0.2.22` changes.
 - Added page-turn chapter continuity optimization: ContextPackV2 now separates previous-tail evidence from anti-recap constraints, writing prompt v2.2 prioritizes full previous prose and bans scene-reset/chapter-title openings, Write preview shows last-moment plus avoid-repeat text, and Quality Gate flags both scene reset and tail replay.
 - Added always-on context-cache/token telemetry: streaming OpenAI-compatible requests now request usage metrics with compatibility fallback, non-streaming project calls parse returned usage, writing/summary/quality/knowledge/inspiration/outline/terminal paths record project token usage, and Writing Progress shows total/today tokens plus cache-hit details.
 - Added cumulative update-note display: backend `check_app_update` now fetches `versions/index.json`, filters versions newer than the current app, falls back to the latest manifest if the index is unavailable, and the custom update dialog groups notes by version with expandable long history.
@@ -155,9 +157,13 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Run one live chapter-transition smoke generation with debug mode enabled, using the reported "放下舢板"/"黑船张执事" examples to confirm openings continue by action/reaction rather than recap.
+- On the next CNB tag build, verify the generated public update manifest before announcing the release, especially `versions/index.json` and the latest version changelog scope.
 
 ## Verification Baseline
+- `C:\Program Files\Git\bin\bash.exe -n .cnb/scripts/publish-software-update.sh` passed for update changelog scope.
+- `npm run build` passed for update changelog scope with the existing large Vite chunk warning.
+- `git diff --check` passed for update changelog scope with only Windows LF-to-CRLF warnings.
+- Public software repo `acmecloud/software` was repaired at `a9ff8b7`: `zhimeng/channels/stable.json`, `zhimeng/versions/v0.2.22.json`, and `zhimeng/versions/index.json` are reachable again, and `v0.2.22` changelog now contains only the scoped extra change line.
 - `rustfmt --edition 2021 --check src-tauri\src\commands\agent.rs src-tauri\src\commands\agent_context.rs src-tauri\src\commands\write_quality.rs` passed for page-turn chapter continuity optimization.
 - `cargo check --manifest-path src-tauri/Cargo.toml` passed for page-turn chapter continuity optimization.
 - `cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run` passed for page-turn chapter continuity optimization; direct filtered test execution still compiles but fails to start on this Windows host with the known `STATUS_ENTRYPOINT_NOT_FOUND`.

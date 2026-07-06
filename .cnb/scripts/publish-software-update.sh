@@ -53,6 +53,23 @@ artifact_source_dir="${project_root}/$release_dir"
 source_count="$(find "$artifact_source_dir" -maxdepth 1 -type f \( -name "*.apk" -o -name "*.aab" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.rpm" -o -name "*.dmg" -o -name "*.exe" -o -name "*.msi" \) | wc -l)"
 [ "$source_count" -gt 0 ] || fail "no release artifacts found in $release_dir"
 
+# CNB tag builds may use shallow checkouts. Fetch enough tag/history metadata so
+# per-version changelog generation does not fall back to unrelated old commits.
+if git -C "$project_root" remote get-url origin >/dev/null 2>&1; then
+  git -C "$project_root" fetch --force --tags --prune origin 'refs/tags/*:refs/tags/*' >/dev/null 2>&1 || true
+  if [ "$(git -C "$project_root" rev-parse --is-shallow-repository 2>/dev/null || printf false)" = "true" ]; then
+    git -C "$project_root" fetch --force --tags --prune --unshallow origin >/dev/null 2>&1 \
+      || git -C "$project_root" fetch --force --tags --prune --deepen=200 origin >/dev/null 2>&1 \
+      || true
+  fi
+fi
+
+release_commit="$(git -C "$project_root" rev-parse "${release_tag}^{}" 2>/dev/null || git -C "$project_root" rev-parse HEAD 2>/dev/null || printf unknown)"
+previous_tag=""
+if [ "$release_commit" != "unknown" ] && git -C "$project_root" rev-parse "${release_commit}^" >/dev/null 2>&1; then
+  previous_tag="$(git -C "$project_root" describe --tags --abbrev=0 --match 'v[0-9]*' "${release_commit}^" 2>/dev/null || true)"
+fi
+
 tmp_dir="$(mktemp -d)"
 askpass="$(mktemp)"
 cleanup() {
@@ -132,13 +149,12 @@ ATTRS
   commit="$(git -C "$project_root" rev-parse HEAD 2>/dev/null || printf unknown)"
   commit_short="$(git -C "$project_root" rev-parse --short HEAD 2>/dev/null || printf unknown)"
   released_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-  previous_tag="$(git -C "$project_root" describe --tags --abbrev=0 "${release_tag}^" 2>/dev/null || true)"
   generated_changelog="${ZHIMENG_CHANGELOG:-}"
   if [ -z "$generated_changelog" ]; then
     if [ -n "$previous_tag" ]; then
-      generated_changelog="$(git -C "$project_root" log --pretty=format:'%s' "${previous_tag}..${release_tag}" 2>/dev/null | sed '/^[[:space:]]*$/d' | head -n 20 || true)"
+      generated_changelog="$(git -C "$project_root" log --pretty=format:'%s' "${previous_tag}..${release_commit}" 2>/dev/null | sed '/^[[:space:]]*$/d' | head -n 20 || true)"
     else
-      generated_changelog="$(git -C "$project_root" log --pretty=format:'%s' -n 20 2>/dev/null | sed '/^[[:space:]]*$/d' || true)"
+      generated_changelog="$(git -C "$project_root" log --pretty=format:'%s' -n 1 "$release_commit" 2>/dev/null | sed '/^[[:space:]]*$/d' || true)"
     fi
   fi
   if [ -z "$generated_changelog" ]; then
@@ -230,9 +246,15 @@ const files = fs.readdirSync(env.ZHIMENG_RELEASE_PATH)
   .filter((file) => !file.endsWith('.sha256'))
   .sort();
 const artifacts = files.map(classify);
-const changelog = env.ZHIMENG_CHANGELOG
+const rawChangelog = env.ZHIMENG_CHANGELOG
   ? env.ZHIMENG_CHANGELOG.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
   : [env.ZHIMENG_SUMMARY];
+const seenChanges = new Set();
+const changelog = rawChangelog.filter((line) => {
+  if (!line || line === env.ZHIMENG_SUMMARY || seenChanges.has(line)) return false;
+  seenChanges.add(line);
+  return true;
+});
 const manifest = {
   schema_version: 1,
   project: env.ZHIMENG_PROJECT,

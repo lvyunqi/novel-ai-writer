@@ -100,7 +100,17 @@ function releaseTitle(note: UpdateReleaseNote): string {
 }
 
 function releaseChanges(note: UpdateReleaseNote): string[] {
-  return note.changelog?.length ? note.changelog : (note.summary ? [note.summary] : ['本次版本包含稳定性与体验优化。'])
+  const fallback = note.summary ? [note.summary] : ['本次版本包含稳定性与体验优化。']
+  const source = note.changelog?.length ? note.changelog : fallback
+  const seen = new Set<string>()
+  const summaryKey = note.summary.trim()
+  const changes = source.filter((item) => {
+    const key = item.trim()
+    if (!key || seen.has(key) || (summaryKey && key === summaryKey)) return false
+    seen.add(key)
+    return true
+  })
+  return changes.length ? changes : fallback
 }
 
 const variantStyles: Record<DialogVariant, { icon: typeof Info; iconClass: string; badge: string }> = {
@@ -117,7 +127,7 @@ function DialogBody({ dialog }: { dialog: DialogRequest }) {
   const artifact = update?.selected_artifact
   if (update) {
     const releaseNotes = normalizeReleaseNotes(update)
-    const totalChangeItems = releaseNotes.reduce((total, note) => total + (note.changelog?.length || (note.summary ? 1 : 0)), 0)
+    const totalChangeItems = releaseNotes.reduce((total, note) => total + releaseChanges(note).length, 0)
     const shouldCollapseHistory = releaseNotes.length > 2 || totalChangeItems > 8
     const visibleNotes = shouldCollapseHistory && !showAllHistory ? releaseNotes.slice(0, 2) : releaseNotes
     const hiddenVersions = Math.max(0, releaseNotes.length - visibleNotes.length)
