@@ -16,7 +16,7 @@ use tauri::Manager;
 use super::common::GenericResult;
 use super::llm_shared::{
     build_chat_completion_body, build_http_client, normalize_chat_url, LlmProxyConfig,
-    DEFAULT_LLM_MAX_TOKENS,
+    StreamingUtf8Decoder, DEFAULT_LLM_MAX_TOKENS,
 };
 
 // ============================================================
@@ -4928,6 +4928,7 @@ pub async fn start_skill_analysis(
                                 // Stream SSE chunks
                                 let mut stream = r.bytes_stream();
                                 let mut buffer = String::new();
+                                let mut decoder = StreamingUtf8Decoder::new();
                                 let read_timeout = std::time::Duration::from_secs(read_timeout_secs);
                                 let mut last_progress_emit = std::time::Instant::now();
                                 let mut stream_error: Option<String> = None;
@@ -4949,7 +4950,16 @@ pub async fn start_skill_analysis(
 
                                     match chunk_result {
                                         Ok(chunk) => {
-                                            let text = String::from_utf8_lossy(&chunk);
+                                            let text = match decoder.push(&chunk) {
+                                                Ok(text) => text,
+                                                Err(e) => {
+                                                    stream_error = Some(format!(
+                                                        "stream UTF-8 decode failed: {}",
+                                                        e
+                                                    ));
+                                                    break 'stream_loop;
+                                                }
+                                            };
                                             buffer.push_str(&text);
 
                                             while let Some(pos) = buffer.find('\n') {
@@ -4985,7 +4995,14 @@ pub async fn start_skill_analysis(
                                     }
                                 }
 
-                                if !accumulated_content.is_empty() {
+                                if stream_error.is_none() {
+                                    if let Err(e) = decoder.finish() {
+                                        stream_error =
+                                            Some(format!("stream UTF-8 decode failed: {}", e));
+                                    }
+                                }
+
+                                if stream_error.is_none() && !accumulated_content.is_empty() {
                                     succeeded = true;
                                     break; // success — got data
                                 }

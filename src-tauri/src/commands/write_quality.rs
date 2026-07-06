@@ -63,6 +63,9 @@ pub struct QualityMetrics {
     pub plot_thread_regressions: usize,
     pub timeline_order_anomalies: usize,
     pub custom_forbidden_hits: usize,
+    pub garbled_text_hits: usize,
+    pub replacement_char_count: usize,
+    pub suspicious_control_chars: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -575,6 +578,58 @@ fn detect_markdown_or_json_leaks(text: &str, issues: &mut Vec<QualityIssue>) -> 
     }
 
     leaks.len()
+}
+
+fn excerpt_around_byte(text: &str, byte_idx: usize, radius_chars: usize) -> String {
+    let start = text[..byte_idx]
+        .char_indices()
+        .rev()
+        .nth(radius_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    let end = text[byte_idx..]
+        .char_indices()
+        .nth(radius_chars)
+        .map(|(idx, _)| byte_idx + idx)
+        .unwrap_or(text.len());
+    truncate_chars(text[start..end].trim(), 160)
+}
+
+fn detect_garbled_text(text: &str, issues: &mut Vec<QualityIssue>) -> (usize, usize, usize) {
+    let mut first_hit: Option<usize> = None;
+    let mut replacement_char_count = 0usize;
+    let mut suspicious_control_chars = 0usize;
+    let mut marker_hits = 0usize;
+
+    for (idx, ch) in text.char_indices() {
+        if ch == '\u{FFFD}' {
+            replacement_char_count += 1;
+            first_hit = first_hit.or(Some(idx));
+        } else if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t') {
+            suspicious_control_chars += 1;
+            first_hit = first_hit.or(Some(idx));
+        }
+    }
+
+    for marker in ["锟斤拷", "锟斤", "ï¿½", "ï¿", "â€™", "â€œ", "â€"] {
+        for (idx, _) in text.match_indices(marker) {
+            marker_hits += 1;
+            first_hit = Some(first_hit.map_or(idx, |old| old.min(idx)));
+        }
+    }
+
+    let total_hits = replacement_char_count + suspicious_control_chars + marker_hits;
+    if total_hits > 0 {
+        issues.push(make_issue(
+            "garbled_text",
+            QualitySeverity::Blocked,
+            "正文包含疑似编码损坏或乱码符号，可能来自流式解码截断、网关返回异常或模型输出污染。",
+            first_hit.map(|idx| excerpt_around_byte(text, idx, 48)),
+            "请先按质检修复或重新生成；若反复出现，请开启调试日志检查模型网关是否返回非 UTF-8 或损坏流。",
+        ));
+    }
+
+    (total_hits, replacement_char_count, suspicious_control_chars)
 }
 
 fn detect_opening_bridge_gap(
@@ -1192,6 +1247,8 @@ pub fn analyze_write_quality(
     let repeated_phrases = count_repeated_phrases(check_text, &mut issues);
     let engineering_leak_count = detect_engineering_leaks(check_text, &mut issues, rules);
     let markdown_leak_count = detect_markdown_or_json_leaks(check_text, &mut issues);
+    let (garbled_text_hits, replacement_char_count, suspicious_control_chars) =
+        detect_garbled_text(check_text, &mut issues);
     let custom_forbidden_hits = detect_custom_forbidden_terms(check_text, &mut issues, rules);
     let opening_bridge_checked = detect_opening_bridge_gap(check_text, context, &mut issues);
     let (required_beats_total, required_beats_missing) =
@@ -1226,6 +1283,9 @@ pub fn analyze_write_quality(
             plot_thread_regressions,
             timeline_order_anomalies,
             custom_forbidden_hits,
+            garbled_text_hits,
+            replacement_char_count,
+            suspicious_control_chars,
         },
         suggested_actions,
         story_text: if story_text.is_empty() {
@@ -1327,7 +1387,8 @@ fn build_ai_review_prompt(
     local_report: &QualityReport,
     context: Option<&QualityContext>,
 ) -> String {
-    format!(
+    let garbled_review_rule = "额外硬性检查：必须检查正文中的 Unicode 替换字符 �/��、锟斤拷、ï¿½、异常控制符、破碎词（如“自��的”）、异常符号密度和明显不成句的乱码；一旦影响正文可读性或可能污染长期记忆，issues 中必须标为 blocked。";
+    let prompt = format!(
         r#"请作为长篇小说写作质检编辑，对本章做 AI 复检。
 
 你不是续写模型，不要改写正文，不要输出正文。你只输出 JSON。
@@ -1371,7 +1432,8 @@ fn build_ai_review_prompt(
         context_json = serde_json::to_string_pretty(&compact_quality_context(context))
             .unwrap_or_else(|_| "null".into()),
         content = trim_for_ai_review(content, 60000),
-    )
+    );
+    format!("{}\n{}", garbled_review_rule, prompt)
 }
 
 fn strip_code_fence(input: &str) -> &str {
@@ -1875,6 +1937,29 @@ mod tests {
             .issues
             .iter()
             .any(|issue| issue.code == "engineering_term_leak"));
+    }
+
+    #[test]
+    fn detects_garbled_replacement_chars_as_blocked() {
+        let context = QualityContext {
+            rule_config: Some(QualityRuleConfig {
+                short_output_block_chars: Some(0),
+                short_output_warn_chars: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let story = "<story>沈砚抬头，不是自��的眨眼，而像被风切断的错字。他很快收住心神，把玉牌重新贴进怀里。</story>";
+        let report =
+            analyze_write_quality("", Some(story), None, true, Some("stop"), Some(&context));
+
+        assert_eq!(report.status, QualityStatus::Blocked);
+        assert_eq!(report.metrics.replacement_char_count, 2);
+        assert!(report.metrics.garbled_text_hits >= 2);
+        assert!(report
+            .issues
+            .iter()
+            .any(|issue| issue.code == "garbled_text"));
     }
 
     #[test]

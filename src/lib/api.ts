@@ -301,6 +301,9 @@ export interface QualityMetrics {
     plot_thread_regressions: number;
     timeline_order_anomalies: number;
     custom_forbidden_hits: number;
+    garbled_text_hits: number;
+    replacement_char_count: number;
+    suspicious_control_chars: number;
 }
 
 export interface QualityReport {

@@ -13,6 +13,76 @@ use super::summaries::{list_summaries, read_summary};
 
 pub const DEFAULT_LLM_MAX_TOKENS: u32 = 32000;
 
+/// Incrementally decodes UTF-8 byte chunks from SSE streams.
+///
+/// Network chunks may split a Chinese character in the middle. Decoding each
+/// chunk with `from_utf8_lossy` would permanently inject `�`; this decoder
+/// carries incomplete trailing bytes into the next chunk instead.
+#[derive(Debug, Default, Clone)]
+pub struct StreamingUtf8Decoder {
+    pending: Vec<u8>,
+}
+
+impl StreamingUtf8Decoder {
+    pub fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) -> Result<String, String> {
+        if chunk.is_empty() {
+            return Ok(String::new());
+        }
+
+        let mut bytes = Vec::with_capacity(self.pending.len() + chunk.len());
+        bytes.extend_from_slice(&self.pending);
+        bytes.extend_from_slice(chunk);
+        self.pending.clear();
+
+        match std::str::from_utf8(&bytes) {
+            Ok(text) => Ok(text.to_string()),
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                let mut decoded = String::new();
+                if valid_up_to > 0 {
+                    decoded.push_str(
+                        std::str::from_utf8(&bytes[..valid_up_to])
+                            .map_err(|e| format!("valid prefix decode failed: {}", e))?,
+                    );
+                }
+
+                if err.error_len().is_none() {
+                    self.pending.extend_from_slice(&bytes[valid_up_to..]);
+                    Ok(decoded)
+                } else {
+                    let invalid_len = err.error_len().unwrap_or(1);
+                    let preview_end = (valid_up_to + invalid_len + 8).min(bytes.len());
+                    Err(format!(
+                        "invalid UTF-8 at byte {}, bytes={:?}",
+                        valid_up_to,
+                        &bytes[valid_up_to..preview_end]
+                    ))
+                }
+            }
+        }
+    }
+
+    pub fn finish(&mut self) -> Result<(), String> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending);
+        match std::str::from_utf8(&pending) {
+            Ok(_) => Ok(()),
+            Err(err) => Err(format!(
+                "stream ended with incomplete UTF-8 sequence at byte {}",
+                err.valid_up_to()
+            )),
+        }
+    }
+}
+
 /// OpenAI-compatible 服务端点的规范化结果。
 ///
 /// 当前只支持 OpenAI Chat Completions 兼容协议；Anthropic native Messages API
@@ -879,6 +949,7 @@ async fn send_streaming_request_once(
 
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
+    let mut decoder = StreamingUtf8Decoder::new();
     let mut tool_calls_map: HashMap<usize, ToolCallTracker> = HashMap::new();
     let mut content = String::new();
     let mut reasoning_content = String::new();
@@ -916,7 +987,9 @@ async fn send_streaming_request_once(
         };
         match chunk_result {
             Ok(chunk) => {
-                let text = String::from_utf8_lossy(&chunk);
+                let text = decoder
+                    .push(&chunk)
+                    .map_err(|e| format!("stream UTF-8 decode failed: {}", e))?;
                 buffer.push_str(&text);
 
                 while let Some(pos) = buffer.find('\n') {
@@ -1010,6 +1083,10 @@ async fn send_streaming_request_once(
     }
 
     // 将 tool_calls_map 按索引排序转为 Vec
+    decoder
+        .finish()
+        .map_err(|e| format!("stream UTF-8 decode failed: {}", e))?;
+
     let mut keys: Vec<usize> = tool_calls_map.keys().cloned().collect();
     keys.sort();
     let tool_calls: Vec<ToolCallTracker> = keys
@@ -1223,6 +1300,7 @@ pub async fn send_responses_streaming_request_with_options(
 
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
+    let mut decoder = StreamingUtf8Decoder::new();
     let mut content = String::new();
     let mut finish_reason: Option<String> = None;
     let mut terminal_error: Option<String> = None;
@@ -1249,7 +1327,10 @@ pub async fn send_responses_streaming_request_with_options(
         };
 
         let chunk = chunk_result.map_err(|e| format!("流中断: {}", e))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        let text = decoder
+            .push(&chunk)
+            .map_err(|e| format!("stream UTF-8 decode failed: {}", e))?;
+        buffer.push_str(&text);
 
         while let Some(pos) = buffer.find('\n') {
             let line = buffer[..pos].trim().to_string();
@@ -1314,6 +1395,10 @@ pub async fn send_responses_streaming_request_with_options(
             current_event = None;
         }
     }
+
+    decoder
+        .finish()
+        .map_err(|e| format!("stream UTF-8 decode failed: {}", e))?;
 
     emit_llm_debug_log(
         app,
@@ -2393,6 +2478,22 @@ mod tests {
         assert!(context_tool["function"]["parameters"]
             .get("additionalProperties")
             .is_none());
+    }
+
+    #[test]
+    fn streaming_utf8_decoder_preserves_split_multibyte_chars() {
+        let input = "不是自己的眨眼，海风还在。";
+        let bytes = input.as_bytes();
+        let split_at = input.find('自').expect("sample should contain target char") + 1;
+        let mut decoder = StreamingUtf8Decoder::new();
+
+        let mut output = String::new();
+        output.push_str(&decoder.push(&bytes[..split_at]).unwrap());
+        output.push_str(&decoder.push(&bytes[split_at..]).unwrap());
+        decoder.finish().unwrap();
+
+        assert_eq!(output, input);
+        assert!(!output.contains('\u{FFFD}'));
     }
 
     #[test]
