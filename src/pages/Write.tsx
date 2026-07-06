@@ -1305,6 +1305,7 @@ export function Write() {
                 chapIndex,
                 selectedChapter.node.characters_involved || [],
                 llmLongContextEnabled,
+                normalizeMaxTokens(llmMaxTokens),
                 effectiveActiveSkillIds
             );
             if (!preview) {
@@ -1321,7 +1322,7 @@ export function Write() {
         } finally {
             setIsLoadingContextPreview(false);
         }
-    }, [effectiveActiveSkillIds, projectPath, selectedChapter, getSelectedVolumeChapterIndex, llmLongContextEnabled, resetContractDraftFromPreview]);
+    }, [effectiveActiveSkillIds, projectPath, selectedChapter, getSelectedVolumeChapterIndex, llmLongContextEnabled, llmMaxTokens, resetContractDraftFromPreview]);
 
     const handleGenerateArcSummary = async () => {
         if (!selectedChapter || !projectPath) return;

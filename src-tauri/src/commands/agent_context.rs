@@ -33,6 +33,8 @@ pub struct ChapterContextRequest {
     pub include_summaries: bool,
     pub long_context: bool,
     #[serde(default)]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default)]
     pub active_skill_ids: Vec<String>,
 }
 
@@ -78,6 +80,12 @@ impl ChapterContextRequest {
                 .get("long_context")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+            max_output_tokens: args
+                .get("max_output_tokens")
+                .or_else(|| args.get("max_tokens"))
+                .and_then(|v| v.as_u64())
+                .filter(|v| *v > 0)
+                .map(|v| v.min(u32::MAX as u64) as u32),
             active_skill_ids: Vec::new(),
         }
     }
@@ -127,6 +135,9 @@ impl ChapterContextRequest {
             self.max_previous_chapters = defaults.max_previous_chapters.max(1);
         }
         self.long_context = self.long_context || defaults.long_context;
+        if self.max_output_tokens.is_none() {
+            self.max_output_tokens = defaults.max_output_tokens;
+        }
         if self.active_skill_ids.is_empty() {
             self.active_skill_ids = defaults.active_skill_ids.clone();
         }
@@ -146,6 +157,7 @@ impl ChapterContextRequest {
             "max_previous_chapters": self.max_previous_chapters.max(1),
             "include_summaries": self.include_summaries,
             "long_context": self.long_context,
+            "max_output_tokens": self.max_output_tokens,
             "active_skill_ids": self.active_skill_ids,
         })
     }
@@ -211,6 +223,14 @@ fn summary_distance_to_chapter(summary: &TieredSummary, chapter_index: Option<us
         return chapter.saturating_sub(summary.end_chapter);
     }
     summary.start_chapter.saturating_sub(chapter) + 1000
+}
+
+fn summary_matches_context_volume(
+    summary: &TieredSummary,
+    volume_title: &str,
+    volume_folder: &str,
+) -> bool {
+    volume_label_matches(volume_title, volume_folder, &summary.volume)
 }
 
 fn json_truncated_string_array(
@@ -477,6 +497,54 @@ fn compact_project_bible(theme: Option<&serde_json::Value>) -> serde_json::Value
 
 fn estimate_tokens_from_chars(chars: usize) -> usize {
     ((chars as f64) / 1.5).ceil() as usize
+}
+
+#[derive(Debug, Clone)]
+struct ContextBudgetPlan {
+    context_window_hint_tokens: usize,
+    output_reserve_tokens: usize,
+    safety_reserve_tokens: usize,
+    input_budget_tokens: usize,
+    previous_content_budget_chars: usize,
+    summary_budget_chars: usize,
+    summary_item_chars: usize,
+    summary_limit: usize,
+}
+
+/// 根据长上下文开关和用户配置的输出 token 上限，给前文正文和摘要预留输入预算。
+fn context_budget_plan(long_context: bool, max_output_tokens: Option<u32>) -> ContextBudgetPlan {
+    let context_window_hint_tokens = if long_context { 1_000_000 } else { 128_000 };
+    let requested_output = max_output_tokens.unwrap_or(32_000) as usize;
+    let output_reserve_tokens = requested_output
+        .max(1_024)
+        .min(context_window_hint_tokens / 2);
+    let safety_reserve_tokens = if long_context {
+        (context_window_hint_tokens / 10).max(32_000)
+    } else {
+        (context_window_hint_tokens / 10).max(8_000)
+    };
+    let input_budget_tokens = context_window_hint_tokens
+        .saturating_sub(output_reserve_tokens)
+        .saturating_sub(safety_reserve_tokens)
+        .max(8_000);
+    let input_budget_chars = input_budget_tokens.saturating_mul(3) / 2;
+    let previous_ratio_num = if long_context { 72 } else { 58 };
+    let previous_content_budget_chars = input_budget_chars.saturating_mul(previous_ratio_num) / 100;
+    let summary_budget_chars =
+        input_budget_chars.saturating_mul(if long_context { 18 } else { 14 }) / 100;
+    let summary_item_chars = if long_context { 12_000 } else { 4_000 };
+    let summary_limit = if long_context { 80 } else { 16 };
+
+    ContextBudgetPlan {
+        context_window_hint_tokens,
+        output_reserve_tokens,
+        safety_reserve_tokens,
+        input_budget_tokens,
+        previous_content_budget_chars,
+        summary_budget_chars,
+        summary_item_chars,
+        summary_limit,
+    }
 }
 
 fn stable_hash_hex(input: &str) -> String {
@@ -1559,10 +1627,21 @@ fn select_previous_chapters(
         return (start..capped_current).map(|idx| (idx, "recent")).collect();
     }
 
+    if max_previous <= 1 {
+        return vec![(capped_current.saturating_sub(1), "recent")];
+    }
+
     selected.push((0, "foundation"));
-    let recent_count = max_previous.min(6);
+    let remaining_slots = max_previous.saturating_sub(1);
+    let recent_count = if remaining_slots <= 12 {
+        remaining_slots.min(8)
+    } else {
+        (remaining_slots.saturating_mul(2) / 3)
+            .clamp(8, 48)
+            .min(remaining_slots)
+    };
     let recent_start = capped_current.saturating_sub(recent_count);
-    let checkpoint_budget = max_previous.saturating_sub(recent_count + 1);
+    let checkpoint_budget = remaining_slots.saturating_sub(recent_count);
     if checkpoint_budget > 0 && recent_start > 1 {
         for step in 1..=checkpoint_budget {
             let idx = (recent_start * step) / (checkpoint_budget + 1);
@@ -1577,6 +1656,16 @@ fn select_previous_chapters(
     selected.sort_by_key(|(idx, _)| *idx);
     selected.dedup_by_key(|(idx, _)| *idx);
     selected
+}
+
+fn previous_chapter_budget_priority(reason: &str) -> u8 {
+    match reason {
+        // 最近章节直接决定承接，预算不足时必须优先保住。
+        "recent" => 0,
+        // 开篇/基石章节常含世界观和文风锚点，优先级仅次于最近章节。
+        "foundation" => 1,
+        _ => 2,
+    }
 }
 
 fn chapter_matches_context_request(
@@ -1763,16 +1852,17 @@ async fn build_legacy_chapter_context_pack(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| sanitize_fs_name(volume_title));
     let chapter_title = request.chapter_title.as_deref().unwrap_or("");
+    let budget_plan = context_budget_plan(request.long_context, request.max_output_tokens);
     let max_previous = if request.long_context {
-        request.max_previous_chapters.clamp(1, 20)
+        request.max_previous_chapters.clamp(1, 80)
     } else {
         request.max_previous_chapters.clamp(1, 4)
     };
-    let previous_tail_chars = if request.long_context { 20000 } else { 5000 };
-    let summary_chars = if request.long_context { 8000 } else { 3000 };
+    let previous_fallback_tail_chars = if request.long_context { 40000 } else { 8000 };
+    let summary_chars = budget_plan.summary_item_chars;
     let character_desc_chars = if request.long_context { 3000 } else { 1200 };
     let plot_thread_chars = if request.long_context { 3000 } else { 1200 };
-    let summary_limit = if request.long_context { 20 } else { 6 };
+    let summary_limit = budget_plan.summary_limit;
     let character_limit = if request.long_context { 30 } else { 12 };
     let relationship_limit = if request.long_context { 30 } else { 10 };
     let plot_thread_limit = if request.long_context { 40 } else { 12 };
@@ -1813,7 +1903,8 @@ async fn build_legacy_chapter_context_pack(
         max_previous,
         request.long_context,
     );
-    let mut previous = Vec::new();
+
+    let mut selected_previous = Vec::new();
     for (idx, reason) in previous_selection {
         let Some(chapter) = chapters.get(idx) else {
             continue;
@@ -1829,6 +1920,59 @@ async fn build_legacy_chapter_context_pack(
         .and_then(|res| res.data)
         .unwrap_or_default();
 
+        selected_previous.push((idx, reason, chapter, volume_chapter_index, content));
+    }
+
+    let mut allocation_order = (0..selected_previous.len()).collect::<Vec<_>>();
+    allocation_order.sort_by(|left, right| {
+        let left_item = &selected_previous[*left];
+        let right_item = &selected_previous[*right];
+        previous_chapter_budget_priority(left_item.1)
+            .cmp(&previous_chapter_budget_priority(right_item.1))
+            .then_with(|| right_item.0.cmp(&left_item.0))
+    });
+
+    let mut remaining_previous_chars = budget_plan.previous_content_budget_chars;
+    let mut allocations: Vec<(String, &'static str, usize, usize)> = selected_previous
+        .iter()
+        .map(|item| {
+            (
+                String::new(),
+                "omitted_budget_exhausted",
+                0,
+                item.4.chars().count(),
+            )
+        })
+        .collect();
+
+    for position in allocation_order {
+        let content = &selected_previous[position].4;
+        let source_chars = content.chars().count();
+        if source_chars == 0 {
+            allocations[position] = (String::new(), "empty", 0, 0);
+            continue;
+        }
+        if source_chars <= remaining_previous_chars {
+            allocations[position] = (content.clone(), "full_content", source_chars, source_chars);
+            remaining_previous_chars = remaining_previous_chars.saturating_sub(source_chars);
+            continue;
+        }
+        if remaining_previous_chars > 0 {
+            let excerpt_chars = remaining_previous_chars
+                .min(source_chars)
+                .min(previous_fallback_tail_chars);
+            let excerpt = tail_excerpt(content, excerpt_chars);
+            let included_chars = excerpt.chars().count();
+            allocations[position] = (excerpt, "tail_excerpt", included_chars, source_chars);
+            remaining_previous_chars = remaining_previous_chars.saturating_sub(included_chars);
+        }
+    }
+
+    let mut previous = Vec::new();
+    for ((idx, reason, chapter, volume_chapter_index, _content), allocation) in
+        selected_previous.into_iter().zip(allocations.into_iter())
+    {
+        let (included_content, content_mode, included_chars, source_chars) = allocation;
         previous.push(json!({
             "chapter_index": volume_chapter_index,
             "global_chapter_index": idx + 1,
@@ -1838,7 +1982,12 @@ async fn build_legacy_chapter_context_pack(
             "volume": chapter.volume,
             "filename": chapter.filename,
             "title": chapter.title,
-            "tail_excerpt": tail_excerpt(&content, previous_tail_chars),
+            "content_mode": content_mode,
+            "content_chars": source_chars,
+            "included_chars": included_chars,
+            "omitted_chars": source_chars.saturating_sub(included_chars),
+            "content_field": "tail_excerpt",
+            "tail_excerpt": included_content,
         }));
     }
 
@@ -1852,15 +2001,16 @@ async fn build_legacy_chapter_context_pack(
             .into_iter()
             .filter(|summary| {
                 summary_is_context_usable(summary)
-                    && (summary.volume == volume_title
-                        || summary.volume == volume_folder
-                        || summary.volume.contains(volume_title)
-                        || volume_title.contains(&summary.volume))
+                    && (request.long_context
+                        || summary_matches_context_volume(summary, volume_title, &volume_folder))
             })
             .collect::<Vec<_>>();
         matched.sort_by(|a, b| {
-            summary_status_rank(a)
-                .cmp(&summary_status_rank(b))
+            let a_same_volume = summary_matches_context_volume(a, volume_title, &volume_folder);
+            let b_same_volume = summary_matches_context_volume(b, volume_title, &volume_folder);
+            (!a_same_volume)
+                .cmp(&(!b_same_volume))
+                .then(summary_status_rank(a).cmp(&summary_status_rank(b)))
                 .then(b.tier.cmp(&a.tier))
                 .then(
                     summary_distance_to_chapter(a, request.chapter_index)
@@ -1869,11 +2019,14 @@ async fn build_legacy_chapter_context_pack(
                 .then(b.updated_at.cmp(&a.updated_at))
                 .then(b.created_at.cmp(&a.created_at))
         });
-        matched
-            .into_iter()
-            .take(summary_limit)
-            .map(|summary| {
-                json!({
+
+        let mut selected_summaries = Vec::new();
+        let mut used_summary_chars = 0usize;
+        for summary in matched.into_iter().take(summary_limit) {
+            let source_content_chars = summary.content.chars().count();
+            let content = truncate_middle(&summary.content, summary_chars);
+            let included_content_chars = content.chars().count();
+            let item = json!({
                     "id": summary.id,
                     "tier": summary.tier,
                     "title": summary.title,
@@ -1882,10 +2035,23 @@ async fn build_legacy_chapter_context_pack(
                     "range": [summary.start_chapter, summary.end_chapter],
                     "source_refs": summary.source_refs,
                     "structured": summary.structured,
-                    "content": truncate_middle(&summary.content, summary_chars),
-                })
-            })
-            .collect::<Vec<_>>()
+                    "content_chars": source_content_chars,
+                    "included_chars": included_content_chars,
+                    "omitted_chars": source_content_chars.saturating_sub(included_content_chars),
+                    "content": content,
+            });
+            let item_chars = serde_json::to_string(&item)
+                .map(|raw| raw.chars().count())
+                .unwrap_or(included_content_chars);
+            if !selected_summaries.is_empty()
+                && used_summary_chars.saturating_add(item_chars) > budget_plan.summary_budget_chars
+            {
+                break;
+            }
+            used_summary_chars = used_summary_chars.saturating_add(item_chars);
+            selected_summaries.push(item);
+        }
+        selected_summaries
     } else {
         Vec::new()
     };
@@ -1988,6 +2154,22 @@ async fn build_legacy_chapter_context_pack(
         })
         .collect::<Vec<_>>();
 
+    let previous_source_chars = previous
+        .iter()
+        .filter_map(|item| item.get("content_chars").and_then(|value| value.as_u64()))
+        .map(|value| value as usize)
+        .sum::<usize>();
+    let previous_included_chars = previous
+        .iter()
+        .filter_map(|item| item.get("included_chars").and_then(|value| value.as_u64()))
+        .map(|value| value as usize)
+        .sum::<usize>();
+    let summary_included_chars = summaries
+        .iter()
+        .filter_map(|item| item.get("included_chars").and_then(|value| value.as_u64()))
+        .map(|value| value as usize)
+        .sum::<usize>();
+
     let context = json!({
         "context_pack_version": 1,
         "long_context": request.long_context,
@@ -2007,7 +2189,21 @@ async fn build_legacy_chapter_context_pack(
         "active_plot_threads": active_plot_threads,
         "timelines": timelines,
         "knowledge_conflicts": knowledge_conflicts,
-        "usage_instruction": "写作前请优先依据 previous_chapters 的末尾片段完成开头衔接；角色外貌、说话风格、关系和伏笔必须以本上下文包为准。若缺少信息，再调用更细粒度工具补查。",
+        "budget_plan": {
+            "context_window_hint_tokens": budget_plan.context_window_hint_tokens,
+            "output_reserve_tokens": budget_plan.output_reserve_tokens,
+            "safety_reserve_tokens": budget_plan.safety_reserve_tokens,
+            "input_budget_tokens": budget_plan.input_budget_tokens,
+            "previous_content_budget_chars": budget_plan.previous_content_budget_chars,
+            "previous_source_chars": previous_source_chars,
+            "previous_included_chars": previous_included_chars,
+            "summary_budget_chars": budget_plan.summary_budget_chars,
+            "summary_included_chars": summary_included_chars,
+            "summary_item_chars": budget_plan.summary_item_chars,
+            "summary_limit": budget_plan.summary_limit,
+            "max_output_tokens": request.max_output_tokens.unwrap_or(32_000),
+        },
+        "usage_instruction": "写作前请优先依据 previous_chapters：content_mode=full_content 表示 tail_excerpt 字段内是完整前文章节，content_mode=tail_excerpt 表示只保留尾段；开头承接必须以最近章节和 opening_bridge 为准。arc_continuity 来自新结构化弧摘要，用于承接剧情进展、人物状态、未闭合伏笔、时间地点、风格语气和后续约束。角色外貌、说话风格、关系和伏笔必须以本上下文包为准。若缺少信息，再调用更细粒度工具补查。",
     });
 
     serde_json::to_string_pretty(&context).unwrap_or_else(|_| "{}".to_string())
@@ -2018,6 +2214,7 @@ pub async fn build_chapter_context_pack(
     project_path: &str,
     request: ChapterContextRequest,
 ) -> serde_json::Value {
+    let budget_plan = context_budget_plan(request.long_context, request.max_output_tokens);
     let legacy_text = build_legacy_chapter_context_pack(project_path, request.clone()).await;
     let legacy: serde_json::Value =
         serde_json::from_str(&legacy_text).unwrap_or_else(|_| json!({}));
@@ -2148,6 +2345,22 @@ pub async fn build_chapter_context_pack(
     let style_directives =
         build_style_directives(None, &request.active_skill_ids, &chapter_contract);
     let estimated_chars = legacy_text.chars().count();
+    let estimated_tokens = estimate_tokens_from_chars(estimated_chars);
+    let previous_source_chars = previous
+        .iter()
+        .filter_map(|item| item.get("content_chars").and_then(|value| value.as_u64()))
+        .map(|value| value as usize)
+        .sum::<usize>();
+    let previous_included_chars = previous
+        .iter()
+        .filter_map(|item| item.get("included_chars").and_then(|value| value.as_u64()))
+        .map(|value| value as usize)
+        .sum::<usize>();
+    let summary_included_chars = summaries
+        .iter()
+        .filter_map(|item| item.get("included_chars").and_then(|value| value.as_u64()))
+        .map(|value| value as usize)
+        .sum::<usize>();
     let context_hash = stable_hash_hex(&format!(
         "{}\n{}",
         legacy_text,
@@ -2176,10 +2389,22 @@ pub async fn build_chapter_context_pack(
         "budget".to_string(),
         json!({
             "estimated_chars": estimated_chars,
-            "estimated_tokens": estimate_tokens_from_chars(estimated_chars),
-            "context_window_hint_tokens": if request.long_context { 1_000_000 } else { 128_000 },
-            "usage_ratio": (estimate_tokens_from_chars(estimated_chars) as f64) / (if request.long_context { 1_000_000.0 } else { 128_000.0 }),
-            "truncation_risk": estimate_tokens_from_chars(estimated_chars) > if request.long_context { 850_000 } else { 108_800 },
+            "estimated_tokens": estimated_tokens,
+            "context_window_hint_tokens": budget_plan.context_window_hint_tokens,
+            "output_reserve_tokens": budget_plan.output_reserve_tokens,
+            "safety_reserve_tokens": budget_plan.safety_reserve_tokens,
+            "input_budget_tokens": budget_plan.input_budget_tokens,
+            "max_output_tokens": request.max_output_tokens.unwrap_or(32_000),
+            "previous_content_budget_chars": budget_plan.previous_content_budget_chars,
+            "previous_source_chars": previous_source_chars,
+            "previous_included_chars": previous_included_chars,
+            "summary_budget_chars": budget_plan.summary_budget_chars,
+            "summary_included_chars": summary_included_chars,
+            "summary_item_chars": budget_plan.summary_item_chars,
+            "summary_limit": budget_plan.summary_limit,
+            "usage_ratio": (estimated_tokens as f64) / (budget_plan.context_window_hint_tokens as f64),
+            "input_budget_usage_ratio": (estimated_tokens as f64) / (budget_plan.input_budget_tokens.max(1) as f64),
+            "truncation_risk": estimated_tokens > budget_plan.input_budget_tokens.saturating_mul(92) / 100,
             "long_context": request.long_context,
             "hash": context_hash,
         }),
@@ -2212,6 +2437,7 @@ pub async fn preview_chapter_context(
     chapter_index: Option<usize>,
     involved_characters: Option<Vec<String>>,
     llm_long_context_enabled: Option<bool>,
+    max_output_tokens: Option<u32>,
     active_skill_ids: Option<Vec<String>>,
 ) -> Result<GenericResult, String> {
     let long_context = llm_long_context_enabled.unwrap_or(false);
@@ -2224,10 +2450,11 @@ pub async fn preview_chapter_context(
         chapter_index,
         involved_characters: involved_characters.unwrap_or_default(),
         max_previous_chapters: if long_context {
-            if chapter_index.unwrap_or(1) > 10 {
-                12
-            } else {
-                4
+            match chapter_index.unwrap_or(1) {
+                idx if idx > 80 => 80,
+                idx if idx > 40 => 64,
+                idx if idx > 10 => 40,
+                _ => 8,
             }
         } else if chapter_index.unwrap_or(1) > 2 {
             3
@@ -2236,6 +2463,7 @@ pub async fn preview_chapter_context(
         },
         include_summaries: true,
         long_context,
+        max_output_tokens,
         active_skill_ids: active_skill_ids.unwrap_or_default(),
     };
 
@@ -2774,6 +3002,95 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("铜铃在雨夜响起"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn long_context_includes_full_previous_chapter_when_budget_allows() {
+        let dir = temp_project_dir();
+        let volume_dir = dir.join("chapters").join("第一卷");
+        std::fs::create_dir_all(&volume_dir).unwrap();
+        let previous_content = format!(
+            "# 第一章\n{}\n结尾：铜铃在雨夜响起。",
+            "完整正文锚点。".repeat(600)
+        );
+        std::fs::write(volume_dir.join("001.md"), &previous_content).unwrap();
+
+        let request = ChapterContextRequest {
+            volume_title: Some("第一卷".to_string()),
+            volume_folder: Some("第一卷".to_string()),
+            chapter_title: Some("第二章".to_string()),
+            chapter_index: Some(2),
+            max_previous_chapters: 1,
+            include_summaries: false,
+            long_context: true,
+            max_output_tokens: Some(32_000),
+            ..Default::default()
+        };
+
+        let context = build_chapter_context_pack(dir.to_str().unwrap(), request).await;
+        let previous = context["previous_chapters"].as_array().unwrap();
+
+        assert_eq!(previous.len(), 1);
+        assert_eq!(previous[0]["content_mode"], json!("full_content"));
+        assert_eq!(
+            previous[0]["included_chars"],
+            json!(previous_content.chars().count())
+        );
+        assert!(previous[0]["tail_excerpt"]
+            .as_str()
+            .unwrap_or("")
+            .contains("完整正文锚点"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn previous_content_budget_prioritizes_recent_full_chapter() {
+        let dir = temp_project_dir();
+        let volume_dir = dir.join("chapters").join("第一卷");
+        std::fs::create_dir_all(&volume_dir).unwrap();
+        for chapter in 1..=10 {
+            let marker = format!("CH{:02}-RECENT-MARKER", chapter);
+            let content = format!(
+                "# 第{}章\n{}\n{}",
+                chapter,
+                marker,
+                "长正文。".repeat(60_000)
+            );
+            std::fs::write(volume_dir.join(format!("{:03}.md", chapter)), content).unwrap();
+        }
+
+        let request = ChapterContextRequest {
+            volume_title: Some("第一卷".to_string()),
+            volume_folder: Some("第一卷".to_string()),
+            chapter_title: Some("第十一章".to_string()),
+            chapter_index: Some(11),
+            max_previous_chapters: 8,
+            include_summaries: false,
+            long_context: true,
+            // 故意扩大输出预留，压缩输入预算，验证最近章节优先于旧检查点。
+            max_output_tokens: Some(500_000),
+            ..Default::default()
+        };
+
+        let context = build_chapter_context_pack(dir.to_str().unwrap(), request).await;
+        let previous = context["previous_chapters"].as_array().unwrap();
+        let latest = previous
+            .iter()
+            .find(|item| item["global_chapter_index"] == json!(10))
+            .expect("latest previous chapter should be selected");
+
+        assert_eq!(latest["content_mode"], json!("full_content"));
+        assert!(latest["tail_excerpt"]
+            .as_str()
+            .unwrap_or("")
+            .contains("CH10-RECENT-MARKER"));
+        assert!(previous.iter().any(|item| {
+            item["selection_reason"] == json!("foundation")
+                && item["content_mode"] == json!("omitted_budget_exhausted")
+        }));
 
         let _ = std::fs::remove_dir_all(dir);
     }

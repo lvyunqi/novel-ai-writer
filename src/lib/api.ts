@@ -229,6 +229,18 @@ export interface ChapterContextPreview {
         estimated_chars?: number;
         estimated_tokens?: number;
         context_window_hint_tokens?: number;
+        output_reserve_tokens?: number;
+        safety_reserve_tokens?: number;
+        input_budget_tokens?: number;
+        max_output_tokens?: number;
+        previous_content_budget_chars?: number;
+        previous_source_chars?: number;
+        previous_included_chars?: number;
+        summary_budget_chars?: number;
+        summary_included_chars?: number;
+        summary_item_chars?: number;
+        summary_limit?: number;
+        input_budget_usage_ratio?: number;
         usage_ratio?: number;
         truncation_risk?: boolean;
         long_context?: boolean;
@@ -475,6 +487,7 @@ export async function previewChapterContext(
     chapterIndex?: number,
     involvedCharacters?: string[],
     llmLongContextEnabled?: boolean,
+    maxOutputTokens?: number,
     activeSkillIds?: string[]
 ): Promise<ChapterContextPreview | null> {
     try {
@@ -488,6 +501,7 @@ export async function previewChapterContext(
             chapterIndex,
             involvedCharacters,
             llmLongContextEnabled,
+            maxOutputTokens,
             activeSkillIds,
         });
         if (!result.success || !result.data) return null;

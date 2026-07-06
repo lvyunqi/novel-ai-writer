@@ -565,15 +565,16 @@ fn build_final_writing_prompt(context_pack: &str) -> String {
         "最终正文阶段开始。\n\
 写作提示词版本：{version}\n\n\
 【最高优先级事实源】\n\
-以下确定性上下文包是本章最高事实源。必须优先遵守 `project_bible`、`chapter_contract`、`opening_bridge`、`continuity_facts`、`context_gaps`、`knowledge_conflicts`。\n\n\
+以下确定性上下文包是本章最高事实源。必须优先遵守 `project_bible`、`chapter_contract`、`opening_bridge`、`arc_continuity`、`continuity_facts`、`context_gaps`、`knowledge_conflicts`。\n\n\
 ```json\n{context_pack}\n```\n\n\
 【硬性规则】\n\
 1. 必须兑现 `chapter_contract.required_beats`，不得遗漏或替换成无关事件。\n\
 2. 必须从 `opening_bridge` 自然承接；若存在缺口，只能按缺口处理，不得补设定。\n\
 3. 必须遵守 `chapter_contract.forbidden_moves`。\n\
 4. `project_bible` 是初始化时确认的全书方向，必须保持题材、核心冲突、主题表达、主角弧线、结局方向和本卷角色不漂移；它不替代当前章节契约，但限制临场乱改大方向。\n\
-5. 不得违背 `continuity_facts`；`context_gaps` 和 `knowledge_conflicts` 中的信息不得自行发明答案。\n\
-6. <story> 标签内只能写小说正文，不能写分析、提纲、读者说明、工具痕迹或 Markdown 报告。\n\n\
+5. `arc_continuity` 是阶段弧摘要提炼出的剧情进展、人物状态、未闭合伏笔、时间地点、语气和下一步重点；必须用于承接前方剧情，不得把已经解决的冲突重写成未发生。\n\
+6. 不得违背 `continuity_facts`；`context_gaps` 和 `knowledge_conflicts` 中的信息不得自行发明答案。\n\
+7. <story> 标签内只能写小说正文，不能写分析、提纲、读者说明、工具痕迹或 Markdown 报告。\n\n\
 【风格建议】\n\
 风格建议服务于可读性，不能覆盖硬性事实规则。保持前文衔接、动作和对话具体、描写克制、长篇连贯。\n\n\
 现在禁止继续请求工具，只输出最终小说正文。必须使用 <story> 和 </story> 包裹正文，标签外不要输出任何解释。",
@@ -603,6 +604,7 @@ async fn prepare_effective_context_pack(
             defaults.chapter_index,
             Some(defaults.involved_characters.clone()),
             Some(defaults.long_context),
+            defaults.max_output_tokens,
             Some(defaults.active_skill_ids.clone()),
         )
         .await
@@ -690,10 +692,11 @@ pub async fn agent_write(
         chapter_index,
         involved_characters: involved_characters.unwrap_or_default(),
         max_previous_chapters: if long_context {
-            if chapter_index.unwrap_or(1) > 10 {
-                12
-            } else {
-                4
+            match chapter_index.unwrap_or(1) {
+                idx if idx > 80 => 80,
+                idx if idx > 40 => 64,
+                idx if idx > 10 => 40,
+                _ => 8,
             }
         } else if chapter_index.unwrap_or(1) > 2 {
             3
@@ -702,6 +705,7 @@ pub async fn agent_write(
         },
         include_summaries: true,
         long_context,
+        max_output_tokens: max_tokens,
         active_skill_ids: active_skill_ids.clone(),
     };
 
@@ -1204,6 +1208,7 @@ mod tests {
             max_previous_chapters: 1,
             include_summaries: true,
             long_context: false,
+            max_output_tokens: None,
             involved_characters: Vec::new(),
             active_skill_ids: Vec::new(),
         };
@@ -1257,6 +1262,7 @@ mod tests {
         assert!(prompt.contains("初始化时确认的全书方向"));
         assert!(prompt.contains("chapter_contract.required_beats"));
         assert!(prompt.contains("opening_bridge"));
+        assert!(prompt.contains("arc_continuity"));
         assert!(prompt.contains("chapter_contract.forbidden_moves"));
         assert!(prompt.contains("context_gaps"));
         assert!(prompt.contains("<story> 标签内只能写小说正文"));

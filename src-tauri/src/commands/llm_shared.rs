@@ -1047,9 +1047,10 @@ pub fn build_standard_tools(
                             "description": "本章涉及人物名称列表；没有时传空数组",
                             "items": { "type": "string" }
                         },
-                        "max_previous_chapters": { "type": "integer", "description": "读取前文章数；普通模式建议 1-3，长上下文模式可用 8-20" },
+                        "max_previous_chapters": { "type": "integer", "description": "读取前文章数；普通模式建议 1-3，长上下文模式可用 8-80，最终由后端预算器决定完整正文或尾段" },
                         "include_summaries": { "type": "boolean", "description": "是否包含层级摘要" },
                         "long_context": { "type": "boolean", "description": "是否启用长上下文包；未知时传 false，后端会合并当前设置" },
+                        "max_output_tokens": optional_integer("当前模型输出 token 上限；未知时传 0，后端会使用设置中的默认值"),
                     }),
                     if strict {
                         vec![
@@ -1063,6 +1064,7 @@ pub fn build_standard_tools(
                             "max_previous_chapters",
                             "include_summaries",
                             "long_context",
+                            "max_output_tokens",
                         ]
                     } else {
                         vec![]

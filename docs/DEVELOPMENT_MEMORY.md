@@ -68,10 +68,13 @@
 - Tiered summary maintenance now runs on chapter save: saving a chapter refreshes summary freshness without model calls, and stale child summaries propagate to parent T2/T3 summaries through child status-aware fingerprints.
 - Summary page now surfaces stale/missing T1/T2/T3 arc summaries, shows per-volume dirty counts, and can one-click regenerate affected summary chains using the existing upsert generation path.
 - Tiered arc summaries now have a structured machine-readable layer for plot progress, character-state changes, hooks, timeline/location continuity, tone, constraints, parent merge notes, and next writing focus; ContextPackV2 exposes these as `arc_continuity`.
+- Writing ContextPack now uses maxTokens-aware input budgeting: long-context mode can select more previous chapters, inject full prior chapter text when budget allows, fall back to tail excerpts only when needed, and expose previous/summary budget usage for debugging.
 - Summary page can display structured arc-summary details directly, including plot progress, character changes, hooks, timeline/location continuity, tone, constraints, parent merge notes, and next writing focus.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added maxTokens-aware writing context budgeting: `preview_chapter_context` and `agent_write` now pass output-token reserves into ContextPack, long-context mode can select up to 80 prior chapters, recent chapters get budget priority, full prior chapter text is injected when safe, and summaries are selected within a dedicated budget.
+- Promoted `arc_continuity` into the final writing hard rules so staged plot progress, character-state changes, unresolved hooks, time/location continuity, tone, and next-writing focus are treated as required continuity context.
 - Added Summary page structured-detail UI: structured summaries show a compact badge and a scrollable section grid above the Markdown body, while legacy summaries continue to render the original Markdown only.
 - Added structured arc-summary schema and ContextPack injection: `generate_tiered_summary` now asks for JSON, stores parsed structured fields beside readable Markdown, parent summaries receive child structured data, and writing context gets top-level `arc_continuity`.
 - Added targeted Summary page dirty-summary regeneration: stale/missing T1/T2/T3 nodes are visible in the tier tree, per-volume badges show affected counts, and auto-orchestration refreshes dirty child summaries before regenerating parent T2/T3 summaries.
@@ -146,9 +149,14 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Add structured-summary validation and retry/repair rules so incomplete JSON summaries are detected before they pollute arc continuity.
+- Add context-preview UI details for full/tail/omitted previous chapters and summary-budget usage so authors can see exactly what the model will receive.
 
 ## Verification Baseline
+- `rustfmt --edition 2021 src-tauri\src\commands\agent_context.rs src-tauri\src\commands\agent.rs src-tauri\src\commands\llm_shared.rs` passed for maxTokens-aware writing context budgeting.
+- `cargo check --manifest-path src-tauri/Cargo.toml` passed for maxTokens-aware writing context budgeting.
+- `cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run` passed; directly running `cargo test --manifest-path src-tauri/Cargo.toml agent_context -- --nocapture` compiled the test binary but still fails at process start on this Windows host with `STATUS_ENTRYPOINT_NOT_FOUND`.
+- `npm run build` passed for maxTokens-aware writing context budgeting with the existing large Vite chunk warning.
+- `git diff --check -- src-tauri/src/commands/agent_context.rs src-tauri/src/commands/agent.rs src-tauri/src/commands/llm_shared.rs src/lib/api.ts src/pages/Write.tsx` passed with only Windows LF-to-CRLF warnings.
 - `npm run build` passed for Summary page structured-detail UI with the existing large Vite chunk warning.
 - `rustfmt --edition 2021 src-tauri\src\commands\summaries.rs src-tauri\src\commands\agent.rs src-tauri\src\commands\agent_context.rs src-tauri\src\commands\state_delta.rs` passed for structured arc summaries.
 - `cargo check --manifest-path src-tauri/Cargo.toml` passed for structured arc summaries.
