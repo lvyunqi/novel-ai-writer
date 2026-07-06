@@ -1,6 +1,26 @@
 import type { AiQualityReviewReport, ChapterContextPreview, SkillMeta } from './api';
 
-export const WRITING_PROMPT_VERSION = 'novel_ai_writer.write.v2.2';
+export const WRITING_PROMPT_VERSION = 'novel_ai_writer.write.v2.3';
+
+export interface AiQualityReviewHistoryItem {
+    id: string;
+    checkedAt: string;
+    contentHash: string;
+    contentChars: number;
+    localStatus: string;
+    status: string;
+    score: number;
+    summary: string;
+    issues: Array<{
+        code: string;
+        severity: string;
+        message: string;
+        evidence?: string;
+        suggested_action?: string;
+    }>;
+    suggested_actions: string[];
+    missing_required_beats: string[];
+}
 
 interface ChapterPromptInput {
     volumeTitle: string;
@@ -28,6 +48,7 @@ interface QualityRevisionPromptInput extends ChapterPromptInput {
     }>;
     qualityMetrics: object;
     aiReview?: AiQualityReviewReport | null;
+    aiReviewHistory?: AiQualityReviewHistoryItem[];
 }
 
 interface SystemPromptInput {
@@ -77,6 +98,52 @@ const summarizeAiReview = (review?: AiQualityReviewReport | null) => {
         ? `\nAI建议：\n${review.suggested_actions.map((item, index) => `${index + 1}. ${item}`).join('\n')}`
         : '';
     return `\n## AI复检报告（必须处理）\nAI状态：${review.status}\nAI评分：${review.score}/100\nAI摘要：${review.summary}${requiredBeatReview}\nAI发现的问题：\n${summarizeQualityIssues(review.issues)}${suggestions}\n`;
+};
+
+const truncatePromptText = (value: string | undefined, maxChars: number) => {
+    const text = (value || '').trim();
+    if (text.length <= maxChars) return text;
+    return `${text.slice(0, maxChars)}...`;
+};
+
+const summarizeAiReviewHistory = (history?: AiQualityReviewHistoryItem[]) => {
+    const effectiveHistory = (history || [])
+        .filter(item => (
+            item.status !== 'pass'
+            || item.issues.length > 0
+            || item.missing_required_beats.length > 0
+            || item.suggested_actions.length > 0
+        ))
+        .slice(-5);
+
+    if (effectiveHistory.length === 0) return '';
+
+    const blocks = effectiveHistory.map((item, index) => {
+        const issueLines = item.issues.slice(0, 4).map((issue, issueIndex) => {
+            const parts = [
+                `${issueIndex + 1}. [${issue.severity}] ${issue.code}`,
+                `问题：${truncatePromptText(issue.message, 220)}`,
+            ];
+            if (issue.evidence) parts.push(`证据：${truncatePromptText(issue.evidence, 220)}`);
+            if (issue.suggested_action) parts.push(`建议：${truncatePromptText(issue.suggested_action, 180)}`);
+            return parts.join('\n      ');
+        });
+        const missingBeats = item.missing_required_beats.length > 0
+            ? `\n   历史缺失必写点：${item.missing_required_beats.slice(0, 6).map(beat => truncatePromptText(beat, 120)).join('；')}`
+            : '';
+        const suggestions = item.suggested_actions.length > 0
+            ? `\n   历史建议：${item.suggested_actions.slice(0, 4).map(action => truncatePromptText(action, 140)).join('；')}`
+            : '';
+        return [
+            `${index + 1}. ${item.checkedAt} · AI状态 ${item.status} · ${item.score}/100 · 草稿hash=${item.contentHash}`,
+            `   摘要：${truncatePromptText(item.summary, 260)}`,
+            missingBeats,
+            issueLines.length > 0 ? `\n   历史问题：\n      ${issueLines.join('\n      ')}` : '',
+            suggestions,
+        ].join('');
+    }).join('\n');
+
+    return `\n## 历史 AI 质检防回归（必须同时处理）\n以下是本章早前 AI 复检留下的问题，可能来自旧稿或上一轮修订。它们不是新的事实源，但都是防回归约束：本次修复不得重新引入这些问题；若当前草稿已经修好，也要保持已修好的状态。\n${blocks}\n`;
 };
 
 /**
@@ -151,6 +218,7 @@ export function buildQualityRevisionUserPrompt(input: QualityRevisionPromptInput
         qualityIssues,
         qualityMetrics,
         aiReview,
+        aiReviewHistory,
     } = input;
 
     return `请根据质检报告修复并补写本章小说正文。
@@ -174,6 +242,7 @@ ${safeJsonBlock(qualityMetrics)}
 待修复问题：
 ${summarizeQualityIssues(qualityIssues)}
 ${summarizeAiReview(aiReview)}
+${summarizeAiReviewHistory(aiReviewHistory)}
 
 ## 待修订草稿
 下面是当前编辑器里的旧稿。它不是事实源；它只是可保留、可改写、可补写的草稿。
@@ -184,10 +253,11 @@ ${currentDraft.trim()}
 ## 修复原则
 1. 最高事实源仍是用户确认后的上下文包，尤其是 'project_bible'、'chapter_contract'、'opening_bridge'、'continuity_facts'、'context_gaps'。
 2. 优先修复本地质检和 AI 复检问题：缺失必写点、开头承接不足、状态/伏笔/时间线冲突、人物名称/身份不一致、禁写内容、截断、复读、工程提示泄漏。
-3. 保留旧稿中合格的场景、对白、情绪和节奏；不要为了修复而整章推翻，除非旧稿明显违背契约。
-4. 缺失的 required_beats 必须写成正文场景或有效对白，不能用总结式清单带过。
-5. 若旧稿与上下文包冲突，以上下文包为准改写；若上下文存在缺口，绕开缺口或保持模糊，不得自行补设定。
-6. 修复后正文应是完整连贯的一章，而不是补丁清单、审稿意见或改写说明。
+3. 历史 AI 质检中出现过的问题视为防回归约束；即使当前报告没有再次列出，也不得重新制造同类错误。
+4. 保留旧稿中合格的场景、对白、情绪和节奏；不要为了修复而整章推翻，除非旧稿明显违背契约。
+5. 缺失的 required_beats 必须写成正文场景或有效对白，不能用总结式清单带过。
+6. 若旧稿与上下文包冲突，以上下文包为准改写；若上下文存在缺口，绕开缺口或保持模糊，不得自行补设定。
+7. 修复后正文应是完整连贯的一章，而不是补丁清单、审稿意见或改写说明。
 
 ## 最终输出格式
 1. 只输出修复后的小说正文，并用 <story> 和 </story> 标签包裹。

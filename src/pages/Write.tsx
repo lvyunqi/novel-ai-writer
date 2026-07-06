@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, type TouchEvent, type WheelEvent } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo, type TouchEvent, type WheelEvent } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, ArrowUp, ArrowDown, FileText, StopCircle, Brain, X, ShieldCheck, AlertTriangle, Copy, Bug, RotateCcw, ShieldAlert } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
@@ -8,7 +8,7 @@ import { showToast } from '../components/ui/ToastContainer';
 import { appAlert, appConfirm } from '../components/ui/AppDialog';
 import { aiReviewWriteQuality, appendProjectStyleSample, applyStateDelta, checkStateDeltaSync, checkWriteQuality, ensureProjectStyleSkill, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, type AiQualityReviewReport, type ChapterContextPreview, type QualityContext, type QualityReport, type QualityStatus, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
-import { buildQualityRevisionUserPrompt, buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION } from '../lib/writingPrompt';
+import { buildQualityRevisionUserPrompt, buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION, type AiQualityReviewHistoryItem } from '../lib/writingPrompt';
 import { isMobilePlatform } from '../lib/platform';
 import { cn } from '../lib/utils';
 
@@ -238,6 +238,161 @@ const applyAiReviewToLocalReport = (
     return nextReport;
 };
 
+const AI_QUALITY_HISTORY_LIMIT = 8;
+
+const hashTextForHistory = (text: string) => {
+    let hash = 2166136261;
+    for (let index = 0; index < text.length; index++) {
+        hash ^= text.charCodeAt(index);
+        hash = Math.imul(hash, 16777619);
+    }
+    return `${text.length.toString(36)}-${(hash >>> 0).toString(16).padStart(8, '0')}`;
+};
+
+const normalizeHistoryText = (value?: string) => (value || '').trim();
+
+const normalizeHistoryIssues = (issues: AiQualityReviewReport['issues']) => issues
+    .slice(0, 10)
+    .map(issue => ({
+        code: normalizeHistoryText(issue.code),
+        severity: normalizeHistoryText(issue.severity),
+        message: normalizeHistoryText(issue.message),
+        evidence: normalizeHistoryText(issue.evidence) || undefined,
+        suggested_action: normalizeHistoryText(issue.suggested_action) || undefined,
+    }))
+    .filter(issue => issue.code || issue.message);
+
+const createAiQualityHistoryEntry = (
+    report: AiQualityReviewReport,
+    localReport: QualityReport,
+    draft: string,
+): AiQualityReviewHistoryItem => {
+    const missingRequiredBeats = [
+        ...(report.required_beat_review?.missing || []),
+        ...((report.required_beat_review?.coverage || [])
+            .filter(item => !item.covered)
+            .map(item => item.beat)),
+    ]
+        .map(item => normalizeHistoryText(item))
+        .filter((item, index, items) => Boolean(item) && items.indexOf(item) === index)
+        .slice(0, 12);
+
+    const checkedAt = new Date().toISOString();
+    const contentHash = hashTextForHistory(draft);
+    return {
+        id: `${Date.now()}-${hashTextForHistory(`${report.status}|${report.score}|${report.summary}|${contentHash}`)}`,
+        checkedAt,
+        contentHash,
+        contentChars: draft.replace(/\s/g, '').length,
+        localStatus: localReport.status,
+        status: report.status,
+        score: report.score,
+        summary: normalizeHistoryText(report.summary),
+        issues: normalizeHistoryIssues(report.issues),
+        suggested_actions: (report.suggested_actions || [])
+            .map(item => normalizeHistoryText(item))
+            .filter(Boolean)
+            .slice(0, 10),
+        missing_required_beats: missingRequiredBeats,
+    };
+};
+
+const getAiQualityHistoryStorageKey = (
+    projectPath?: string | null,
+    volumeId?: string,
+    chapterId?: string,
+) => {
+    if (!projectPath || !volumeId || !chapterId) return null;
+    return `zhimeng.ai_quality_history.v1.${hashTextForHistory(projectPath)}.${hashTextForHistory(volumeId)}.${hashTextForHistory(chapterId)}`;
+};
+
+const normalizeStoredAiQualityHistory = (value: unknown): AiQualityReviewHistoryItem[] => {
+    if (!Array.isArray(value)) return [];
+    return value
+        .map((item): AiQualityReviewHistoryItem | null => {
+            if (!item || typeof item !== 'object') return null;
+            const record = item as Partial<AiQualityReviewHistoryItem>;
+            if (!record.id || !record.checkedAt || !record.contentHash) return null;
+            return {
+                id: String(record.id),
+                checkedAt: String(record.checkedAt),
+                contentHash: String(record.contentHash),
+                contentChars: Number(record.contentChars || 0),
+                localStatus: String(record.localStatus || 'unknown'),
+                status: String(record.status || 'warning'),
+                score: Number(record.score || 0),
+                summary: String(record.summary || ''),
+                issues: Array.isArray(record.issues) ? record.issues.map(issue => ({
+                    code: String(issue.code || ''),
+                    severity: String(issue.severity || 'warning'),
+                    message: String(issue.message || ''),
+                    evidence: issue.evidence ? String(issue.evidence) : undefined,
+                    suggested_action: issue.suggested_action ? String(issue.suggested_action) : undefined,
+                })).filter(issue => issue.code || issue.message) : [],
+                suggested_actions: Array.isArray(record.suggested_actions)
+                    ? record.suggested_actions.map(String).filter(Boolean)
+                    : [],
+                missing_required_beats: Array.isArray(record.missing_required_beats)
+                    ? record.missing_required_beats.map(String).filter(Boolean)
+                    : [],
+            };
+        })
+        .filter((item): item is AiQualityReviewHistoryItem => Boolean(item))
+        .slice(-AI_QUALITY_HISTORY_LIMIT);
+};
+
+const readAiQualityHistory = (storageKey: string | null): AiQualityReviewHistoryItem[] => {
+    if (!storageKey || typeof window === 'undefined') return [];
+    try {
+        return normalizeStoredAiQualityHistory(JSON.parse(window.localStorage.getItem(storageKey) || '[]'));
+    } catch {
+        return [];
+    }
+};
+
+const writeAiQualityHistory = (storageKey: string | null, history: AiQualityReviewHistoryItem[]) => {
+    if (!storageKey || typeof window === 'undefined') return;
+    try {
+        window.localStorage.setItem(storageKey, JSON.stringify(history.slice(-AI_QUALITY_HISTORY_LIMIT)));
+    } catch (error) {
+        console.warn('保存 AI 质检历史失败', error);
+    }
+};
+
+const appendAiQualityHistory = (
+    history: AiQualityReviewHistoryItem[],
+    entry: AiQualityReviewHistoryItem,
+) => {
+    const fingerprint = `${entry.contentHash}|${entry.status}|${entry.score}|${entry.summary}`;
+    const next = history.filter(item => `${item.contentHash}|${item.status}|${item.score}|${item.summary}` !== fingerprint);
+    return [...next, entry].slice(-AI_QUALITY_HISTORY_LIMIT);
+};
+
+const getRepairAiQualityHistory = (
+    history: AiQualityReviewHistoryItem[],
+    activeReview: AiQualityReviewReport | null,
+    currentDraft: string,
+) => {
+    const currentHash = hashTextForHistory(currentDraft);
+    return history
+        .filter(item => {
+            if (!activeReview) return true;
+            return !(
+                item.contentHash === currentHash
+                && item.status === activeReview.status
+                && item.score === activeReview.score
+                && item.summary === activeReview.summary
+            );
+        })
+        .filter(item => (
+            item.status !== 'pass'
+            || item.issues.length > 0
+            || item.missing_required_beats.length > 0
+            || item.suggested_actions.length > 0
+        ))
+        .slice(-5);
+};
+
 const chapterFilename = (title: string) => `${title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
 
 const splitConfigLines = (text: string) => text
@@ -300,6 +455,7 @@ export function Write() {
     const [aiQualityError, setAiQualityError] = useState('');
     const [isAiQualityStale, setIsAiQualityStale] = useState(false);
     const [aiQualityCheckedAt, setAiQualityCheckedAt] = useState('');
+    const [aiQualityHistory, setAiQualityHistory] = useState<AiQualityReviewHistoryItem[]>([]);
     const [stateDeltaReport, setStateDeltaReport] = useState<StateDeltaReport | null>(null);
     const [isPreviewingStateDelta, setIsPreviewingStateDelta] = useState(false);
     const [stateDeltaError, setStateDeltaError] = useState('');
@@ -312,6 +468,10 @@ export function Write() {
         .map(id => availableSkills.find(skill => skill.id === id))
         .filter((skill): skill is SkillMeta => Boolean(skill));
     const activeSkillSignature = effectiveActiveSkillIds.join('|');
+    const aiQualityHistoryStorageKey = useMemo(
+        () => getAiQualityHistoryStorageKey(projectPath, selectedChapter?.volId, selectedChapter?.chapId),
+        [projectPath, selectedChapter?.chapId, selectedChapter?.volId],
+    );
 
     // 自动保存 + dirty 标记
     const [isDirty, setIsDirty] = useState(false);
@@ -327,6 +487,10 @@ export function Write() {
     useEffect(() => {
         activeSkillIdsRef.current = activeSkillIds;
     }, [activeSkillIds]);
+
+    useEffect(() => {
+        setAiQualityHistory(readAiQualityHistory(aiQualityHistoryStorageKey));
+    }, [aiQualityHistoryStorageKey]);
 
     const scrollEditorToBottom = useCallback(() => {
         if (!editorRef.current) return;
@@ -845,6 +1009,12 @@ export function Write() {
             setAiQualityReport(report);
             setIsAiQualityStale(false);
             setAiQualityCheckedAt(new Date().toLocaleTimeString());
+            const historyEntry = createAiQualityHistoryEntry(report, latestLocalReport, content);
+            setAiQualityHistory(prev => {
+                const next = appendAiQualityHistory(prev, historyEntry);
+                writeAiQualityHistory(aiQualityHistoryStorageKey, next);
+                return next;
+            });
             showToast(
                 aiAdjustedRequiredBeats
                     ? 'AI 复检完成，已同步必写点语义覆盖结果'
@@ -859,7 +1029,7 @@ export function Write() {
             setIsAiReviewingQuality(false);
             setRightPanelMode('review');
         }
-    }, [content, fallbackEndpoint, fallbackModel, getQualityContext, isQualityStale, llmApiKey, llmDebugEnabled, llmMaxTokens, llmModel, llmProxyEnabled, llmProxyUrl, projectPath, qualityReport, runQualityCheck, selectedChapter]);
+    }, [aiQualityHistoryStorageKey, content, fallbackEndpoint, fallbackModel, getQualityContext, isQualityStale, llmApiKey, llmDebugEnabled, llmMaxTokens, llmModel, llmProxyEnabled, llmProxyUrl, projectPath, qualityReport, runQualityCheck, selectedChapter]);
 
     // 内容变更处理：标记 dirty + 重置自动保存计时器
     const handleContentChange = useCallback((newContent: string) => {
@@ -1032,6 +1202,7 @@ export function Write() {
         setAiQualityError('');
         setIsAiQualityStale(false);
         setAiQualityCheckedAt('');
+        setAiQualityHistory([]);
         setIsAiReviewingQuality(false);
         setStateDeltaReport(null);
         setStateDeltaError('');
@@ -1650,7 +1821,9 @@ export function Write() {
         }
         const activeAiReview = aiQualityReport && !isAiQualityStale ? aiQualityReport : null;
         const combinedStatus = mergeQualityStatus(latestQuality.status, activeAiReview?.status, false);
-        if (combinedStatus === 'pass' && latestQuality.issues.length === 0 && (!activeAiReview || activeAiReview.issues.length === 0)) {
+        const repairAiReviewHistory = getRepairAiQualityHistory(aiQualityHistory, activeAiReview, content);
+        const hasHistoricalRepairIssues = repairAiReviewHistory.length > 0;
+        if (combinedStatus === 'pass' && latestQuality.issues.length === 0 && (!activeAiReview || activeAiReview.issues.length === 0) && !hasHistoricalRepairIssues) {
             showToast('当前质检通过，无需按质检修复', 'success');
             return;
         }
@@ -1665,6 +1838,7 @@ export function Write() {
             qualityIssues: latestQuality.issues,
             qualityMetrics: latestQuality.metrics,
             aiReview: activeAiReview,
+            aiReviewHistory: repairAiReviewHistory,
         });
         const systemPrompt = buildWritingSystemPrompt({
             contextPack: promptParts.promptContextPack,
@@ -1686,6 +1860,13 @@ export function Write() {
     const hasStaleAiQualityReport = Boolean(aiQualityReport && isAiQualityStale);
     const combinedQualityStatus = mergeQualityStatus(qualityReport?.status, aiQualityReport?.status, isAiQualityStale);
     const qualityHasActiveAiIssues = Boolean(aiQualityReport && !isAiQualityStale && (aiQualityReport.status !== 'pass' || aiQualityReport.issues.length > 0));
+    const activeAiQualityReportForHistory = aiQualityReport && !isAiQualityStale ? aiQualityReport : null;
+    const repairAiQualityHistoryPreview = useMemo(
+        () => getRepairAiQualityHistory(aiQualityHistory, activeAiQualityReportForHistory, content),
+        [activeAiQualityReportForHistory, aiQualityHistory, content],
+    );
+    const aiQualityHistoryCount = aiQualityHistory.length;
+    const repairAiQualityHistoryCount = repairAiQualityHistoryPreview.length;
     const qualityStatusText = combinedQualityStatus === 'pass'
         ? '质检通过'
         : combinedQualityStatus === 'warning'
@@ -2420,6 +2601,11 @@ export function Write() {
                                             {hasStaleAiQualityReport && (
                                                 <p className="text-[11px] rounded-lg border border-border/60 bg-muted/30 p-2 text-muted-foreground">
                                                     AI 复检基于旧正文，已不参与当前质检状态；请重新点击 AI复检，让模型复核当前正文。
+                                                </p>
+                                            )}
+                                            {aiQualityHistoryCount > 0 && (
+                                                <p className="text-[11px] rounded-lg border border-indigo-500/20 bg-indigo-500/10 p-2 text-indigo-500">
+                                                    已保存本章 AI 复检历史 {aiQualityHistoryCount} 条；按质检修复会额外携带 {repairAiQualityHistoryCount} 条旧问题作为防回归约束。
                                                 </p>
                                             )}
                                             {combinedQualityStatus && combinedQualityStatus !== 'pass' && (
