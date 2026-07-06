@@ -32,6 +32,26 @@ pub struct UpdateArtifactInfo {
     pub install_hint: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct UpdateReleaseNote {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub released_at: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub changelog: Vec<String>,
+    #[serde(default)]
+    pub requires_restart: bool,
+    #[serde(default)]
+    pub commit_short: String,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct AppUpdateInfo {
     pub current_version: String,
@@ -42,6 +62,7 @@ pub struct AppUpdateInfo {
     pub released_at: String,
     pub summary: String,
     pub changelog: Vec<String>,
+    pub update_history: Vec<UpdateReleaseNote>,
     pub selected_artifact: Option<UpdateArtifactInfo>,
     pub artifacts: Vec<UpdateArtifactInfo>,
     pub manifest_url: String,
@@ -66,6 +87,12 @@ struct UpdateVersionManifest {
     artifacts: Option<Vec<UpdateArtifactInfo>>,
 }
 
+#[derive(Deserialize, Debug, Default)]
+struct UpdateVersionIndexManifest {
+    #[serde(default)]
+    versions: Vec<UpdateReleaseNote>,
+}
+
 fn parse_semver_parts(value: &str) -> [u64; 3] {
     let normalized = value.trim().trim_start_matches('v');
     let core = normalized
@@ -81,6 +108,92 @@ fn parse_semver_parts(value: &str) -> [u64; 3] {
 
 fn is_version_newer(latest: &str, current: &str) -> bool {
     parse_semver_parts(latest) > parse_semver_parts(current)
+}
+
+fn is_version_not_newer_than(value: &str, latest: &str) -> bool {
+    parse_semver_parts(value) <= parse_semver_parts(latest)
+}
+
+fn release_note_version(note: &UpdateReleaseNote) -> &str {
+    if note.version.trim().is_empty() {
+        note.tag.as_str()
+    } else {
+        note.version.as_str()
+    }
+}
+
+fn derive_version_index_url(version_manifest_url: &str) -> String {
+    if let Some((prefix, _)) = version_manifest_url.rsplit_once("/versions/") {
+        return format!("{}/versions/index.json", prefix);
+    }
+    if let Some((prefix, _)) = version_manifest_url.rsplit_once('/') {
+        return format!("{}/index.json", prefix);
+    }
+    "index.json".to_string()
+}
+
+fn latest_release_note(
+    latest_version: &str,
+    latest_tag: &str,
+    released_at: &str,
+    summary: &str,
+    changelog: &[String],
+) -> UpdateReleaseNote {
+    UpdateReleaseNote {
+        version: latest_version.to_string(),
+        tag: latest_tag.to_string(),
+        released_at: released_at.to_string(),
+        title: format!("织梦 {}", latest_tag),
+        summary: summary.to_string(),
+        changelog: changelog.to_vec(),
+        requires_restart: true,
+        commit_short: String::new(),
+    }
+}
+
+async fn fetch_update_history(
+    client: &reqwest::Client,
+    version_manifest_url: &str,
+    current_version: &str,
+    latest_version: &str,
+    fallback_latest: UpdateReleaseNote,
+) -> Vec<UpdateReleaseNote> {
+    let index_url = derive_version_index_url(version_manifest_url);
+    let mut notes = match client.get(&index_url).send().await {
+        Ok(response) => match response.error_for_status() {
+            Ok(response) => response
+                .json::<UpdateVersionIndexManifest>()
+                .await
+                .map(|manifest| manifest.versions)
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        },
+        Err(_) => Vec::new(),
+    };
+
+    notes.retain(|note| {
+        let version = release_note_version(note);
+        is_version_newer(version, current_version)
+            && is_version_not_newer_than(version, latest_version)
+    });
+
+    if !notes
+        .iter()
+        .any(|note| release_note_version(note) == latest_version || note.tag == fallback_latest.tag)
+    {
+        notes.push(fallback_latest);
+    }
+
+    notes.sort_by(|a, b| {
+        parse_semver_parts(release_note_version(b))
+            .cmp(&parse_semver_parts(release_note_version(a)))
+            .then(b.released_at.cmp(&a.released_at))
+    });
+    notes.dedup_by(|a, b| {
+        (!a.tag.is_empty() && a.tag == b.tag) || release_note_version(a) == release_note_version(b)
+    });
+    notes.truncate(20);
+    notes
 }
 
 fn current_update_platform() -> (&'static str, &'static str) {
@@ -200,31 +313,55 @@ pub async fn check_app_update(channel_url: Option<String>) -> Result<AppUpdateIn
         .await
         .map_err(|err| format!("解析版本清单失败: {}", err))?;
 
-    let artifacts = version_manifest.artifacts.unwrap_or_default();
+    let artifacts = version_manifest.artifacts.clone().unwrap_or_default();
     let selected_artifact = select_update_artifact(&artifacts);
     let latest_version = if version_manifest.version.trim().is_empty() {
-        channel_manifest.latest_version
+        channel_manifest.latest_version.clone()
     } else {
-        version_manifest.version
+        version_manifest.version.clone()
     };
     let latest_tag = if version_manifest.tag.trim().is_empty() {
-        channel_manifest.latest_tag
+        channel_manifest.latest_tag.clone()
     } else {
-        version_manifest.tag
+        version_manifest.tag.clone()
+    };
+    let released_at = version_manifest.released_at.clone().unwrap_or_default();
+    let summary = version_manifest.summary.clone().unwrap_or_default();
+    let changelog = version_manifest.changelog.clone().unwrap_or_default();
+    let update_available = is_version_newer(&latest_version, &current_version);
+    let update_history = if update_available {
+        fetch_update_history(
+            &client,
+            &channel_manifest.manifest_url,
+            &current_version,
+            &latest_version,
+            latest_release_note(
+                &latest_version,
+                &latest_tag,
+                &released_at,
+                &summary,
+                &changelog,
+            ),
+        )
+        .await
+    } else {
+        Vec::new()
     };
 
     Ok(AppUpdateInfo {
         current_version: current_version.clone(),
         latest_version: latest_version.clone(),
         latest_tag,
-        update_available: is_version_newer(&latest_version, &current_version),
+        update_available,
         channel: version_manifest
             .channel
-            .or(channel_manifest.channel)
+            .clone()
+            .or(channel_manifest.channel.clone())
             .unwrap_or_else(|| "stable".to_string()),
-        released_at: version_manifest.released_at.unwrap_or_default(),
-        summary: version_manifest.summary.unwrap_or_default(),
-        changelog: version_manifest.changelog.unwrap_or_default(),
+        released_at,
+        summary,
+        changelog,
+        update_history,
         selected_artifact,
         artifacts,
         manifest_url: channel_manifest.manifest_url,

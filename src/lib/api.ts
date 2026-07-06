@@ -42,6 +42,17 @@ export interface UpdateArtifactInfo {
     install_hint: string;
 }
 
+export interface UpdateReleaseNote {
+    version: string;
+    tag: string;
+    released_at: string;
+    title: string;
+    summary: string;
+    changelog: string[];
+    requires_restart: boolean;
+    commit_short: string;
+}
+
 export interface AppUpdateInfo {
     current_version: string;
     latest_version: string;
@@ -51,6 +62,7 @@ export interface AppUpdateInfo {
     released_at: string;
     summary: string;
     changelog: string[];
+    update_history: UpdateReleaseNote[];
     selected_artifact?: UpdateArtifactInfo | null;
     artifacts: UpdateArtifactInfo[];
     manifest_url: string;

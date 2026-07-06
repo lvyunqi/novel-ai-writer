@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { AlertTriangle, CheckCircle2, Download, Info, ShieldAlert, X } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, ChevronDown, Download, Info, ShieldAlert, X } from 'lucide-react'
 import { cn } from '../../lib/utils'
-import type { AppUpdateInfo } from '../../lib/api'
+import type { AppUpdateInfo, UpdateReleaseNote } from '../../lib/api'
 
 type DialogVariant = 'info' | 'success' | 'warning' | 'error' | 'update'
 
@@ -71,6 +71,38 @@ function formatBytes(size: number): string {
   return `${value.toFixed(unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`
 }
 
+function fallbackReleaseNote(update: AppUpdateInfo): UpdateReleaseNote {
+  return {
+    version: update.latest_version,
+    tag: update.latest_tag,
+    released_at: update.released_at,
+    title: `织梦 ${update.latest_tag}`,
+    summary: update.summary,
+    changelog: update.changelog || [],
+    requires_restart: true,
+    commit_short: '',
+  }
+}
+
+function normalizeReleaseNotes(update: AppUpdateInfo): UpdateReleaseNote[] {
+  const notes = update.update_history?.length ? update.update_history : [fallbackReleaseNote(update)]
+  const seen = new Set<string>()
+  return notes.filter((note) => {
+    const key = note.tag || note.version || note.title
+    if (!key || seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+function releaseTitle(note: UpdateReleaseNote): string {
+  return note.tag || (note.version ? `v${note.version}` : note.title || '版本更新')
+}
+
+function releaseChanges(note: UpdateReleaseNote): string[] {
+  return note.changelog?.length ? note.changelog : (note.summary ? [note.summary] : ['本次版本包含稳定性与体验优化。'])
+}
+
 const variantStyles: Record<DialogVariant, { icon: typeof Info; iconClass: string; badge: string }> = {
   info: { icon: Info, iconClass: 'text-primary', badge: 'bg-primary/10 border-primary/20' },
   success: { icon: CheckCircle2, iconClass: 'text-green-500', badge: 'bg-green-500/10 border-green-500/20' },
@@ -80,9 +112,24 @@ const variantStyles: Record<DialogVariant, { icon: typeof Info; iconClass: strin
 }
 
 function DialogBody({ dialog }: { dialog: DialogRequest }) {
+  const [showAllHistory, setShowAllHistory] = useState(false)
   const update = dialog.updateInfo
   const artifact = update?.selected_artifact
   if (update) {
+    const releaseNotes = normalizeReleaseNotes(update)
+    const totalChangeItems = releaseNotes.reduce((total, note) => total + (note.changelog?.length || (note.summary ? 1 : 0)), 0)
+    const shouldCollapseHistory = releaseNotes.length > 2 || totalChangeItems > 8
+    const visibleNotes = shouldCollapseHistory && !showAllHistory ? releaseNotes.slice(0, 2) : releaseNotes
+    const hiddenVersions = Math.max(0, releaseNotes.length - visibleNotes.length)
+    const collapsedChangeLimit = 4
+    const hiddenItemsAfterVisible = releaseNotes
+      .slice(visibleNotes.length)
+      .reduce((total, note) => total + releaseChanges(note).length, 0)
+    const hiddenItemsInVisible = shouldCollapseHistory && !showAllHistory
+      ? visibleNotes.reduce((total, note) => total + Math.max(0, releaseChanges(note).length - collapsedChangeLimit), 0)
+      : 0
+    const hiddenItems = hiddenItemsAfterVisible + hiddenItemsInVisible
+
     return (
       <div className="space-y-4">
         <div className="grid grid-cols-2 gap-3 rounded-xl border border-border/50 bg-muted/20 p-3 text-sm">
@@ -96,18 +143,57 @@ function DialogBody({ dialog }: { dialog: DialogRequest }) {
           </div>
         </div>
         <div className="rounded-xl border border-primary/15 bg-primary/5 p-3">
-          <div className="text-sm font-semibold text-foreground">更新内容</div>
-          {update.changelog?.length ? (
-            <ul className="mt-2 space-y-1.5 text-sm leading-relaxed text-muted-foreground">
-              {update.changelog.slice(0, 8).map((item, index) => (
-                <li key={`${item}-${index}`} className="flex gap-2">
-                  <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-primary/70" />
-                  <span>{item}</span>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="mt-2 text-sm text-muted-foreground">{update.summary || '本次版本包含稳定性与体验优化。'}</p>
+          <div className="flex items-center justify-between gap-3">
+            <div className="text-sm font-semibold text-foreground">
+              更新内容{releaseNotes.length > 1 ? `（累计 ${releaseNotes.length} 个版本）` : ''}
+            </div>
+            {shouldCollapseHistory && (
+              <button
+                onClick={() => setShowAllHistory(value => !value)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-primary/20 bg-background/70 px-2 py-1 text-xs font-medium text-primary transition-colors hover:bg-primary/10"
+              >
+                {showAllHistory ? '收起' : '查看全部'}
+                <ChevronDown className={cn('h-3.5 w-3.5 transition-transform', showAllHistory && 'rotate-180')} />
+              </button>
+            )}
+          </div>
+          <div className="mt-3 space-y-3">
+            {visibleNotes.map((note) => {
+              const changes = releaseChanges(note)
+              const shownChanges = shouldCollapseHistory && !showAllHistory
+                ? changes.slice(0, collapsedChangeLimit)
+                : changes
+              const hiddenInNote = Math.max(0, changes.length - shownChanges.length)
+              return (
+                <div key={note.tag || note.version || note.title} className="rounded-lg border border-border/50 bg-background/70 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-medium text-foreground">{releaseTitle(note)}</div>
+                    {note.released_at && (
+                      <div className="text-xs text-muted-foreground">
+                        {note.released_at.replace('T', ' ').replace('Z', ' UTC')}
+                      </div>
+                    )}
+                  </div>
+                  {note.summary && <p className="mt-1 text-sm text-muted-foreground">{note.summary}</p>}
+                  <ul className="mt-2 space-y-1.5 text-sm leading-relaxed text-muted-foreground">
+                    {shownChanges.map((item, index) => (
+                      <li key={`${note.tag || note.version}-${item}-${index}`} className="flex gap-2">
+                        <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-primary/70" />
+                        <span>{item}</span>
+                      </li>
+                    ))}
+                  </ul>
+                  {hiddenInNote > 0 && (
+                    <div className="mt-2 text-xs text-muted-foreground">本版本还有 {hiddenInNote} 条更新内容已折叠。</div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+          {shouldCollapseHistory && !showAllHistory && (
+            <div className="mt-3 rounded-lg border border-dashed border-primary/20 bg-background/50 px-3 py-2 text-xs text-muted-foreground">
+              还有 {hiddenVersions > 0 ? `${hiddenVersions} 个版本、` : ''}{hiddenItems} 条更新内容已折叠，点击“查看全部”展开。
+            </div>
           )}
         </div>
         {artifact ? (

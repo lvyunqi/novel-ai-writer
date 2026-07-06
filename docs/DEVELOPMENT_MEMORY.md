@@ -64,6 +64,7 @@
 - Mobile Write page now lets existing chapter text expand the editor height for page-level scrolling on Android WebView, and active Skill cards use stable sizing to reduce flicker when multiple Skills are selected
 - Write page quality review now treats stale AI review as expired instead of green/pass, AI pass can resolve deterministic semantic warnings for required beats/opening bridge, and the story editor traps wheel/touch overscroll at text boundaries so the whole page does not move while reading a long chapter.
 - Public update channel is implemented: CNB tag builds sync the app version from `vX.Y.Z`, publish Android/Linux artifacts into `acmecloud/software/zhimeng`, generate stable/latest manifests, and the app checks updates on startup and from About with platform-aware installer selection.
+- Update reminders now include accumulated release notes: `check_app_update` reads the public version index, returns every version newer than the installed app, and the custom update dialog shows multi-version changelogs with long content collapsed behind "查看全部".
 - Tiered storyline summaries now carry source refs, source hash, freshness status, stale reason, and updated time; generation upserts by volume/tier/range, and ContextPackV2 excludes stale/missing summaries while preferring fresh summaries near the current chapter.
 - Tiered summary maintenance now runs on chapter save: saving a chapter refreshes summary freshness without model calls, and stale child summaries propagate to parent T2/T3 summaries through child status-aware fingerprints.
 - Summary page now surfaces stale/missing T1/T2/T3 arc summaries, shows per-volume dirty counts, and can one-click regenerate affected summary chains using the existing upsert generation path.
@@ -73,6 +74,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added cumulative update-note display: backend `check_app_update` now fetches `versions/index.json`, filters versions newer than the current app, falls back to the latest manifest if the index is unavailable, and the custom update dialog groups notes by version with expandable long history.
 - Added maxTokens-aware writing context budgeting: `preview_chapter_context` and `agent_write` now pass output-token reserves into ContextPack, long-context mode can select up to 80 prior chapters, recent chapters get budget priority, full prior chapter text is injected when safe, and summaries are selected within a dedicated budget.
 - Promoted `arc_continuity` into the final writing hard rules so staged plot progress, character-state changes, unresolved hooks, time/location continuity, tone, and next-writing focus are treated as required continuity context.
 - Added Summary page structured-detail UI: structured summaries show a compact badge and a scrollable section grid above the Markdown body, while legacy summaries continue to render the original Markdown only.
@@ -149,9 +151,14 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Add context-preview UI details for full/tail/omitted previous chapters and summary-budget usage so authors can see exactly what the model will receive.
+- Add a lightweight local/manual update-channel smoke check against a staged manifest to verify cumulative notes across skipped versions before the next release tag.
 
 ## Verification Baseline
+- `rustfmt --edition 2021 src-tauri\src\commands\project.rs` passed for cumulative update-note display.
+- `cargo check --manifest-path src-tauri/Cargo.toml` passed for cumulative update-note display.
+- `cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run` passed for cumulative update-note display.
+- `npm run build` passed for cumulative update-note display with the existing large Vite chunk warning.
+- `git diff --check -- src-tauri/src/commands/project.rs src/lib/api.ts src/components/ui/AppDialog.tsx` passed with only Windows LF-to-CRLF warnings.
 - `rustfmt --edition 2021 src-tauri\src\commands\agent_context.rs src-tauri\src\commands\agent.rs src-tauri\src\commands\llm_shared.rs` passed for maxTokens-aware writing context budgeting.
 - `cargo check --manifest-path src-tauri/Cargo.toml` passed for maxTokens-aware writing context budgeting.
 - `cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run` passed; directly running `cargo test --manifest-path src-tauri/Cargo.toml agent_context -- --nocapture` compiled the test binary but still fails at process start on this Windows host with `STATUS_ENTRYPOINT_NOT_FOUND`.
