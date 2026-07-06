@@ -68,9 +68,11 @@
 - Tiered summary maintenance now runs on chapter save: saving a chapter refreshes summary freshness without model calls, and stale child summaries propagate to parent T2/T3 summaries through child status-aware fingerprints.
 - Summary page now surfaces stale/missing T1/T2/T3 arc summaries, shows per-volume dirty counts, and can one-click regenerate affected summary chains using the existing upsert generation path.
 - Tiered arc summaries now have a structured machine-readable layer for plot progress, character-state changes, hooks, timeline/location continuity, tone, constraints, parent merge notes, and next writing focus; ContextPackV2 exposes these as `arc_continuity`.
+- Summary page can display structured arc-summary details directly, including plot progress, character changes, hooks, timeline/location continuity, tone, constraints, parent merge notes, and next writing focus.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added Summary page structured-detail UI: structured summaries show a compact badge and a scrollable section grid above the Markdown body, while legacy summaries continue to render the original Markdown only.
 - Added structured arc-summary schema and ContextPack injection: `generate_tiered_summary` now asks for JSON, stores parsed structured fields beside readable Markdown, parent summaries receive child structured data, and writing context gets top-level `arc_continuity`.
 - Added targeted Summary page dirty-summary regeneration: stale/missing T1/T2/T3 nodes are visible in the tier tree, per-volume badges show affected counts, and auto-orchestration refreshes dirty child summaries before regenerating parent T2/T3 summaries.
 - Added automatic tiered-summary maintenance on chapter save: the backend refreshes summary freshness after successful chapter writes, T2/T3 source hashes include child summary status, and freshness refresh iterates so stale T1 summaries propagate upward immediately.
@@ -144,9 +146,10 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Add Summary page structured-detail UI so authors can inspect plot progress, character changes, unresolved hooks, continuity constraints, and next writing focus without reading raw Markdown.
+- Add structured-summary validation and retry/repair rules so incomplete JSON summaries are detected before they pollute arc continuity.
 
 ## Verification Baseline
+- `npm run build` passed for Summary page structured-detail UI with the existing large Vite chunk warning.
 - `rustfmt --edition 2021 src-tauri\src\commands\summaries.rs src-tauri\src\commands\agent.rs src-tauri\src\commands\agent_context.rs src-tauri\src\commands\state_delta.rs` passed for structured arc summaries.
 - `cargo check --manifest-path src-tauri/Cargo.toml` passed for structured arc summaries.
 - `cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run` passed for structured arc summaries; directly running `summaries::tests::parses_structured_arc_summary_from_fenced_json` still fails at process start on this Windows host with `STATUS_ENTRYPOINT_NOT_FOUND`.

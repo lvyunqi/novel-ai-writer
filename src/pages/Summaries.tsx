@@ -10,7 +10,16 @@ import {
     Layers,
     History,
     FileText,
-    ArrowRight
+    ArrowRight,
+    Target,
+    Users,
+    HelpCircle,
+    MapPinned,
+    Palette,
+    ShieldCheck,
+    Combine,
+    ListChecks,
+    type LucideIcon
 } from 'lucide-react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -34,6 +43,20 @@ interface TieredSummary {
     source_hash?: string
     status?: string
     stale_reason?: string | null
+    structured?: StructuredArcSummary | null
+}
+
+interface StructuredArcSummary {
+    schema_version?: number
+    narrative_progress?: string[]
+    character_state_changes?: string[]
+    unresolved_hooks?: string[]
+    resolved_hooks?: string[]
+    timeline_and_locations?: string[]
+    tonal_continuity?: string[]
+    continuity_constraints?: string[]
+    parent_merge_notes?: string[]
+    next_writing_focus?: string[]
 }
 
 interface OutlineNode {
@@ -64,6 +87,21 @@ const summarySlot = (summary?: TieredSummary): SummarySlot => ({
     dirty: isDirtySummary(summary),
     summary
 })
+
+const hasStructuredSummary = (summary?: StructuredArcSummary | null) => {
+    if (!summary) return false
+    return [
+        summary.narrative_progress,
+        summary.character_state_changes,
+        summary.unresolved_hooks,
+        summary.resolved_hooks,
+        summary.timeline_and_locations,
+        summary.tonal_continuity,
+        summary.continuity_constraints,
+        summary.parent_merge_notes,
+        summary.next_writing_focus
+    ].some(items => (items || []).length > 0)
+}
 
 export default function Summaries() {
     const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmMaxTokens } = useAppStore()
@@ -503,6 +541,11 @@ export default function Summaries() {
                                 <div className={cn("flex items-center gap-3", isMobile ? "mb-3 flex-wrap" : "mb-4")}>
                                     <TierBadge tier={selectedSummary.tier} />
                                     <SummaryStatusBadge status={selectedSummary.status} />
+                                    {hasStructuredSummary(selectedSummary.structured) && (
+                                        <span className="px-2.5 py-1 rounded-md text-[10px] font-bold border bg-primary/10 text-primary border-primary/20">
+                                            结构化
+                                        </span>
+                                    )}
                                     <span className="text-xs text-muted-foreground font-mono">{selectedSummary.created_at}</span>
                                 </div>
                                 <h2 className={cn(
@@ -521,10 +564,11 @@ export default function Summaries() {
                                 )}
                             </div>
                             <div className={cn(
-                                "flex-1 min-h-0 overflow-y-auto overscroll-contain custom-scrollbar prose prose-sm dark:prose-invert max-w-none",
+                                "flex-1 min-h-0 overflow-y-auto overscroll-contain custom-scrollbar",
                                 isMobile ? "p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]" : "p-8"
                             )}>
-                                <div className="markdown-content">
+                                <SummaryStructuredPanel structured={selectedSummary.structured} />
+                                <div className="markdown-content prose prose-sm dark:prose-invert max-w-none">
                                     {selectedSummary.content.split('\n').map((line, i) => {
                                         if (line.startsWith('## ')) return <h3 key={i} className="text-xl font-bold mt-8 mb-4 flex items-center"><ArrowRight className="w-4 h-4 mr-2 text-primary" />{line.slice(3)}</h3>
                                         return <p key={i} className="mb-4 text-foreground/80 leading-loose">{line}</p>
@@ -633,6 +677,76 @@ function SummaryNode({ tier, slot, onClick }: { tier: number, slot?: SummarySlot
             )}
             {active && !dirty && <CheckCircle2 className="w-4 h-4 text-primary shrink-0 opacity-50 group-hover:opacity-100 transition-opacity" />}
         </button>
+    )
+}
+
+function SummaryStructuredPanel({ structured }: { structured?: StructuredArcSummary | null }) {
+    if (!hasStructuredSummary(structured)) return null
+
+    const sections = [
+        { key: 'narrative_progress', title: '剧情进展', icon: Target, tone: 'text-blue-600 bg-blue-500/10 border-blue-500/20', items: structured?.narrative_progress || [] },
+        { key: 'character_state_changes', title: '人物变化', icon: Users, tone: 'text-emerald-600 bg-emerald-500/10 border-emerald-500/20', items: structured?.character_state_changes || [] },
+        { key: 'unresolved_hooks', title: '未闭合伏笔', icon: HelpCircle, tone: 'text-amber-600 bg-amber-500/10 border-amber-500/20', items: structured?.unresolved_hooks || [] },
+        { key: 'resolved_hooks', title: '已闭合伏笔', icon: CheckCircle2, tone: 'text-teal-600 bg-teal-500/10 border-teal-500/20', items: structured?.resolved_hooks || [] },
+        { key: 'timeline_and_locations', title: '时间地点', icon: MapPinned, tone: 'text-cyan-600 bg-cyan-500/10 border-cyan-500/20', items: structured?.timeline_and_locations || [] },
+        { key: 'tonal_continuity', title: '风格语气', icon: Palette, tone: 'text-fuchsia-600 bg-fuchsia-500/10 border-fuchsia-500/20', items: structured?.tonal_continuity || [] },
+        { key: 'continuity_constraints', title: '连续性约束', icon: ShieldCheck, tone: 'text-red-600 bg-red-500/10 border-red-500/20', items: structured?.continuity_constraints || [] },
+        { key: 'parent_merge_notes', title: '父级合并', icon: Combine, tone: 'text-indigo-600 bg-indigo-500/10 border-indigo-500/20', items: structured?.parent_merge_notes || [] },
+        { key: 'next_writing_focus', title: '下一步焦点', icon: ListChecks, tone: 'text-primary bg-primary/10 border-primary/20', items: structured?.next_writing_focus || [] },
+    ].filter(section => section.items.length > 0)
+
+    return (
+        <div className="mb-8">
+            <div className="mb-4 flex items-center justify-between gap-3">
+                <h3 className="text-sm font-bold text-foreground">结构化弧摘要</h3>
+                <span className="shrink-0 rounded-full border border-border/60 bg-muted/30 px-2.5 py-1 text-[10px] font-bold text-muted-foreground">
+                    v{structured?.schema_version || 1}
+                </span>
+            </div>
+            <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+                {sections.map(section => (
+                    <StructuredSummarySection
+                        key={section.key}
+                        title={section.title}
+                        icon={section.icon}
+                        tone={section.tone}
+                        items={section.items}
+                    />
+                ))}
+            </div>
+        </div>
+    )
+}
+
+function StructuredSummarySection({
+    title,
+    icon: Icon,
+    tone,
+    items,
+}: {
+    title: string
+    icon: LucideIcon
+    tone: string
+    items: string[]
+}) {
+    return (
+        <section className="rounded-xl border border-border/50 bg-muted/15 p-4">
+            <div className="mb-3 flex items-center gap-2">
+                <span className={cn("flex h-7 w-7 items-center justify-center rounded-lg border", tone)}>
+                    <Icon className="h-3.5 w-3.5" />
+                </span>
+                <span className="text-xs font-bold text-foreground">{title}</span>
+                <span className="ml-auto text-[10px] font-medium text-muted-foreground">{items.length}</span>
+            </div>
+            <ul className="space-y-2">
+                {items.map((item, index) => (
+                    <li key={`${title}-${index}`} className="flex gap-2 text-xs leading-relaxed text-foreground/80">
+                        <span className="mt-2 h-1 w-1 shrink-0 rounded-full bg-primary/60" />
+                        <span className="min-w-0 break-words">{item}</span>
+                    </li>
+                ))}
+            </ul>
+        </section>
     )
 }
 
