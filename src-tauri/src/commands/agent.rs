@@ -14,10 +14,11 @@ use super::llm_shared::{
     build_chat_completion_body_with_capabilities, build_function_tool, build_http_client,
     build_standard_tools, build_streaming_client, build_tool_result_message, emit_llm_error,
     execute_tool, filter_tools_by_names, normalize_chat_url, object_schema,
-    send_streaming_request_with_options, LlmDebugConfig, LlmProviderCapabilities, LlmProxyConfig,
-    StreamEmitOptions, DEFAULT_LLM_MAX_TOKENS,
+    parse_token_usage_from_response, send_streaming_request_with_options, LlmDebugConfig,
+    LlmProviderCapabilities, LlmProxyConfig, StreamEmitOptions, DEFAULT_LLM_MAX_TOKENS,
 };
 use super::skill::{get_writing_style_guide_internal, query_writing_skill_internal};
+use super::stats::record_llm_token_usage;
 use super::summaries::{
     collect_chapter_summary_sources, parse_structured_arc_summary, read_summary_store,
     refresh_summary_store_freshness, source_hash_from_materials, stable_summary_hash,
@@ -362,6 +363,14 @@ pub async fn generate_tiered_summary(
                 });
             }
         };
+        if let Some(usage) = parse_token_usage_from_response(
+            &response_json,
+            &normalize_chat_url(&endpoint),
+            &model,
+            "generate_tiered_summary",
+        ) {
+            let _ = record_llm_token_usage(&project_path, &usage);
+        }
 
         let choice = &response_json["choices"][0];
         let message = &choice["message"];
@@ -841,6 +850,9 @@ pub async fn agent_write(
                 .await
                 {
                     Ok(r) => {
+                        if let Some(usage) = &r.usage {
+                            let _ = record_llm_token_usage(&project_path, usage);
+                        }
                         eprintln!(
                             "[agent_write] 工具阶段第{}轮完成（第{}次），content_len={}, tool_calls={}",
                             round,
@@ -1117,6 +1129,9 @@ pub async fn agent_write(
         .await
         {
             Ok(r) => {
+                if let Some(usage) = &r.usage {
+                    let _ = record_llm_token_usage(&project_path, usage);
+                }
                 eprintln!(
                     "[agent_write] 最终无工具请求完成（第{}次），content_len={}",
                     attempt,

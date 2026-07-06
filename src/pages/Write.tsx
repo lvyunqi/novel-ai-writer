@@ -817,6 +817,7 @@ export function Write() {
         setAiQualityError('');
         try {
             const report = await aiReviewWriteQuality(
+                projectPath,
                 fallbackEndpoint,
                 llmApiKey || '',
                 llmModel || fallbackModel,
@@ -857,7 +858,7 @@ export function Write() {
             setIsAiReviewingQuality(false);
             setRightPanelMode('review');
         }
-    }, [content, fallbackEndpoint, fallbackModel, getQualityContext, isQualityStale, llmApiKey, llmDebugEnabled, llmMaxTokens, llmModel, llmProxyEnabled, llmProxyUrl, qualityReport, runQualityCheck, selectedChapter]);
+    }, [content, fallbackEndpoint, fallbackModel, getQualityContext, isQualityStale, llmApiKey, llmDebugEnabled, llmMaxTokens, llmModel, llmProxyEnabled, llmProxyUrl, projectPath, qualityReport, runQualityCheck, selectedChapter]);
 
     // 内容变更处理：标记 dirty + 重置自动保存计时器
     const handleContentChange = useCallback((newContent: string) => {

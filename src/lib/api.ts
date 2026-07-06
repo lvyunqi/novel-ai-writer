@@ -552,6 +552,7 @@ export async function checkWriteQuality(
 
 /** 调用当前模型对章节做语义/文学层面的 AI 复检 */
 export async function aiReviewWriteQuality(
+    projectPath: string | null | undefined,
     endpoint: string,
     apiKey: string,
     model: string,
@@ -565,6 +566,7 @@ export async function aiReviewWriteQuality(
 ): Promise<AiQualityReviewReport | null> {
     try {
         const result = await invoke<GenericResult>('ai_review_write_quality', {
+            projectPath,
             endpoint,
             apiKey,
             model,

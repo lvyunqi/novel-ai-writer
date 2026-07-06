@@ -71,9 +71,11 @@
 - Tiered arc summaries now have a structured machine-readable layer for plot progress, character-state changes, hooks, timeline/location continuity, tone, constraints, parent merge notes, and next writing focus; ContextPackV2 exposes these as `arc_continuity`.
 - Writing ContextPack now uses maxTokens-aware input budgeting: long-context mode can select more previous chapters, inject full prior chapter text when budget allows, fall back to tail excerpts only when needed, and expose previous/summary budget usage for debugging.
 - Summary page can display structured arc-summary details directly, including plot progress, character changes, hooks, timeline/location continuity, tone, constraints, parent merge notes, and next writing focus.
+- OpenAI-compatible context-cache telemetry is always requested for streaming calls: requests include `stream_options.include_usage`, unsupported gateways auto-retry without that field, usage/cached-token fields are parsed across OpenAI/DeepSeek/common aliases, and project stats show token/cache totals.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added always-on context-cache/token telemetry: streaming OpenAI-compatible requests now request usage metrics with compatibility fallback, non-streaming project calls parse returned usage, writing/summary/quality/knowledge/inspiration/outline/terminal paths record project token usage, and Writing Progress shows total/today tokens plus cache-hit details.
 - Added cumulative update-note display: backend `check_app_update` now fetches `versions/index.json`, filters versions newer than the current app, falls back to the latest manifest if the index is unavailable, and the custom update dialog groups notes by version with expandable long history.
 - Added maxTokens-aware writing context budgeting: `preview_chapter_context` and `agent_write` now pass output-token reserves into ContextPack, long-context mode can select up to 80 prior chapters, recent chapters get budget priority, full prior chapter text is injected when safe, and summaries are selected within a dedicated budget.
 - Promoted `arc_continuity` into the final writing hard rules so staged plot progress, character-state changes, unresolved hooks, time/location continuity, tone, and next-writing focus are treated as required continuity context.
@@ -151,9 +153,13 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Add a lightweight local/manual update-channel smoke check against a staged manifest to verify cumulative notes across skipped versions before the next release tag.
+- Run one live OpenAI/DeepSeek smoke call with debug mode before the next release tag to confirm provider-returned usage/cached-token fields in real responses.
 
 ## Verification Baseline
+- `cargo check --manifest-path src-tauri/Cargo.toml` passed for context-cache/token telemetry.
+- `cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run` passed for context-cache/token telemetry; direct `llm_shared::tests` execution still compiles but cannot start on this Windows host with the known `STATUS_ENTRYPOINT_NOT_FOUND`.
+- `npm run build` passed for context-cache/token telemetry with the existing large Vite chunk warning.
+- `git diff --check` passed for context-cache/token telemetry with only Windows LF-to-CRLF warnings.
 - `rustfmt --edition 2021 src-tauri\src\commands\project.rs` passed for cumulative update-note display.
 - `cargo check --manifest-path src-tauri/Cargo.toml` passed for cumulative update-note display.
 - `cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run` passed for cumulative update-note display.

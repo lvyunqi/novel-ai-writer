@@ -636,6 +636,7 @@ export function OutlineEditor() {
             });
 
             const res = await invoke<any>('chat_stream', {
+                projectPath,
                 endpoint: fallbackEndpoint,
                 apiKey: llmApiKey,
                 model: llmModel || fallbackModel,
@@ -734,6 +735,7 @@ ${contextPack}
             });
 
             const res = await invoke<any>('chat_stream', {
+                projectPath,
                 endpoint: fallbackEndpoint,
                 apiKey: llmApiKey,
                 model: llmModel || fallbackModel,
@@ -947,6 +949,7 @@ ${targetList}
                     });
 
                     invoke<any>('chat_stream', {
+                        projectPath,
                         endpoint: fallbackEndpoint,
                         apiKey: llmApiKey,
                         model: llmModel || fallbackModel,
@@ -1087,6 +1090,7 @@ ${chapterList}
                     });
 
                     invoke<any>('chat_stream', {
+                        projectPath,
                         endpoint: fallbackEndpoint,
                         apiKey: llmApiKey,
                         model: llmModel || fallbackModel,

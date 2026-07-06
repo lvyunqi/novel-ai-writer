@@ -27,7 +27,7 @@ export function Terminal() {
             timestamp: new Date().toLocaleTimeString()
         }
     ]);
-    const { llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens } = useAppStore();
+    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens } = useAppStore();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const [input, setInput] = useState('');
@@ -137,6 +137,7 @@ export function Terminal() {
             // 调用 Rust chat_stream 命令 — 它会通过事件推送 token
             // 从 Zustand store 中读取用户保存的配置
             await invoke('chat_stream', {
+                projectPath,
                 endpoint: fallbackEndpoint,
                 apiKey: llmApiKey,
                 model: llmModel || fallbackModel,
@@ -160,7 +161,7 @@ export function Terminal() {
             unlistenToken();
             unlistenDone();
         }
-    }, [input, isStreaming, messages, fallbackEndpoint, llmApiKey, llmModel, fallbackModel, llmProxyEnabled, llmProxyUrl, llmLongContextEnabled, llmMaxTokens]);
+    }, [input, isStreaming, messages, projectPath, fallbackEndpoint, llmApiKey, llmModel, fallbackModel, llmProxyEnabled, llmProxyUrl, llmLongContextEnabled, llmMaxTokens]);
 
     return (
         <div className="h-full w-full flex flex-col pt-0">

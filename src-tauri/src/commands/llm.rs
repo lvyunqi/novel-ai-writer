@@ -7,6 +7,7 @@ use super::llm_shared::{
     normalize_chat_url, normalize_openai_compatible_endpoint, send_streaming_request_with_options,
     LlmDebugConfig, LlmProxyConfig, StreamEmitOptions, DEFAULT_LLM_MAX_TOKENS,
 };
+use super::stats::record_llm_token_usage;
 
 /// 获取可用模型列表的结果
 #[derive(Serialize, Deserialize, Debug)]
@@ -121,6 +122,7 @@ pub async fn fetch_models(
 #[tauri::command]
 pub async fn chat_stream(
     app: tauri::AppHandle,
+    project_path: Option<String>,
     endpoint: String,
     api_key: String,
     model: String,
@@ -164,6 +166,11 @@ pub async fn chat_stream(
     .await
     {
         Ok(result) => {
+            if let (Some(project_path), Some(usage)) =
+                (project_path.as_deref(), result.usage.as_ref())
+            {
+                let _ = record_llm_token_usage(project_path, usage);
+            }
             let _ = app.emit("chat-done", "ok");
             Ok(GenericResult {
                 success: true,

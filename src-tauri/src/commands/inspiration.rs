@@ -8,6 +8,7 @@ use super::llm_shared::{
     normalize_chat_url, send_streaming_request_with_options, LlmDebugConfig,
     LlmProviderCapabilities, LlmProxyConfig, StreamEmitOptions, DEFAULT_LLM_MAX_TOKENS,
 };
+use super::stats::record_llm_token_usage;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct InspirationSession {
@@ -118,7 +119,12 @@ pub async fn agent_chat(
         )
         .await
         {
-            Ok(r) => r,
+            Ok(r) => {
+                if let Some(usage) = &r.usage {
+                    let _ = record_llm_token_usage(&project_path, usage);
+                }
+                r
+            }
             Err(e) => {
                 let _ = app.emit("chat-done", e.clone());
                 return Ok(GenericResult {

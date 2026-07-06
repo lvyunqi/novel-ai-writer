@@ -5,9 +5,10 @@ use tauri::Emitter;
 use super::common::GenericResult;
 use super::llm_shared::{
     build_chat_completion_body_with_capabilities, build_http_client, emit_llm_debug_log,
-    emit_llm_error, normalize_chat_url, LlmDebugConfig, LlmProviderCapabilities, LlmProxyConfig,
-    DEFAULT_LLM_MAX_TOKENS,
+    emit_llm_error, normalize_chat_url, parse_token_usage_from_response, LlmDebugConfig,
+    LlmProviderCapabilities, LlmProxyConfig, DEFAULT_LLM_MAX_TOKENS,
 };
+use super::stats::record_llm_token_usage;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -1548,6 +1549,7 @@ fn parse_ai_review_report(raw: &str) -> Result<AiReviewReport, String> {
 #[tauri::command]
 pub async fn ai_review_write_quality(
     app: tauri::AppHandle,
+    project_path: Option<String>,
     endpoint: String,
     api_key: String,
     model: String,
@@ -1578,6 +1580,7 @@ pub async fn ai_review_write_quality(
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
     let debug = LlmDebugConfig::new(llm_debug_enabled, "ai_write_quality_review");
     let capabilities = LlmProviderCapabilities::detect(&endpoint, &model);
+    let request_model = model.clone();
     let prompt = build_ai_review_prompt(&content, &local_report, quality_context.as_ref());
     let body = build_chat_completion_body_with_capabilities(
         model,
@@ -1689,6 +1692,16 @@ pub async fn ai_review_write_quality(
         .json::<serde_json::Value>()
         .await
         .map_err(|e| format!("AI 复检响应 JSON 解析失败: {}", e))?;
+    if let Some(project_path) = project_path.as_deref() {
+        if let Some(usage) = parse_token_usage_from_response(
+            &response_json,
+            &api_url,
+            &request_model,
+            "ai_write_quality_review",
+        ) {
+            let _ = record_llm_token_usage(project_path, &usage);
+        }
+    }
     let content_str = response_json
         .get("choices")
         .and_then(|choices| choices.get(0))

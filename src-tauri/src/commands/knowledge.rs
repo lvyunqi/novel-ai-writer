@@ -12,9 +12,10 @@ use super::character_state::{
 use super::common::GenericResult;
 use super::llm_shared::{
     build_chat_completion_body, build_http_client, emit_llm_error, normalize_chat_url,
-    LlmProxyConfig, DEFAULT_LLM_MAX_TOKENS,
+    parse_token_usage_from_response, LlmProxyConfig, DEFAULT_LLM_MAX_TOKENS,
 };
 use super::outline::{load_outline, OutlineData};
+use super::stats::record_llm_token_usage;
 
 /// 搜索知识库条目 (名称 / 描述部分匹配，按相关性排序)
 #[tauri::command]
@@ -1638,6 +1639,14 @@ pub async fn refine_knowledge_from_outline(
 
         if response.status().is_success() {
             if let Ok(json) = response.json::<serde_json::Value>().await {
+                if let Some(usage) = parse_token_usage_from_response(
+                    &json,
+                    &api_url,
+                    &model,
+                    "refine_knowledge_from_outline",
+                ) {
+                    let _ = record_llm_token_usage(&project_path, &usage);
+                }
                 if let Some(content) = json
                     .get("choices")
                     .and_then(|c| c.get(0))
@@ -2036,7 +2045,7 @@ pub async fn extract_knowledge_from_chapter(
     let api_url = normalize_chat_url(&endpoint);
 
     let body = build_chat_completion_body(
-        model,
+        model.clone(),
         serde_json::json!([
             {"role": "system", "content": "你必须直接输出合法的原始 JSON 对象，禁止使用 Markdown 格式、代码围栏或 ```json 等标记包裹。"},
             {"role": "user", "content": prompt}
@@ -2093,6 +2102,11 @@ pub async fn extract_knowledge_from_chapter(
         .json::<serde_json::Value>()
         .await
         .map_err(|e| format!("JSON 解析失败: {}", e))?;
+    if let Some(usage) =
+        parse_token_usage_from_response(&json, &api_url, &model, "extract_knowledge_from_chapter")
+    {
+        let _ = record_llm_token_usage(&project_path, &usage);
+    }
 
     let content_str = json
         .get("choices")

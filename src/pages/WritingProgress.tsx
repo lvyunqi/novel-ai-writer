@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { motion } from 'framer-motion';
 import {
     BookOpen, FileText, TrendingUp, Clock, Sparkles,
-    Loader2, BarChart3, RefreshCw, Activity
+    Loader2, BarChart3, RefreshCw, Activity, Cpu, Gauge
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { useAppStore } from '../store';
@@ -27,6 +27,29 @@ interface VolumeStat {
     word_count: number;
 }
 
+interface DailyTokenUsage {
+    date: string;
+    request_count: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    cached_tokens: number;
+}
+
+interface TokenUsageSummary {
+    request_count: number;
+    total_prompt_tokens: number;
+    total_completion_tokens: number;
+    total_tokens: number;
+    total_cached_tokens: number;
+    total_cache_miss_tokens: number;
+    total_reasoning_tokens: number;
+    cache_hit_ratio: number;
+    today_total_tokens: number;
+    today_cached_tokens: number;
+    recent_daily: DailyTokenUsage[];
+}
+
 interface WritingStats {
     total_words: number;
     total_chapters_completed: number;
@@ -34,6 +57,7 @@ interface WritingStats {
     target_words: number;
     daily_history: DailyStat[];
     volume_stats: VolumeStat[];
+    token_usage?: TokenUsageSummary;
 }
 
 /**
@@ -64,7 +88,7 @@ function StatCard({ label, value, subtext, icon: Icon, color, delay }: StatCardP
                 <span className="text-[10px] text-muted-foreground font-bold uppercase tracking-widest">{label}</span>
             </div>
             <div className="relative z-10 group-hover:translate-x-1 transition-transform duration-300">
-                <div className="text-3xl font-bold text-foreground tracking-tight">{value}</div>
+                <div className="text-2xl 2xl:text-3xl font-bold text-foreground tracking-tight break-words">{value}</div>
                 <div className="text-xs text-muted-foreground mt-1 flex items-center">
                     {subtext}
                 </div>
@@ -114,6 +138,12 @@ function VolumeProgress({ name, completed_chapters, total_chapters, word_count }
     );
 }
 
+function formatCompactNumber(value: number): string {
+    if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
+    if (value >= 10_000) return `${(value / 1000).toFixed(1)}k`;
+    return Math.round(value).toLocaleString();
+}
+
 /**
  * 写作进度追踪中心
  */
@@ -151,6 +181,19 @@ export function WritingProgress() {
         const totalWords = stats.total_words;
         const targetWords = stats.target_words || 500000;
         const progressPct = ((totalWords / targetWords) * 100).toFixed(1);
+        const tokenUsage: TokenUsageSummary = stats.token_usage || {
+            request_count: 0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            total_tokens: 0,
+            total_cached_tokens: 0,
+            total_cache_miss_tokens: 0,
+            total_reasoning_tokens: 0,
+            cache_hit_ratio: 0,
+            today_total_tokens: 0,
+            today_cached_tokens: 0,
+            recent_daily: [],
+        };
 
         // 计算今日产出
         let todayOutput = 0;
@@ -196,6 +239,7 @@ export function WritingProgress() {
             todayOutput,
             avg7Day,
             estDays,
+            tokenUsage,
             chartData
         };
     }, [stats]);
@@ -251,6 +295,22 @@ export function WritingProgress() {
             color: 'bg-amber-500/20',
             delay: 0.3
         },
+        {
+            label: '模型 Token',
+            value: formatCompactNumber(derivedData.tokenUsage.total_tokens),
+            subtext: `今日 ${formatCompactNumber(derivedData.tokenUsage.today_total_tokens)} · ${derivedData.tokenUsage.request_count} 次`,
+            icon: Cpu,
+            color: 'bg-cyan-500/20',
+            delay: 0.4
+        },
+        {
+            label: '缓存命中',
+            value: `${Math.round((derivedData.tokenUsage.cache_hit_ratio || 0) * 100)}%`,
+            subtext: `命中 ${formatCompactNumber(derivedData.tokenUsage.total_cached_tokens)} token`,
+            icon: Gauge,
+            color: 'bg-rose-500/20',
+            delay: 0.5
+        },
     ];
 
     return (
@@ -282,7 +342,7 @@ export function WritingProgress() {
                 </div>
 
                 {/* 统计卡片网格 */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
                     {statCards.map((s, idx) => (
                         <StatCard key={idx} {...s} />
                     ))}
@@ -416,6 +476,36 @@ export function WritingProgress() {
                                 <div className="flex justify-between text-[11px] text-muted-foreground">
                                     <span>章节完成度</span>
                                     <span className="font-bold text-foreground">{stats.total_chapters_completed} / {stats.total_chapters_planned}</span>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div className="glass-panel rounded-3xl p-6 border border-border/40">
+                            <div className="flex items-center justify-between mb-4">
+                                <h3 className="font-bold text-sm flex items-center">
+                                    <Cpu className="w-4 h-4 mr-2 text-cyan-500" />
+                                    模型消耗
+                                </h3>
+                                <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest">
+                                    Token
+                                </span>
+                            </div>
+                            <div className="space-y-3 text-xs">
+                                <div className="flex justify-between text-muted-foreground">
+                                    <span>输入 Token</span>
+                                    <span className="font-bold text-foreground">{derivedData.tokenUsage.total_prompt_tokens.toLocaleString()}</span>
+                                </div>
+                                <div className="flex justify-between text-muted-foreground">
+                                    <span>输出 Token</span>
+                                    <span className="font-bold text-foreground">{derivedData.tokenUsage.total_completion_tokens.toLocaleString()}</span>
+                                </div>
+                                <div className="flex justify-between text-muted-foreground">
+                                    <span>缓存命中</span>
+                                    <span className="font-bold text-foreground">{derivedData.tokenUsage.total_cached_tokens.toLocaleString()}</span>
+                                </div>
+                                <div className="flex justify-between text-muted-foreground">
+                                    <span>推理 Token</span>
+                                    <span className="font-bold text-foreground">{derivedData.tokenUsage.total_reasoning_tokens.toLocaleString()}</span>
                                 </div>
                             </div>
                         </div>

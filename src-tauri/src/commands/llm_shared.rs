@@ -1,4 +1,5 @@
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Instant;
 use tauri::Emitter;
@@ -254,6 +255,36 @@ pub struct StreamRoundResult {
     pub content: String,
     pub reasoning_content: String,
     pub tool_calls: Vec<ToolCallTracker>,
+    pub usage: Option<LlmTokenUsage>,
+}
+
+/// 单次模型请求的 Token 消耗和上下文缓存命中情况。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct LlmTokenUsage {
+    pub provider: String,
+    pub model: String,
+    pub label: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_miss_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub created_at: String,
+}
+
+impl LlmProviderFlavor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LlmProviderFlavor::OpenAi => "openai",
+            LlmProviderFlavor::DeepSeek => "deepseek",
+            LlmProviderFlavor::Qwen => "qwen",
+            LlmProviderFlavor::MiniMax => "minimax",
+            LlmProviderFlavor::Kimi => "kimi",
+            LlmProviderFlavor::XAi => "xai",
+            LlmProviderFlavor::OpenAiCompatible => "openai_compatible",
+        }
+    }
 }
 
 /// 模型请求调试配置。默认关闭；开启后仅向前端事件发送日志，不写入磁盘。
@@ -397,6 +428,12 @@ pub fn build_chat_completion_body_with_capabilities(
         "stream": stream,
     });
 
+    if stream {
+        body["stream_options"] = serde_json::json!({
+            "include_usage": true
+        });
+    }
+
     if capabilities.uses_max_completion_tokens {
         body["max_completion_tokens"] = serde_json::json!(max_tokens);
     } else {
@@ -458,6 +495,136 @@ pub fn build_streaming_client(proxy_config: &LlmProxyConfig) -> Result<reqwest::
     build_http_client(None, proxy_config)
 }
 
+fn value_to_u64(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok()))
+        .or_else(|| value.as_f64().map(|n| n.max(0.0) as u64))
+        .or_else(|| value.as_str().and_then(|s| s.parse::<u64>().ok()))
+}
+
+fn nested_u64(value: &serde_json::Value, path: &[&str]) -> Option<u64> {
+    let mut current = value;
+    for key in path {
+        current = current.get(*key)?;
+    }
+    value_to_u64(current)
+}
+
+fn first_u64(value: &serde_json::Value, paths: &[&[&str]]) -> Option<u64> {
+    paths.iter().find_map(|path| nested_u64(value, path))
+}
+
+/// 从 OpenAI-compatible 响应中提取 usage；兼容 OpenAI、DeepSeek 以及常见网关的字段别名。
+pub fn parse_token_usage_from_response(
+    response_json: &serde_json::Value,
+    api_url: &str,
+    fallback_model: &str,
+    label: &str,
+) -> Option<LlmTokenUsage> {
+    let usage = response_json.get("usage")?;
+    if usage.is_null() {
+        return None;
+    }
+
+    let prompt_tokens =
+        first_u64(usage, &[&["prompt_tokens"][..], &["input_tokens"][..]]).unwrap_or(0);
+    let completion_tokens =
+        first_u64(usage, &[&["completion_tokens"][..], &["output_tokens"][..]]).unwrap_or(0);
+    let total_tokens = first_u64(usage, &[&["total_tokens"][..]])
+        .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
+    let cached_tokens = first_u64(
+        usage,
+        &[
+            &["prompt_tokens_details", "cached_tokens"][..],
+            &["input_tokens_details", "cached_tokens"][..],
+            &["input_token_details", "cached_tokens"][..],
+            &["prompt_cache_hit_tokens"][..],
+            &["cache_hit_tokens"][..],
+            &["cached_tokens"][..],
+        ],
+    )
+    .unwrap_or(0);
+    let cache_miss_tokens = first_u64(
+        usage,
+        &[
+            &["prompt_cache_miss_tokens"][..],
+            &["cache_miss_tokens"][..],
+            &["uncached_tokens"][..],
+        ],
+    )
+    .unwrap_or_else(|| prompt_tokens.saturating_sub(cached_tokens));
+    let reasoning_tokens = first_u64(
+        usage,
+        &[
+            &["completion_tokens_details", "reasoning_tokens"][..],
+            &["output_tokens_details", "reasoning_tokens"][..],
+            &["reasoning_tokens"][..],
+        ],
+    )
+    .unwrap_or(0);
+
+    if prompt_tokens == 0
+        && completion_tokens == 0
+        && total_tokens == 0
+        && cached_tokens == 0
+        && cache_miss_tokens == 0
+    {
+        return None;
+    }
+
+    let model = response_json
+        .get("model")
+        .and_then(|m| m.as_str())
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or(fallback_model)
+        .to_string();
+    let provider = LlmProviderCapabilities::detect(api_url, &model)
+        .flavor
+        .as_str()
+        .to_string();
+
+    Some(LlmTokenUsage {
+        provider,
+        model,
+        label: label.to_string(),
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        cached_tokens,
+        cache_miss_tokens,
+        reasoning_tokens,
+        created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+    })
+}
+
+fn has_stream_usage_request(body: &serde_json::Value) -> bool {
+    body.get("stream_options")
+        .and_then(|options| options.get("include_usage"))
+        .and_then(|enabled| enabled.as_bool())
+        .unwrap_or(false)
+}
+
+fn remove_stream_usage_request(body: &mut serde_json::Value) {
+    if let Some(map) = body.as_object_mut() {
+        map.remove("stream_options");
+    }
+}
+
+fn is_stream_usage_compat_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    let names_stream_usage = lower.contains("stream_options") || lower.contains("include_usage");
+    names_stream_usage
+        && (lower.contains("unknown")
+            || lower.contains("unsupported")
+            || lower.contains("unrecognized")
+            || lower.contains("not support")
+            || lower.contains("not supported")
+            || lower.contains("invalid")
+            || lower.contains("extra")
+            || lower.contains("forbidden"))
+}
+
 /// 控制流式解析时是否把模型输出转发给前端。
 #[derive(Debug, Clone)]
 pub struct StreamEmitOptions {
@@ -478,6 +645,57 @@ impl Default for StreamEmitOptions {
 
 /// 发送流式请求并解析 SSE 响应；工具规划阶段可关闭正文 token 转发，避免污染编辑器。
 pub async fn send_streaming_request_with_options(
+    app: &tauri::AppHandle,
+    client: &reqwest::Client,
+    api_url: &str,
+    api_key: &str,
+    body: &serde_json::Value,
+    emit_options: StreamEmitOptions,
+) -> Result<StreamRoundResult, String> {
+    let mut effective_body = body.clone();
+    let mut retried_without_usage = false;
+
+    loop {
+        match send_streaming_request_once(
+            app,
+            client,
+            api_url,
+            api_key,
+            &effective_body,
+            emit_options.clone(),
+        )
+        .await
+        {
+            Ok(result) => return Ok(result),
+            Err(err)
+                if !retried_without_usage
+                    && has_stream_usage_request(&effective_body)
+                    && is_stream_usage_compat_error(&err) =>
+            {
+                retried_without_usage = true;
+                remove_stream_usage_request(&mut effective_body);
+                emit_llm_debug_log(
+                    app,
+                    &emit_options.debug,
+                    "compat_fallback",
+                    "POST",
+                    api_url,
+                    Some(&effective_body),
+                    None,
+                    None,
+                    Some(serde_json::json!({
+                        "reason": "stream_options.include_usage is not accepted by this endpoint; retried without usage telemetry",
+                        "original_error": err,
+                    })),
+                );
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+async fn send_streaming_request_once(
     app: &tauri::AppHandle,
     client: &reqwest::Client,
     api_url: &str,
@@ -553,7 +771,9 @@ pub async fn send_streaming_request_with_options(
             Some(started_at.elapsed().as_millis()),
             Some(serde_json::json!({ "error": err, "response_body": body_text })),
         );
-        emit_llm_error(app, &body_text);
+        if !(has_stream_usage_request(body) && is_stream_usage_compat_error(&body_text)) {
+            emit_llm_error(app, &body_text);
+        }
         return Err(err);
     }
 
@@ -563,6 +783,12 @@ pub async fn send_streaming_request_with_options(
     let mut content = String::new();
     let mut reasoning_content = String::new();
     let mut finish_reason: Option<String> = None;
+    let request_model = body
+        .get("model")
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut token_usage: Option<LlmTokenUsage> = None;
 
     let read_timeout = std::time::Duration::from_secs(120); // 单个 chunk 读取超时
     let mut is_done = false;
@@ -605,6 +831,14 @@ pub async fn send_streaming_request_with_options(
                         }
 
                         if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
+                            if let Some(usage) = parse_token_usage_from_response(
+                                &json,
+                                api_url,
+                                &request_model,
+                                &emit_options.debug.label,
+                            ) {
+                                token_usage = Some(usage);
+                            }
                             if let Some(reason) = json
                                 .get("choices")
                                 .and_then(|c| c.get(0))
@@ -702,6 +936,7 @@ pub async fn send_streaming_request_with_options(
             "content_chars": content.chars().count(),
             "reasoning_chars": reasoning_content.chars().count(),
             "finish_reason": finish_reason,
+            "token_usage": token_usage.as_ref(),
             "tool_calls": tool_calls.iter().map(|call| {
                 serde_json::json!({
                     "id": call.id,
@@ -716,6 +951,7 @@ pub async fn send_streaming_request_with_options(
         content,
         reasoning_content,
         tool_calls,
+        usage: token_usage,
     })
 }
 
@@ -1396,6 +1632,92 @@ mod tests {
         assert_eq!(body["max_tokens"], serde_json::json!(1024));
         assert!(body.get("max_completion_tokens").is_none());
         assert_eq!(body["temperature"], serde_json::json!(0.7));
+    }
+
+    #[test]
+    fn streaming_body_requests_usage_metrics() {
+        let capabilities =
+            LlmProviderCapabilities::detect("https://api.deepseek.com", "deepseek-chat");
+        let body = build_chat_completion_body_with_capabilities(
+            "deepseek-chat".to_string(),
+            serde_json::json!([]),
+            0.7,
+            1024,
+            true,
+            None,
+            capabilities,
+        );
+
+        assert_eq!(
+            body["stream_options"],
+            serde_json::json!({ "include_usage": true })
+        );
+    }
+
+    #[test]
+    fn token_usage_parser_reads_openai_cached_tokens() {
+        let json = serde_json::json!({
+            "model": "gpt-5",
+            "usage": {
+                "prompt_tokens": 2000,
+                "completion_tokens": 300,
+                "total_tokens": 2300,
+                "prompt_tokens_details": { "cached_tokens": 1536 },
+                "completion_tokens_details": { "reasoning_tokens": 64 }
+            }
+        });
+
+        let usage = parse_token_usage_from_response(
+            &json,
+            "https://api.openai.com/v1/chat/completions",
+            "gpt-5",
+            "test",
+        )
+        .expect("usage should parse");
+
+        assert_eq!(usage.provider, "openai");
+        assert_eq!(usage.prompt_tokens, 2000);
+        assert_eq!(usage.completion_tokens, 300);
+        assert_eq!(usage.cached_tokens, 1536);
+        assert_eq!(usage.cache_miss_tokens, 464);
+        assert_eq!(usage.reasoning_tokens, 64);
+    }
+
+    #[test]
+    fn token_usage_parser_reads_deepseek_cache_fields() {
+        let json = serde_json::json!({
+            "model": "deepseek-chat",
+            "usage": {
+                "prompt_tokens": 10000,
+                "completion_tokens": 1200,
+                "total_tokens": 11200,
+                "prompt_cache_hit_tokens": 8192,
+                "prompt_cache_miss_tokens": 1808
+            }
+        });
+
+        let usage = parse_token_usage_from_response(
+            &json,
+            "https://api.deepseek.com/chat/completions",
+            "deepseek-chat",
+            "test",
+        )
+        .expect("usage should parse");
+
+        assert_eq!(usage.provider, "deepseek");
+        assert_eq!(usage.cached_tokens, 8192);
+        assert_eq!(usage.cache_miss_tokens, 1808);
+    }
+
+    #[test]
+    fn stream_usage_compat_error_is_detected() {
+        assert!(is_stream_usage_compat_error(
+            "Unknown parameter: stream_options.include_usage"
+        ));
+        assert!(is_stream_usage_compat_error(
+            "include_usage is not supported by this model"
+        ));
+        assert!(!is_stream_usage_compat_error("rate limit exceeded"));
     }
 
     #[test]

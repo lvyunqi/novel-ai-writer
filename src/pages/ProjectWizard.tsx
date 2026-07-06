@@ -905,6 +905,7 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
 
             // 不 await，让流式事件驱动 UI 更新
             invoke<any>('chat_stream', {
+                projectPath: null,
                 endpoint: fallbackEndpoint,
                 apiKey: llmApiKey,
                 model: llmModel || fallbackModel,
