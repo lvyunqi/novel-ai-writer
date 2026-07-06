@@ -33,7 +33,10 @@ interface DailyTokenUsage {
     prompt_tokens: number;
     completion_tokens: number;
     total_tokens: number;
+    cache_read_tokens: number;
     cached_tokens: number;
+    cache_miss_tokens: number;
+    cache_write_tokens: number;
 }
 
 interface TokenUsageSummary {
@@ -41,12 +44,17 @@ interface TokenUsageSummary {
     total_prompt_tokens: number;
     total_completion_tokens: number;
     total_tokens: number;
+    total_cache_read_tokens: number;
     total_cached_tokens: number;
     total_cache_miss_tokens: number;
+    total_cache_write_tokens: number;
     total_reasoning_tokens: number;
     cache_hit_ratio: number;
     today_total_tokens: number;
+    today_cache_read_tokens: number;
     today_cached_tokens: number;
+    today_cache_miss_tokens: number;
+    today_cache_write_tokens: number;
     recent_daily: DailyTokenUsage[];
 }
 
@@ -186,14 +194,23 @@ export function WritingProgress() {
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
             total_tokens: 0,
+            total_cache_read_tokens: 0,
             total_cached_tokens: 0,
             total_cache_miss_tokens: 0,
+            total_cache_write_tokens: 0,
             total_reasoning_tokens: 0,
             cache_hit_ratio: 0,
             today_total_tokens: 0,
+            today_cache_read_tokens: 0,
             today_cached_tokens: 0,
+            today_cache_miss_tokens: 0,
+            today_cache_write_tokens: 0,
             recent_daily: [],
         };
+        const cacheReadTokens = tokenUsage.total_cache_read_tokens || tokenUsage.total_cached_tokens || 0;
+        const cacheWriteTokens = tokenUsage.total_cache_write_tokens || tokenUsage.total_cache_miss_tokens || 0;
+        const todayCacheReadTokens = tokenUsage.today_cache_read_tokens || tokenUsage.today_cached_tokens || 0;
+        const todayCacheWriteTokens = tokenUsage.today_cache_write_tokens || tokenUsage.today_cache_miss_tokens || 0;
 
         // 计算今日产出
         let todayOutput = 0;
@@ -240,6 +257,10 @@ export function WritingProgress() {
             avg7Day,
             estDays,
             tokenUsage,
+            cacheReadTokens,
+            cacheWriteTokens,
+            todayCacheReadTokens,
+            todayCacheWriteTokens,
             chartData
         };
     }, [stats]);
@@ -304,9 +325,9 @@ export function WritingProgress() {
             delay: 0.4
         },
         {
-            label: '缓存命中',
+            label: '缓存读取',
             value: `${Math.round((derivedData.tokenUsage.cache_hit_ratio || 0) * 100)}%`,
-            subtext: `命中 ${formatCompactNumber(derivedData.tokenUsage.total_cached_tokens)} token`,
+            subtext: `今日读取 ${formatCompactNumber(derivedData.todayCacheReadTokens)} · 写入估算 ${formatCompactNumber(derivedData.todayCacheWriteTokens)}`,
             icon: Gauge,
             color: 'bg-rose-500/20',
             delay: 0.5
@@ -500,12 +521,19 @@ export function WritingProgress() {
                                     <span className="font-bold text-foreground">{derivedData.tokenUsage.total_completion_tokens.toLocaleString()}</span>
                                 </div>
                                 <div className="flex justify-between text-muted-foreground">
-                                    <span>缓存命中</span>
-                                    <span className="font-bold text-foreground">{derivedData.tokenUsage.total_cached_tokens.toLocaleString()}</span>
+                                    <span>缓存读取/命中</span>
+                                    <span className="font-bold text-foreground">{derivedData.cacheReadTokens.toLocaleString()}</span>
+                                </div>
+                                <div className="flex justify-between text-muted-foreground">
+                                    <span>未命中/写入估算</span>
+                                    <span className="font-bold text-foreground">{derivedData.cacheWriteTokens.toLocaleString()}</span>
                                 </div>
                                 <div className="flex justify-between text-muted-foreground">
                                     <span>推理 Token</span>
                                     <span className="font-bold text-foreground">{derivedData.tokenUsage.total_reasoning_tokens.toLocaleString()}</span>
+                                </div>
+                                <div className="rounded-xl border border-border/50 bg-muted/20 px-3 py-2 leading-relaxed text-muted-foreground">
+                                    OpenAI 的 cached_tokens 和 DeepSeek 的 prompt_cache_hit_tokens 表示缓存读取；未命中量用于估算本次新处理或可能写入缓存的输入。
                                 </div>
                             </div>
                         </div>

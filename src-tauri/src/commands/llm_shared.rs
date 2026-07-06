@@ -267,7 +267,11 @@ pub struct LlmTokenUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
     pub cached_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
     pub cache_miss_tokens: u64,
     pub reasoning_tokens: u64,
     pub created_at: String,
@@ -533,18 +537,29 @@ pub fn parse_token_usage_from_response(
         first_u64(usage, &[&["completion_tokens"][..], &["output_tokens"][..]]).unwrap_or(0);
     let total_tokens = first_u64(usage, &[&["total_tokens"][..]])
         .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
-    let cached_tokens = first_u64(
+    let cache_read_tokens = first_u64(
         usage,
         &[
             &["prompt_tokens_details", "cached_tokens"][..],
             &["input_tokens_details", "cached_tokens"][..],
             &["input_token_details", "cached_tokens"][..],
+            &["cache_read_input_tokens"][..],
+            &["prompt_cache_read_tokens"][..],
             &["prompt_cache_hit_tokens"][..],
             &["cache_hit_tokens"][..],
             &["cached_tokens"][..],
         ],
     )
     .unwrap_or(0);
+    let explicit_cache_write_tokens = first_u64(
+        usage,
+        &[
+            &["cache_creation_input_tokens"][..],
+            &["prompt_cache_creation_tokens"][..],
+            &["prompt_cache_write_tokens"][..],
+            &["cache_write_tokens"][..],
+        ],
+    );
     let cache_miss_tokens = first_u64(
         usage,
         &[
@@ -553,7 +568,9 @@ pub fn parse_token_usage_from_response(
             &["uncached_tokens"][..],
         ],
     )
-    .unwrap_or_else(|| prompt_tokens.saturating_sub(cached_tokens));
+    .unwrap_or_else(|| prompt_tokens.saturating_sub(cache_read_tokens));
+    // OpenAI/DeepSeek 不都返回显式写入量；没有写入字段时用未命中输入量作为保守估算。
+    let cache_write_tokens = explicit_cache_write_tokens.unwrap_or(cache_miss_tokens);
     let reasoning_tokens = first_u64(
         usage,
         &[
@@ -567,7 +584,7 @@ pub fn parse_token_usage_from_response(
     if prompt_tokens == 0
         && completion_tokens == 0
         && total_tokens == 0
-        && cached_tokens == 0
+        && cache_read_tokens == 0
         && cache_miss_tokens == 0
     {
         return None;
@@ -591,7 +608,9 @@ pub fn parse_token_usage_from_response(
         prompt_tokens,
         completion_tokens,
         total_tokens,
-        cached_tokens,
+        cache_read_tokens,
+        cached_tokens: cache_read_tokens,
+        cache_write_tokens,
         cache_miss_tokens,
         reasoning_tokens,
         created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -1678,8 +1697,10 @@ mod tests {
         assert_eq!(usage.provider, "openai");
         assert_eq!(usage.prompt_tokens, 2000);
         assert_eq!(usage.completion_tokens, 300);
+        assert_eq!(usage.cache_read_tokens, 1536);
         assert_eq!(usage.cached_tokens, 1536);
         assert_eq!(usage.cache_miss_tokens, 464);
+        assert_eq!(usage.cache_write_tokens, 464);
         assert_eq!(usage.reasoning_tokens, 64);
     }
 
@@ -1705,8 +1726,38 @@ mod tests {
         .expect("usage should parse");
 
         assert_eq!(usage.provider, "deepseek");
+        assert_eq!(usage.cache_read_tokens, 8192);
         assert_eq!(usage.cached_tokens, 8192);
         assert_eq!(usage.cache_miss_tokens, 1808);
+        assert_eq!(usage.cache_write_tokens, 1808);
+    }
+
+    #[test]
+    fn token_usage_parser_reads_cache_read_and_write_aliases() {
+        let json = serde_json::json!({
+            "model": "compatible-model",
+            "usage": {
+                "input_tokens": 5000,
+                "output_tokens": 500,
+                "cache_read_input_tokens": 3072,
+                "cache_creation_input_tokens": 1024
+            }
+        });
+
+        let usage = parse_token_usage_from_response(
+            &json,
+            "https://example.com/v1/chat/completions",
+            "compatible-model",
+            "test",
+        )
+        .expect("usage should parse");
+
+        assert_eq!(usage.prompt_tokens, 5000);
+        assert_eq!(usage.completion_tokens, 500);
+        assert_eq!(usage.cache_read_tokens, 3072);
+        assert_eq!(usage.cached_tokens, 3072);
+        assert_eq!(usage.cache_miss_tokens, 1928);
+        assert_eq!(usage.cache_write_tokens, 1024);
     }
 
     #[test]

@@ -74,9 +74,11 @@
 - Writing continuity now has page-turn opening governance: `opening_bridge` carries last-moment, must-not-repeat, recommended opening moves, forbidden scene-reset moves, and Quality Gate can warn on recap-style openings instead of encouraging keyword replay.
 - Summary page can display structured arc-summary details directly, including plot progress, character changes, hooks, timeline/location continuity, tone, constraints, parent merge notes, and next writing focus.
 - OpenAI-compatible context-cache telemetry is always requested for streaming calls: requests include `stream_options.include_usage`, unsupported gateways auto-retry without that field, usage/cached-token fields are parsed across OpenAI/DeepSeek/common aliases, and project stats show token/cache totals.
+- Token/cache telemetry now distinguishes cache read hits from miss/write estimates: OpenAI `cached_tokens` and DeepSeek `prompt_cache_hit_tokens` are surfaced as cache reads, while miss or creation aliases feed a separate write-estimate metric in writing progress stats.
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Clarified context-cache read/write reporting after official docs review: backend usage parsing now stores `cache_read_tokens` and `cache_write_tokens`, stats preserve old `cached_tokens` history, and the Writing Progress UI shows cache reads plus miss/write estimates instead of a single ambiguous cache line.
 - Fixed update changelog scope: CNB publishing now fetches tag history before generating release notes, falls back to the release commit only when no previous tag is available, omits duplicate summary lines from manifest changelogs, the update dialog deduplicates notes with a safe fallback, and the current public `v0.2.22` software manifest/index were repaired to contain only the `0.2.21 -> 0.2.22` changes.
 - Added page-turn chapter continuity optimization: ContextPackV2 now separates previous-tail evidence from anti-recap constraints, writing prompt v2.2 prioritizes full previous prose and bans scene-reset/chapter-title openings, Write preview shows last-moment plus avoid-repeat text, and Quality Gate flags both scene reset and tail replay.
 - Added always-on context-cache/token telemetry: streaming OpenAI-compatible requests now request usage metrics with compatibility fallback, non-streaming project calls parse returned usage, writing/summary/quality/knowledge/inspiration/outline/terminal paths record project token usage, and Writing Progress shows total/today tokens plus cache-hit details.
@@ -157,9 +159,14 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- On the next CNB tag build, verify the generated public update manifest before announcing the release, especially `versions/index.json` and the latest version changelog scope.
+- Evaluate provider-specific OpenAI `prompt_cache_key` / `prompt_cache_retention` controls as an optional advanced setting without sending non-standard cache parameters to generic OpenAI-compatible providers.
 
 ## Verification Baseline
+- Official docs checked: OpenAI Prompt Caching and DeepSeek Context Caching confirm cache hits are reported as `cached_tokens` / `prompt_cache_hit_tokens`, while DeepSeek also reports `prompt_cache_miss_tokens`.
+- `rustfmt --edition 2021 --check src-tauri\src\commands\llm_shared.rs src-tauri\src\commands\stats.rs` passed for cache read/write telemetry.
+- `cargo check --manifest-path src-tauri\Cargo.toml` passed for cache read/write telemetry.
+- `cargo test --manifest-path src-tauri\Cargo.toml --lib --no-run` passed for cache read/write telemetry; direct filtered test execution still compiles but fails to start on this Windows host with the known `STATUS_ENTRYPOINT_NOT_FOUND`.
+- `npm run build` passed for cache read/write telemetry with the existing large Vite chunk warning.
 - `C:\Program Files\Git\bin\bash.exe -n .cnb/scripts/publish-software-update.sh` passed for update changelog scope.
 - `npm run build` passed for update changelog scope with the existing large Vite chunk warning.
 - `git diff --check` passed for update changelog scope with only Windows LF-to-CRLF warnings.

@@ -25,7 +25,10 @@ pub struct DailyTokenUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    pub cache_read_tokens: u64,
     pub cached_tokens: u64,
+    pub cache_miss_tokens: u64,
+    pub cache_write_tokens: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -44,12 +47,17 @@ pub struct TokenUsageSummary {
     pub total_prompt_tokens: u64,
     pub total_completion_tokens: u64,
     pub total_tokens: u64,
+    pub total_cache_read_tokens: u64,
     pub total_cached_tokens: u64,
     pub total_cache_miss_tokens: u64,
+    pub total_cache_write_tokens: u64,
     pub total_reasoning_tokens: u64,
     pub cache_hit_ratio: f64,
     pub today_total_tokens: u64,
+    pub today_cache_read_tokens: u64,
     pub today_cached_tokens: u64,
+    pub today_cache_miss_tokens: u64,
+    pub today_cache_write_tokens: u64,
     pub recent_daily: Vec<DailyTokenUsage>,
 }
 
@@ -149,12 +157,27 @@ fn summarize_token_usage(project_path: &str) -> TokenUsageSummary {
     let mut daily: BTreeMap<String, DailyTokenUsage> = BTreeMap::new();
 
     for record in history.records {
+        let cache_read_tokens = record.cache_read_tokens.max(record.cached_tokens);
+        let cache_miss_tokens = if record.cache_miss_tokens > 0 {
+            record.cache_miss_tokens
+        } else {
+            record.prompt_tokens.saturating_sub(cache_read_tokens)
+        };
+        // 历史记录可能没有显式写入字段；汇总时用未命中量作为可解释的写入估算。
+        let cache_write_tokens = if record.cache_write_tokens > 0 {
+            record.cache_write_tokens
+        } else {
+            cache_miss_tokens
+        };
+
         summary.request_count += 1;
         summary.total_prompt_tokens += record.prompt_tokens;
         summary.total_completion_tokens += record.completion_tokens;
         summary.total_tokens += record.total_tokens;
-        summary.total_cached_tokens += record.cached_tokens;
-        summary.total_cache_miss_tokens += record.cache_miss_tokens;
+        summary.total_cache_read_tokens += cache_read_tokens;
+        summary.total_cached_tokens += cache_read_tokens;
+        summary.total_cache_miss_tokens += cache_miss_tokens;
+        summary.total_cache_write_tokens += cache_write_tokens;
         summary.total_reasoning_tokens += record.reasoning_tokens;
 
         let date = record
@@ -173,11 +196,17 @@ fn summarize_token_usage(project_path: &str) -> TokenUsageSummary {
         entry.prompt_tokens += record.prompt_tokens;
         entry.completion_tokens += record.completion_tokens;
         entry.total_tokens += record.total_tokens;
-        entry.cached_tokens += record.cached_tokens;
+        entry.cache_read_tokens += cache_read_tokens;
+        entry.cached_tokens += cache_read_tokens;
+        entry.cache_miss_tokens += cache_miss_tokens;
+        entry.cache_write_tokens += cache_write_tokens;
 
         if date == today {
             summary.today_total_tokens += record.total_tokens;
-            summary.today_cached_tokens += record.cached_tokens;
+            summary.today_cache_read_tokens += cache_read_tokens;
+            summary.today_cached_tokens += cache_read_tokens;
+            summary.today_cache_miss_tokens += cache_miss_tokens;
+            summary.today_cache_write_tokens += cache_write_tokens;
         }
     }
 
