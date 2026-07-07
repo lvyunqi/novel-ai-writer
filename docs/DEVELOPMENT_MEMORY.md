@@ -1,6 +1,7 @@
 # Development Memory
 
 ## Current State
+- Writing prompts and Quality Gate now discourage mechanical ending plans: chapter endings should land on active dramatic change, and local/AI review can flag "tomorrow/afternoon go somewhere" style schedule endings as `mechanical_ending_plan`.
 - Writing page now persists per-chapter AI quality-review history locally, shows saved history counts, and injects recent historical AI-review issues into quality-repair prompts as anti-regression constraints.
 - Project book titles can be edited from Project Management; saves update `outline.yaml`, `config/theme.yaml`, and the live app store title used by sidebar/mobile navigation.
 - Streaming LLM/SSE responses now use incremental UTF-8 decoding across chunks for Chat Completions, OpenAI Responses, and Skill analysis, preventing split Chinese characters from becoming `�`.
@@ -83,6 +84,7 @@
 - Claude native adaptation remains intentionally out of scope for now.
 
 ## Recent Completion
+- Added ending-quality governance: writing prompt v2.4 bans memo-like endings, local Quality Gate detects dry next-action chapter closes, AI review explicitly checks ending plans, and semantic AI pass can resolve the new `mechanical_ending_plan` warning.
 - Added AI quality-review history for repair: each successful AI review stores a bounded chapter-scoped history entry with draft hash, issues, missing beats, and suggestions; quality repair now carries recent historical review problems to prevent old issues from reappearing after repeated fixes.
 - Added book-title editing: a new `update_project_book_title` command validates and persists titles, the frontend API exposes it, and Project Management provides edit/save/cancel controls with loading and success/error feedback.
 - Fixed garbled-symbol generation and review gaps: backend streaming no longer decodes each network chunk lossy, Skill analysis retries on UTF-8 stream corruption instead of persisting damaged analysis, local quality checks block replacement/mojibake characters, AI review prompt explicitly checks broken words such as `自��的`, and frontend quality metrics include garbled-text counters.
@@ -168,9 +170,13 @@
 - Added P6 knowledge governance fields: knowledge entries now carry `source_refs`, `confidence`, and `status`; model-extracted new facts enter as `candidate`, confirmed StateDelta writes promote entries to `confirmed`, and ContextPack continuity facts exclude candidate profiles.
 
 ## Next Step
-- Run a real-model writing repair smoke test to confirm historical AI-review issues are visible in debug prompts and do not cause over-rewriting.
+- Run a real-model chapter generation/repair smoke test to confirm endings land on dramatic change instead of schedule notes and historical AI-review issues remain visible in debug prompts.
 
 ## Verification Baseline
+- `rustfmt --edition 2021 --check src-tauri\src\commands\write_quality.rs` passed after ending-quality governance.
+- `cargo check --manifest-path src-tauri\Cargo.toml` passed after ending-quality governance.
+- `npm run build` passed for ending prompt/UI changes with the existing large Vite chunk warning.
+- `cargo test --manifest-path src-tauri\Cargo.toml write_quality -- --nocapture` compiled tests but could not launch on this Windows host with the known `STATUS_ENTRYPOINT_NOT_FOUND`.
 - `npm run build` passed for AI quality-review history with the existing large Vite chunk warning.
 - `git diff --check -- src\lib\writingPrompt.ts src\pages\Write.tsx` passed for AI quality-review history with only Windows LF-to-CRLF warnings.
 - `cargo check --manifest-path src-tauri\Cargo.toml` passed for book-title editing.

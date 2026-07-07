@@ -401,6 +401,113 @@ fn opening_replays_tail(opening: &str, tail: &str) -> Option<String> {
     None
 }
 
+fn looks_like_time_marker(text: &str) -> bool {
+    [
+        "明天",
+        "明日",
+        "今晚",
+        "今夜",
+        "下午",
+        "上午",
+        "清晨",
+        "天亮",
+        "入夜",
+        "夜里",
+        "翌日",
+        "第二天",
+        "次日",
+        "到时候",
+        "等天亮",
+        "等入夜",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+fn looks_like_destination_plan(text: &str) -> bool {
+    let normalized = normalize_text(text);
+    if normalized.chars().count() < 6 {
+        return false;
+    }
+
+    let action_hit = [
+        "去",
+        "前往",
+        "赶往",
+        "进入",
+        "潜入",
+        "调查",
+        "探查",
+        "查清",
+        "查一查",
+        "见",
+        "找",
+        "盯",
+        "守",
+        "等",
+    ]
+    .iter()
+    .any(|word| text.contains(word));
+    let place_hit = [
+        "宅", "院", "楼", "阁", "庙", "巷", "码头", "官道", "废宅", "城西", "城东", "城南", "城北",
+        "水闸", "客栈", "府", "山", "岛", "船", "井", "祠", "塔", "殿",
+    ]
+    .iter()
+    .any(|word| text.contains(word));
+
+    action_hit && place_hit
+}
+
+fn detect_mechanical_ending_plan(text: &str, issues: &mut Vec<QualityIssue>) -> bool {
+    let tail_blocks = recent_tail_blocks(text, 4);
+    if tail_blocks.len() < 2 {
+        return false;
+    }
+
+    let tail = tail_blocks.join("\n");
+    let compact_tail = normalize_text(&tail);
+    if compact_tail.chars().count() < 24 {
+        return false;
+    }
+
+    let last_block = tail_blocks.last().map(String::as_str).unwrap_or_default();
+    let last_two = tail_blocks
+        .iter()
+        .rev()
+        .take(2)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let has_time_marker = looks_like_time_marker(&tail);
+    let last_block_is_plan = looks_like_destination_plan(last_block);
+    let last_two_is_plan = looks_like_destination_plan(&last_two);
+    let final_block_has_pressure = [
+        "忽然", "突然", "传来", "响", "青光", "火光", "灯火", "血", "影", "睁开", "逼近", "发烫",
+        "亮起", "裂开", "落下", "敲", "推开", "扣住", "风声", "脚步", "呼吸",
+    ]
+    .iter()
+    .any(|word| last_block.contains(word));
+    let short_schedule_close = last_block.chars().count() <= 28 && last_block_is_plan;
+    let dry_schedule_pair = has_time_marker && last_two_is_plan && !final_block_has_pressure;
+
+    if !short_schedule_close && !dry_schedule_pair {
+        return false;
+    }
+
+    issues.push(make_issue(
+        "mechanical_ending_plan",
+        QualitySeverity::Warning,
+        "章尾像行动备忘录或下一章任务提示，缺少现场里的戏剧变化、压力或新信息。",
+        Some(truncate_chars(&tail, 180)),
+        "把结尾改成正在发生的动作、信息显露、外部压力逼近或人物不可逆选择；计划可以保留，但最后一句不要停在“明天/下午去某地”。",
+    ));
+    true
+}
+
 fn count_repeated_paragraphs(paragraphs: &[String], issues: &mut Vec<QualityIssue>) -> usize {
     let mut counts: HashMap<String, (usize, String)> = HashMap::new();
     for paragraph in paragraphs {
@@ -1251,6 +1358,7 @@ pub fn analyze_write_quality(
         detect_garbled_text(check_text, &mut issues);
     let custom_forbidden_hits = detect_custom_forbidden_terms(check_text, &mut issues, rules);
     let opening_bridge_checked = detect_opening_bridge_gap(check_text, context, &mut issues);
+    detect_mechanical_ending_plan(check_text, &mut issues);
     let (required_beats_total, required_beats_missing) =
         detect_missing_required_beats(check_text, context, &mut issues);
     let character_state_conflicts =
@@ -1401,7 +1509,7 @@ fn build_ai_review_prompt(
    - covered=true 代表正文中已经用同义表达或完整场景完成该必写点。
    - missing 只放语义上确实未覆盖、只提到但没有成场景、或会造成剧情断裂的必写点。
 4. 文风与节奏：是否像长篇连续章节，是否有明显 AI 味、总结腔、列表腔、情绪空泛。
-5. 爽点/冲突/章尾：本章是否有推进、张力和自然收束。
+5. 爽点/冲突/章尾：本章是否有推进、张力和自然收束；重点检查章尾是否落在正在发生的戏剧变化上，而不是“明天/下午去某地、调查某事、见某人”的行程备忘录。
 6. 长篇安全：发现疑似幻觉、忘记上下文、设定硬改、状态倒退时标为 warning；如果会污染长期记忆或导致后续剧情崩坏，标为 blocked。
 
 评分规则：
@@ -2135,6 +2243,28 @@ mod tests {
             .issues
             .iter()
             .any(|issue| issue.code == "opening_bridge_recap"));
+    }
+
+    #[test]
+    fn warns_when_ending_is_only_next_action_plan() {
+        let story = "<story>沈砚站在客栈后门，听完老掌柜压低声音说完那盏青灯的来历，指节一点点收紧。城西废宅离码头不远，离官道也近，九玄阁若真在那里设局，就不是为了隐蔽。\n\n他把门闩重新扣上，屋外的更声刚好落下。\n\n城西废宅里有什么。青色灯火是什么仪式。九玄阁为什么要选在那里——那里离码头不远，离官道也近，位置不隐蔽，几乎没有隐秘性可言。他们不怕被发现，或者，他们认为不需要隐瞒。\n\n沈砚的手指轻轻敲着门框，一下，又一下。\n\n明天是白天。\n\n下午——他去废宅。</story>";
+        let report = analyze_write_quality("", Some(story), Some(120), true, Some("stop"), None);
+
+        assert!(report
+            .issues
+            .iter()
+            .any(|issue| issue.code == "mechanical_ending_plan"));
+    }
+
+    #[test]
+    fn accepts_ending_plan_when_final_beat_has_pressure() {
+        let story = "<story>沈砚站在客栈后门，听完老掌柜压低声音说完那盏青灯的来历，指节一点点收紧。城西废宅离码头不远，离官道也近，九玄阁若真在那里设局，就不是为了隐蔽。\n\n他把门闩重新扣上，屋外的更声刚好落下。\n\n明天下午，他必须去废宅。\n\n这个念头刚压下去，窗纸忽然映出一线青光。那光不是从街上来的，而是从他袖中那枚玉牌里透出，细细一缕，正对着城西的方向，像有什么东西已经先一步在那里睁开了眼。</story>";
+        let report = analyze_write_quality("", Some(story), Some(120), true, Some("stop"), None);
+
+        assert!(!report
+            .issues
+            .iter()
+            .any(|issue| issue.code == "mechanical_ending_plan"));
     }
 
     #[test]

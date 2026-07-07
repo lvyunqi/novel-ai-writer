@@ -118,6 +118,7 @@ const AI_RESOLVABLE_QUALITY_CODES = new Set([
     'required_beats_missing',
     'opening_bridge_missing',
     'opening_bridge_recap',
+    'mechanical_ending_plan',
 ]);
 
 const isAiResolvableQualityIssue = (issue: QualityReport['issues'][number]) => (
