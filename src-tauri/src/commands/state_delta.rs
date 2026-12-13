@@ -5,9 +5,10 @@ use std::sync::{Mutex, OnceLock};
 use tauri::Emitter;
 use uuid::Uuid;
 
+use super::agent_context::{sanitize_fs_name, ChapterContextRequest};
 use super::character_state::{
-    batch_save_character_states, read_all_character_states, write_all_character_states,
-    CharacterStateDetail, CharacterStateSnapshot,
+    read_all_character_states, write_all_character_states, CharacterStateDetail,
+    CharacterStateSnapshot,
 };
 use super::common::GenericResult;
 use super::knowledge::{
@@ -19,7 +20,12 @@ use super::llm_shared::{
     build_chat_completion_body, build_http_client, emit_llm_debug_log, emit_llm_error,
     normalize_chat_url, LlmDebugConfig, LlmProxyConfig, DEFAULT_LLM_MAX_TOKENS,
 };
-use super::summaries::{read_summary_store, write_summary_store, TieredSummary};
+use super::story_memory::StoryMemory;
+use super::story_scope::writing_scope;
+use super::summaries::{
+    read_summary_store, source_hash_from_materials, stable_summary_hash, write_summary_store,
+    SummarySourceMaterial, TieredSummary,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -55,6 +61,8 @@ pub struct StateDeltaCandidate {
     pub after: Option<String>,
     #[serde(default)]
     pub source_chapter: String,
+    #[serde(default)]
+    pub known_by: Vec<String>,
     #[serde(default)]
     pub evidence: String,
     #[serde(default)]
@@ -173,18 +181,22 @@ impl Drop for StateDeltaApplyLockGuard {
     }
 }
 
-/// 为单个项目章节加写入锁，避免多窗口同时确认同一章 delta 导致重复写入。
+/// 各章共用知识库、摘要和同步记录，写入时必须按项目串行。
 fn acquire_state_delta_apply_lock(
     project_path: &str,
-    chapter_ref: &str,
+    _chapter_ref: &str,
 ) -> Result<StateDeltaApplyLockGuard, String> {
-    let key = format!("{}::{}", project_path, chapter_ref);
+    let key = Path::new(project_path)
+        .canonicalize()
+        .unwrap_or_else(|_| project_path.into())
+        .to_string_lossy()
+        .into_owned();
     let locks = STATE_DELTA_APPLY_LOCKS.get_or_init(|| Mutex::new(HashSet::new()));
     let mut active = locks
         .lock()
         .map_err(|_| "状态写入锁已损坏，请重启应用后重试。".to_string())?;
     if !active.insert(key.clone()) {
-        return Err("该章节正在写入状态变化，请等待当前操作完成后重试。".to_string());
+        return Err("该项目正在写入状态变化，请等待当前操作完成后重试。".to_string());
     }
     Ok(StateDeltaApplyLockGuard { key })
 }
@@ -198,7 +210,11 @@ fn truncate_chars(input: &str, limit: usize) -> String {
 }
 
 fn state_delta_content_hash(content: &str) -> String {
-    format!("fnv64:{}", stable_summary_id(content))
+    stable_summary_hash(content)
+}
+
+pub(super) fn synced_chapters(project_path: &str) -> Vec<StateDeltaSyncRecord> {
+    read_state_delta_sync_store(project_path).records
 }
 
 fn state_delta_sync_path(project_path: &str) -> std::path::PathBuf {
@@ -361,7 +377,7 @@ fn latest_delta_source_for_entry(entry: &KnowledgeEntryData) -> Option<&serde_js
         .and_then(|items| items.last())
 }
 
-fn restore_entry_from_latest_delta(entry: &mut KnowledgeEntryData) {
+pub(super) fn restore_entry_from_latest_delta(entry: &mut KnowledgeEntryData) {
     let latest = latest_delta_source_for_entry(entry).cloned();
     if let Some(latest) = latest {
         if let Some(change_type) = latest.get("change_type").and_then(|value| value.as_str()) {
@@ -458,6 +474,22 @@ fn rollback_knowledge_entries_for_chapter(
     let mut kept = Vec::with_capacity(entries.len());
 
     for mut entry in entries.drain(..) {
+        if let Some(history) = entry
+            .attributes
+            .get("state_delta_history")
+            .and_then(|v| v.as_array())
+        {
+            for removed in history
+                .iter()
+                .filter(|source| delta_source_matches_chapter(source, chapter_ref))
+            {
+                if let Some(summary) = removed.get("summary").and_then(|v| v.as_str()) {
+                    entry.description = entry
+                        .description
+                        .replace(&format!("；{chapter_ref}：{summary}"), "");
+                }
+            }
+        }
         let removed_history = retain_json_array_without_chapter(
             &mut entry.attributes,
             "state_delta_history",
@@ -490,12 +522,27 @@ fn rollback_knowledge_entries_for_chapter(
             .unwrap_or(true);
         let first_seen_here = entry.first_appearance == chapter_ref;
 
-        if touched > 0 && created_by_delta && history_empty && first_seen_here {
+        if touched > 0 && created_by_delta && history_empty {
             removed_entries += 1;
             continue;
         }
 
         if touched > 0 {
+            entry
+                .source_refs
+                .retain(|source| !delta_source_matches_chapter(source, chapter_ref));
+            if first_seen_here && created_by_delta {
+                if let Some(first) = entry
+                    .attributes
+                    .get("state_delta_history")
+                    .and_then(|v| v.as_array())
+                    .and_then(|items| items.first())
+                {
+                    entry.first_appearance =
+                        first["chapter"].as_str().unwrap_or_default().to_owned();
+                    entry.description = first["summary"].as_str().unwrap_or_default().to_owned();
+                }
+            }
             restore_entry_from_latest_delta(&mut entry);
             updated_entries += 1;
         }
@@ -631,6 +678,7 @@ fn allowed_change_types() -> &'static [&'static str] {
         "partially_resolved",
         "resolved",
         "abandoned",
+        "invalidated",
         "regressed",
     ]
 }
@@ -749,8 +797,10 @@ fn build_validation_index(entries: &[KnowledgeEntryData]) -> KnowledgeValidation
     index
 }
 
-fn build_existing_state_context(project_path: &str, entries: &[KnowledgeEntryData]) -> String {
-    let states = read_all_character_states(project_path);
+fn build_existing_state_context(
+    entries: &[KnowledgeEntryData],
+    states: &[CharacterStateSnapshot],
+) -> String {
     let mut lines = Vec::new();
 
     if entries.is_empty() {
@@ -797,6 +847,14 @@ fn normalize_candidate(
     candidate.change_type = candidate.change_type.trim().to_string();
     candidate.summary = candidate.summary.trim().to_string();
     candidate.evidence = candidate.evidence.trim().to_string();
+    candidate.known_by = candidate
+        .known_by
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    candidate.known_by.sort();
+    candidate.known_by.dedup();
     if candidate.source_chapter.trim().is_empty() {
         candidate.source_chapter = chapter_ref.to_string();
     }
@@ -861,7 +919,7 @@ fn validate_candidate(candidate: &mut StateDeltaCandidate, chapter_ref: &str) {
     } else if candidate.source_chapter != chapter_ref {
         candidate.validation_issues.push(make_delta_issue(
             "source_chapter_mismatch",
-            DeltaIssueSeverity::Warning,
+            DeltaIssueSeverity::Blocked,
             "候选变化来源章节与当前章节不一致。",
         ));
     }
@@ -895,6 +953,9 @@ fn validate_candidate(candidate: &mut StateDeltaCandidate, chapter_ref: &str) {
 
 fn plot_thread_transition_allowed(previous: &str, change_type: &str) -> bool {
     let previous = previous.trim().to_lowercase();
+    if matches!(change_type, "abandoned" | "invalidated") {
+        return previous != "resolved";
+    }
     match previous.as_str() {
         "resolved" => matches!(change_type, "updated"),
         "partially_resolved" => matches!(
@@ -1169,7 +1230,7 @@ fn status_from_plot_thread_change(candidate: &StateDeltaCandidate) -> Option<&'s
         "advanced" | "updated" | "regressed" => Some("active"),
         "revealed" | "partially_resolved" => Some("partially_resolved"),
         "resolved" => Some("resolved"),
-        "abandoned" => Some("abandoned"),
+        "abandoned" | "invalidated" => Some("abandoned"),
         _ => None,
     }
 }
@@ -1181,9 +1242,11 @@ fn main_timeline_name() -> &'static str {
 fn make_delta_source(candidate: &StateDeltaCandidate, now: &str) -> serde_json::Value {
     serde_json::json!({
         "chapter": candidate.source_chapter,
+        "name": candidate.name,
         "evidence": candidate.evidence,
         "confidence": candidate.confidence,
         "change_type": candidate.change_type,
+        "known_by": candidate.known_by,
         "summary": candidate.summary,
         "before": normalize_optional_text(&candidate.before),
         "after": normalize_optional_text(&candidate.after),
@@ -1281,10 +1344,41 @@ fn apply_candidate_to_entries(
     };
 
     if let Some(idx) = target_idx {
+        // A report may be confirmed in batches or retried after an interrupted
+        // request. Ignore timestamps and source coordinates when matching it.
+        let source = make_delta_source(candidate, now);
+        let duplicate = entries[idx]
+            .attributes
+            .get("state_delta_history")
+            .and_then(|history| history.as_array())
+            .is_some_and(|history| {
+                history.iter().any(|old| {
+                    [
+                        "chapter",
+                        "name",
+                        "change_type",
+                        "summary",
+                        "evidence",
+                        "before",
+                        "after",
+                        "known_by",
+                    ]
+                    .iter()
+                    .all(|key| old[*key] == source[*key])
+                })
+            });
+        if duplicate {
+            return StateDeltaApplyItem {
+                candidate_index: 0,
+                category: candidate.category.clone(),
+                name: candidate.name.clone(),
+                action: "already_applied".into(),
+                entry_id: Some(entries[idx].id.clone()),
+                message: "该变化已确认，无需重复写入。".into(),
+            };
+        }
         let matched_by_alias =
             candidate.category != "timeline" && entries[idx].name != candidate.name;
-        let source = make_delta_source(candidate, now);
-        append_json_array(&mut entries[idx].attributes, "source_refs", source.clone());
         append_json_array(&mut entries[idx].attributes, "state_delta_history", source);
         apply_confirmed_governance(
             &mut entries[idx],
@@ -1344,7 +1438,15 @@ fn apply_candidate_to_entries(
         }
 
         if candidate.category == "plot_thread" {
-            if let Some(status) = status_from_plot_thread_change(candidate) {
+            let old_status = entries[idx]
+                .attributes
+                .get("status")
+                .and_then(|status| status.as_str());
+            let transition = status_from_plot_thread_change(candidate).filter(|_| {
+                candidate.change_type != "updated"
+                    || !matches!(old_status, Some("resolved" | "abandoned"))
+            });
+            if let Some(status) = transition {
                 entries[idx]
                     .attributes
                     .insert("status".to_string(), serde_json::json!(status));
@@ -1360,6 +1462,7 @@ fn apply_candidate_to_entries(
                     }),
                 );
             }
+            let status_after = entries[idx].attributes.get("status").cloned();
             append_json_array(
                 &mut entries[idx].attributes,
                 "clues",
@@ -1369,6 +1472,7 @@ fn apply_candidate_to_entries(
                     "content": candidate.summary,
                     "evidence": candidate.evidence,
                     "visibility": "confirmed_delta",
+                    "status_after": status_after,
                 }),
             );
         }
@@ -1482,20 +1586,28 @@ fn character_state_from_delta(
         .unwrap_or_else(|| character_id_for(entries, &character_name));
 
     let mut current_goals = Vec::new();
-    if matches!(
-        candidate.change_type.as_str(),
-        "advanced" | "updated" | "revealed"
-    ) {
+    if matches!(candidate.change_type.as_str(), "advanced" | "updated") {
         current_goals.push(summary.to_string());
     }
 
     let mut secrets_known = Vec::new();
-    if candidate.change_type == "revealed" {
+    if candidate.change_type == "revealed"
+        && candidate
+            .known_by
+            .iter()
+            .any(|name| name == &character_name || name == &candidate.name)
+    {
         secrets_known.push(
             after
                 .clone()
                 .unwrap_or_else(|| format!("{}：{}", summary, candidate.evidence)),
         );
+    }
+    if current_goals.is_empty()
+        && secrets_known.is_empty()
+        && (candidate.change_type != "moved" || after.is_none())
+    {
+        return None;
     }
 
     Some(CharacterStateSnapshot {
@@ -1524,11 +1636,6 @@ fn chapter_titles(chapter_ref: &str) -> (String, String) {
     let volume = parts.next().unwrap_or("").trim().to_string();
     let chapter = parts.next().unwrap_or(chapter_ref).trim().to_string();
     (volume, chapter)
-}
-
-fn deterministic_chapter_index(chapter_ref: &str) -> usize {
-    let stable = stable_summary_id(chapter_ref);
-    usize::from_str_radix(&stable[..8], 16).unwrap_or(1).max(1)
 }
 
 fn build_confirmed_delta_summary(
@@ -1562,7 +1669,9 @@ fn build_confirmed_delta_summary(
         }
     }
 
-    let chapter_index = deterministic_chapter_index(chapter_ref);
+    let chapter_index = super::knowledge::chapter_order_from_ref(&chapter_title)
+        .and_then(|number| usize::try_from(number).ok())
+        .unwrap_or(0);
     Some(TieredSummary {
         id: format!("state-delta-{}", stable_summary_id(chapter_ref)),
         volume,
@@ -1583,17 +1692,101 @@ fn build_confirmed_delta_summary(
 }
 
 fn stable_summary_id(input: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in input.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
+    stable_summary_hash(input)
+        .trim_start_matches("fnv64:")
+        .to_owned()
+}
+
+fn confirmed_source(
+    project_path: &str,
+    chapter_ref: &str,
+) -> Option<(usize, SummarySourceMaterial)> {
+    let (volume, title) = chapter_titles(chapter_ref);
+    let folder = sanitize_fs_name(&volume);
+    let filename = format!("{}.md", sanitize_fs_name(&title));
+    let outline = super::agent_context::load_outline_data(project_path);
+    let chapters = super::agent_context::order_chapters_for_context(
+        super::chapter::chapter_entries(project_path),
+        outline.as_ref(),
+    );
+    let mut volume_chapters = chapters.iter().filter(|ch| ch.volume == folder).enumerate();
+    let (index, chapter) = volume_chapters
+        .clone()
+        .find(|(_, ch)| ch.filename == filename)
+        .or_else(|| volume_chapters.find(|(_, ch)| ch.title == title))?;
+    let content = std::fs::read_to_string(
+        Path::new(project_path)
+            .join("chapters")
+            .join(&folder)
+            .join(&chapter.filename),
+    )
+    .ok()?;
+    let position = outline
+        .as_ref()
+        .and_then(|book| super::agent_context::outline_context_order(book, chapter))
+        .and_then(|(_, ordinal)| ordinal.checked_add(1))
+        .unwrap_or(index + 1);
+    Some((
+        position,
+        SummarySourceMaterial {
+            title,
+            reference: format!("{folder}/{}", chapter.filename),
+            content,
+        },
+    ))
+}
+
+/// Only assign lines to verbatim evidence. Historical paraphrases retain a
+/// chapter reference without a fabricated line number.
+fn attach_evidence_locations(
+    entries: &mut [KnowledgeEntryData],
+    chapter_ref: &str,
+    material: &SummarySourceMaterial,
+) {
+    let Some((volume, filename)) = material.reference.split_once('/') else {
+        return;
+    };
+    let annotate = |record: &mut serde_json::Value| {
+        if !delta_source_matches_chapter(record, chapter_ref) {
+            return;
+        }
+        record["volume"] = serde_json::json!(volume);
+        record["filename"] = serde_json::json!(filename);
+        let Some(quote) = record["evidence"].as_str().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let Some(offset) = material.content.find(quote) else {
+            return;
+        };
+        let first = material.content[..offset]
+            .bytes()
+            .filter(|b| *b == b'\n')
+            .count()
+            + 1;
+        let last = first + quote.bytes().filter(|b| *b == b'\n').count();
+        record["line_start"] = serde_json::json!(first);
+        record["line_end"] = serde_json::json!(last);
+    };
+    for entry in entries {
+        entry.source_refs.iter_mut().for_each(annotate);
+        for key in [
+            "source_refs",
+            "state_delta_history",
+            "events",
+            "status_history",
+            "clues",
+        ] {
+            if let Some(items) = entry.attributes.get_mut(key).and_then(|v| v.as_array_mut()) {
+                items.iter_mut().for_each(annotate);
+            }
+        }
     }
-    format!("{:016x}", hash)
 }
 
 fn upsert_confirmed_delta_summary(
     project_path: &str,
-    summary: TieredSummary,
+    mut summary: TieredSummary,
+    append: bool,
 ) -> Result<(), String> {
     let mut store = read_summary_store(project_path);
     if let Some(existing) = store
@@ -1601,11 +1794,64 @@ fn upsert_confirmed_delta_summary(
         .iter_mut()
         .find(|item| item.id == summary.id)
     {
+        if append && existing.source_hash == summary.source_hash {
+            let changes = summary
+                .content
+                .split_once('\n')
+                .map(|(_, tail)| tail)
+                .unwrap_or_default();
+            summary.content = format!("{}\n{}", existing.content, changes);
+            summary.created_at = existing.created_at.clone();
+        }
         *existing = summary;
     } else {
         store.summaries.push(summary);
     }
     write_summary_store(project_path, &store)
+}
+
+// A character can move, change goals and learn a secret in one chapter. Each
+// delta contributes only those fields it describes to the chapter snapshot.
+fn save_delta_states(
+    project_path: &str,
+    chapter_ref: &str,
+    replace: bool,
+    changes: Vec<CharacterStateSnapshot>,
+    now: &str,
+) -> Result<usize, String> {
+    let mut states = read_all_character_states(project_path);
+    if replace {
+        states.retain(|state| state.chapter_ref != chapter_ref);
+    }
+    let mut touched = HashSet::new();
+    for mut change in changes {
+        touched.insert(change.character_name.clone());
+        change.created_at = now.to_owned();
+        if let Some(state) = states.iter_mut().find(|state| {
+            state.chapter_ref == chapter_ref && state.character_name == change.character_name
+        }) {
+            state.created_at = change.created_at;
+            state.character_id = change.character_id;
+            let delta = change.snapshot;
+            if !delta.location.is_empty() {
+                state.snapshot.location = delta.location;
+            }
+            for goal in delta.current_goals {
+                if !state.snapshot.current_goals.contains(&goal) {
+                    state.snapshot.current_goals.push(goal);
+                }
+            }
+            for secret in delta.secrets_known {
+                if !state.snapshot.secrets_known.contains(&secret) {
+                    state.snapshot.secrets_known.push(secret);
+                }
+            }
+        } else {
+            states.push(change);
+        }
+    }
+    write_all_character_states(project_path, &states)?;
+    Ok(touched.len())
 }
 
 fn apply_state_delta_candidates(
@@ -1668,15 +1914,19 @@ fn apply_state_delta_candidates(
             continue;
         }
 
+        let mut item = apply_candidate_to_entries(entries, &candidate, now);
+        item.candidate_index = idx;
+        if item.action == "already_applied" {
+            skipped.push(item);
+            continue;
+        }
         if candidate.validation_status == DeltaValidationStatus::Warning {
             warning_applied_count += 1;
         }
 
-        let mut item = apply_candidate_to_entries(entries, &candidate, now);
         if let Some(state) = character_state_from_delta(entries, &candidate, &item) {
             character_states.push(state);
         }
-        item.candidate_index = idx;
         if item.action == "created" {
             created_count += 1;
         } else if item.action == "updated" {
@@ -1741,6 +1991,30 @@ pub async fn apply_state_delta(
     selected_vec.dedup();
     let selected = selected_vec.iter().copied().collect::<HashSet<_>>();
     let mut entries = read_all_knowledge_entries(&project_path);
+    let source = confirmed_source(&project_path, &report.chapter_ref);
+    if let Some(expected) = &content_hash {
+        if !source
+            .as_ref()
+            .is_some_and(|(_, material)| &state_delta_content_hash(&material.content) == expected)
+        {
+            return Err(
+                "章节尚未保存或正文已变更，请先保存正文，再重新预览并确认状态变化。".into(),
+            );
+        }
+    }
+    // Reconfirming a rewritten chapter supersedes its previous deltas. Work
+    // in memory until validation succeeds so an invalid selection is harmless.
+    let previous = synced_chapters(&project_path)
+        .into_iter()
+        .find(|r| r.chapter_ref == report.chapter_ref);
+    let rewritten = previous.as_ref().is_some_and(|r| {
+        content_hash
+            .as_ref()
+            .is_some_and(|hash| hash != &r.content_hash)
+    });
+    if rewritten {
+        rollback_knowledge_entries_for_chapter(&mut entries, &report.chapter_ref);
+    }
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let source_candidates = report.candidates.clone();
     let (mut apply_report, character_states) = apply_state_delta_candidates(
@@ -1753,36 +2027,55 @@ pub async fn apply_state_delta(
     apply_report.content_hash = content_hash.clone();
 
     if apply_report.applied_count == 0 {
+        let already_applied = apply_report
+            .skipped
+            .iter()
+            .filter(|item| item.action == "already_applied")
+            .count()
+            == selected.len();
         return Ok(GenericResult {
-            success: false,
+            success: already_applied,
             data: Some(serde_json::to_string_pretty(&apply_report).unwrap_or_default()),
-            error: Some("没有可写入的状态变化候选。".to_string()),
+            error: (!already_applied).then(|| "没有可写入的状态变化候选。".to_string()),
         });
     }
 
+    if let Some((_, material)) = &source {
+        attach_evidence_locations(&mut entries, &report.chapter_ref, material);
+    }
     write_knowledge_entries(&project_path, &entries)?;
-    if !character_states.is_empty() {
-        let states_json = serde_json::to_string(&character_states).unwrap_or_default();
-        match batch_save_character_states(project_path.clone(), states_json).await {
-            Ok(result) if result.success => {
-                apply_report.character_state_count = character_states.len();
-            }
-            Ok(result) => {
-                apply_report.character_state_error = result
-                    .error
-                    .or_else(|| Some("人物状态快照写入失败，但知识库 delta 已写入。".to_string()));
-            }
+    if rewritten || !character_states.is_empty() {
+        match save_delta_states(
+            &project_path,
+            &report.chapter_ref,
+            rewritten,
+            character_states,
+            &now,
+        ) {
+            Ok(count) => apply_report.character_state_count = count,
+            Err(err) if rewritten => return Err(err),
             Err(err) => {
                 apply_report.character_state_error = Some(err);
             }
         }
     }
-    if let Some(summary) = build_confirmed_delta_summary(
+    if let Some(mut summary) = build_confirmed_delta_summary(
         &apply_report.chapter_ref,
         &source_candidates,
         &apply_report.applied,
     ) {
-        match upsert_confirmed_delta_summary(&project_path, summary) {
+        if let Some((index, material)) = source {
+            summary.start_chapter = index;
+            summary.end_chapter = index;
+            summary.source_refs.push(material.reference.clone());
+            summary.source_hash = source_hash_from_materials(&[material]);
+            summary.status = "fresh".to_owned();
+        }
+        match upsert_confirmed_delta_summary(
+            &project_path,
+            summary,
+            previous.is_some() && !rewritten,
+        ) {
             Ok(()) => {
                 apply_report.summary_count = 1;
             }
@@ -1792,6 +2085,9 @@ pub async fn apply_state_delta(
         }
     }
     if let Some(content_hash) = content_hash {
+        let prior_count = previous
+            .filter(|_| !rewritten)
+            .map_or(0, |record| record.applied_count);
         upsert_state_delta_sync_record(
             &project_path,
             StateDeltaSyncRecord {
@@ -1799,7 +2095,7 @@ pub async fn apply_state_delta(
                 chapter_ref: apply_report.chapter_ref.clone(),
                 content_hash,
                 applied_at: now.clone(),
-                applied_count: apply_report.applied_count,
+                applied_count: prior_count + apply_report.applied_count,
                 selected_indices: selected_vec,
             },
         )?;
@@ -1840,9 +2136,18 @@ pub async fn preview_state_delta(
     let api_url = normalize_chat_url(&endpoint);
     let chapter_ref = format!("{} - {}", volume_title, chapter_title);
     let content_hash = state_delta_content_hash(&content);
-    let current_entries = read_all_knowledge_entries(&project_path);
-    let validation_index = build_validation_index(&current_entries);
-    let existing_state = build_existing_state_context(&project_path, &current_entries);
+    let scope = writing_scope(
+        &project_path,
+        &ChapterContextRequest {
+            volume_title: Some(volume_title),
+            chapter_title: Some(chapter_title.clone()),
+            chapter_filename: Some(format!("{}.md", sanitize_fs_name(&chapter_title))),
+            ..Default::default()
+        },
+    );
+    let memory = StoryMemory::load(&project_path, &scope);
+    let validation_index = build_validation_index(&memory.entries);
+    let existing_state = build_existing_state_context(&memory.entries, &memory.states);
     let debug = LlmDebugConfig::new(llm_debug_enabled, "preview_state_delta");
     let content_excerpt = truncate_chars(&content, 50000);
 
@@ -1855,12 +2160,13 @@ pub async fn preview_state_delta(
     {{
       "category": "character|relationship|location|item|plot_thread|timeline|faction",
       "name": "实体或事件名",
-      "change_type": "created|updated|moved|revealed|hinted|planted|advanced|partially_resolved|resolved|abandoned|regressed",
+      "change_type": "created|updated|moved|revealed|hinted|planted|advanced|partially_resolved|resolved|abandoned|invalidated|regressed",
       "summary": "候选变化摘要",
       "before": "如正文或已有状态能证明，填写变化前状态；否则省略",
       "after": "如正文能证明，填写变化后状态；否则省略",
       "source_chapter": "{chapter_ref}",
-      "evidence": "本章原文证据，必须是短摘录或精确复述",
+      "known_by": ["正文明确写出已得知此事实的角色名，未明确则空数组"],
+      "evidence": "可定位的本章原文短摘录，逐字引用",
       "confidence": 0.0
     }}
   ],
@@ -1869,6 +2175,7 @@ pub async fn preview_state_delta(
 
 要求：
 - 每条候选必须有 source_chapter 和 evidence。
+- known_by 只填明确的知情角色。向作者或读者揭示角色的秘密，不能推断其他角色知情。伏笔已回收用 resolved，原线索失效用 invalidated。
 - 如果不确定，降低 confidence 或放入 warnings，不要编造。
 - 只输出 JSON，不要 Markdown，不要解释。
 
@@ -2548,6 +2855,7 @@ mod tests {
                 before: Some("只有水声异常".to_string()),
                 after: Some("守闸人失踪".to_string()),
                 source_chapter: "第一卷 - 第一章".to_string(),
+                known_by: vec![],
                 evidence: "守闸人没有按时出现".to_string(),
                 confidence: 0.9,
                 validation_status: DeltaValidationStatus::Valid,
@@ -2561,6 +2869,7 @@ mod tests {
                 before: None,
                 after: Some("林照取得青铜符".to_string()),
                 source_chapter: "第一卷 - 第一章".to_string(),
+                known_by: vec![],
                 evidence: "青铜符落进林照掌心".to_string(),
                 confidence: 0.8,
                 validation_status: DeltaValidationStatus::Valid,
@@ -2620,6 +2929,7 @@ mod tests {
             before: None,
             after: None,
             source_chapter: "第一卷 - 第一章".to_string(),
+            known_by: vec![],
             evidence: "证据足够长".to_string(),
             confidence: 0.8,
             validation_status: DeltaValidationStatus::Valid,
@@ -2656,6 +2966,7 @@ mod tests {
             before: None,
             after: Some("留下守闸".to_string()),
             source_chapter: "第一卷 - 第一章".to_string(),
+            known_by: vec![],
             evidence: "小林说他会守到天亮".to_string(),
             confidence: 0.8,
             validation_status: DeltaValidationStatus::Valid,
@@ -2700,6 +3011,7 @@ mod tests {
             before: Some("林照抵达水闸后".to_string()),
             after: None,
             source_chapter: "第一卷 - 第一章".to_string(),
+            known_by: vec![],
             evidence: "水闸深处传来沉闷的响声".to_string(),
             confidence: 0.9,
             validation_status: DeltaValidationStatus::Valid,
@@ -2742,6 +3054,7 @@ mod tests {
             before: None,
             after: Some("城北水闸".to_string()),
             source_chapter: "第一卷 - 第一章".to_string(),
+            known_by: vec![],
             evidence: "林照站在城北水闸下".to_string(),
             confidence: 0.9,
             validation_status: DeltaValidationStatus::Valid,

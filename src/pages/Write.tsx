@@ -6,9 +6,9 @@ import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
 import { appAlert, appConfirm } from '../components/ui/AppDialog';
-import { aiReviewWriteQuality, appendProjectStyleSample, applyStateDelta, cancelAgentWrite, checkStateDeltaSync, checkWriteQuality, ensureProjectStyleSkill, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, type AgentRunEvent, type AiQualityReviewReport, type ChapterContextPreview, type QualityContext, type QualityReport, type QualityStatus, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
+import { aiReviewWriteQuality, appendProjectStyleSample, applyStateDelta, cancelAgentWrite, checkStateDeltaSync, checkWriteQuality, ensureProjectStyleSkill, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, saveChapter, type AgentRunEvent, type AiQualityReviewReport, type ChapterContextPreview, type QualityContext, type QualityReport, type QualityStatus, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
-import { buildQualityRevisionUserPrompt, buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION, type AiQualityReviewHistoryItem } from '../lib/writingPrompt';
+import { buildChapterConfirmation, buildQualityRevisionUserPrompt, buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION, type AiQualityReviewHistoryItem } from '../lib/writingPrompt';
 import { isMobilePlatform } from '../lib/platform';
 import { cn } from '../lib/utils';
 
@@ -401,6 +401,18 @@ const createAgentGenerationId = () => {
     return Array.from(randomBytes, byte => byte.toString(16).padStart(2, '0')).join('');
 };
 
+const contractFields = (preview: ChapterContextPreview) => {
+    const contract = preview.chapter_contract;
+    return {
+        targetWords: contract?.target_words ? String(contract.target_words) : '',
+        sceneFunction: contract?.scene_function || '',
+        emotionalTarget: contract?.emotional_target || '',
+        requiredBeats: splitRequiredBeatLines((contract?.required_beats || []).join('\n')).join('\n'),
+        forbiddenMoves: (contract?.forbidden_moves || []).join('\n'),
+        endingHook: contract?.ending_hook || '',
+    };
+};
+
 const splitConfigLines = (text: string) => text
     .split(/[\n,，]/)
     .map(term => term.trim())
@@ -486,6 +498,8 @@ export function Write() {
     const [autoSaveStatus, setAutoSaveStatus] = useState<string>('');
     const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const savedContentRef = useRef<string>(''); // 上次保存的内容快照
+    const chapterRevision = useRef(0);
+    const contentRevision = useRef(0);
     const editorRef = useRef<HTMLTextAreaElement | null>(null);
     const editorScrollFrameRef = useRef<number | null>(null);
     const shouldFollowGenerationRef = useRef(true);
@@ -620,6 +634,47 @@ export function Write() {
         return index > 0 ? index : undefined;
     }, [outline, selectedChapter]);
 
+    // The backend scopes reading by the position inside this volume. The
+    // whole-book index is only used in the prose prompt and chapter labels.
+    const chapterTarget = useMemo(() => {
+        const chapterIndex = getSelectedVolumeChapterIndex();
+        if (!selectedChapter || !chapterIndex) return null;
+        return {
+            volumeTitle: selectedChapter.volTitle,
+            volumeFolder: selectedChapter.volTitle.replace(/[\\/:*?"<>|]/g, '_'),
+            chapterTitle: selectedChapter.node.title,
+            chapterId: selectedChapter.chapId,
+            chapterFilename: chapterFilename(selectedChapter.node.title),
+            chapterIndex,
+            involvedCharacters: selectedChapter.node.characters_involved || [],
+        };
+    }, [getSelectedVolumeChapterIndex, selectedChapter]);
+
+    const requestChapterContext = useCallback(async () => {
+        if (!projectPath || !chapterTarget) return null;
+        const preview = await previewChapterContext(
+            projectPath,
+            chapterTarget.volumeTitle,
+            chapterTarget.volumeFolder,
+            chapterTarget.chapterTitle,
+            chapterTarget.chapterId,
+            chapterTarget.chapterFilename,
+            chapterTarget.chapterIndex,
+            chapterTarget.involvedCharacters,
+            llmLongContextEnabled,
+            normalizeMaxTokens(llmMaxTokens),
+            effectiveActiveSkillIds,
+        );
+        const current = preview?.current_chapter;
+        if (current?.volume_folder !== chapterTarget.volumeFolder ||
+            current.chapter_id !== chapterTarget.chapterId ||
+            current.chapter_filename !== chapterTarget.chapterFilename ||
+            current.chapter_index !== chapterTarget.chapterIndex) {
+            return null;
+        }
+        return preview;
+    }, [projectPath, chapterTarget, llmLongContextEnabled, llmMaxTokens, effectiveActiveSkillIds]);
+
     const getChapterGlobalIndex = useCallback((chapterId?: string) => {
         if (!chapterId) return undefined;
         let index = 1;
@@ -647,21 +702,21 @@ export function Write() {
         return typeof target === 'number' && Number.isFinite(target) && target > 0 ? target : undefined;
     }, [contextPreview, contractDraft.targetWords]);
 
-    const getQualityContext = useCallback((): QualityContext | undefined => {
+    const getQualityContext = useCallback((preview: ChapterContextPreview | null): QualityContext => {
         const aiFlavorTerms = splitConfigLines(qualityRuleConfig.aiFlavorTerms);
-        const bridge = contextPreview?.opening_bridge?.available
-            ? contextPreview.opening_bridge.previous_tail_excerpt
+        const bridge = preview?.opening_bridge?.available
+            ? preview.opening_bridge.previous_tail_excerpt
             : undefined;
         const draftBeats = splitRequiredBeatLines(contractDraft.requiredBeats);
-        const beats = (draftBeats.length > 0 ? draftBeats : (contextPreview?.chapter_contract?.required_beats || []))
+        const beats = (contextPreview ? draftBeats : (preview?.chapter_contract?.required_beats || []))
             .map(beat => String(beat).trim())
             .filter(Boolean);
         return {
             opening_bridge_excerpt: bridge,
             required_beats: beats.length > 0 ? beats : undefined,
-            character_states: contextPreview?.characters,
-            plot_threads: contextPreview?.active_plot_threads,
-            timelines: contextPreview?.timelines,
+            character_states: preview?.characters,
+            plot_threads: [...(preview?.closed_plot_threads || []), ...(preview?.active_plot_threads || [])],
+            timelines: preview?.timelines,
             rule_config: {
                 ai_flavor_check_enabled: qualityRuleConfig.aiFlavorCheckEnabled,
                 ai_flavor_terms: aiFlavorTerms,
@@ -707,15 +762,7 @@ export function Write() {
     }), [contextPreview, getSelectedChapterIndex, qualityReport, selectedChapter]);
 
     const resetContractDraftFromPreview = useCallback((preview: ChapterContextPreview) => {
-        const contract = preview.chapter_contract;
-        setContractDraft({
-            targetWords: contract?.target_words ? String(contract.target_words) : '',
-            sceneFunction: contract?.scene_function || '',
-            emotionalTarget: contract?.emotional_target || '',
-            requiredBeats: splitRequiredBeatLines((contract?.required_beats || []).join('\n')).join('\n'),
-            forbiddenMoves: (contract?.forbidden_moves || []).join('\n'),
-            endingHook: contract?.ending_hook || '',
-        });
+        setContractDraft(contractFields(preview));
         setIsContractConfirmed(false);
         setConfirmedContextSignature(null);
         setConfirmedContractAt(null);
@@ -723,6 +770,7 @@ export function Write() {
     }, []);
 
     const updateContractDraft = useCallback((patch: Partial<typeof contractDraft>) => {
+        chapterRevision.current += 1;
         setContractDraft(prev => ({ ...prev, ...patch }));
         setIsContractConfirmed(false);
         setConfirmedContextSignature(null);
@@ -754,17 +802,20 @@ export function Write() {
     }, [contextPreview, contractDraft, confirmedContractAt]);
 
     const buildContextConfirmationSignature = useCallback((preview: ChapterContextPreview | null = contextPreview) => {
-        if (!preview || !selectedChapter) return '';
+        if (!preview || !selectedChapter || !chapterTarget) return '';
         return JSON.stringify({
+            project: projectPath,
             chapter_id: selectedChapter.chapId,
             volume_id: selectedChapter.volId,
+            chapter_index: chapterTarget.chapterIndex,
             context_hash: preview.budget?.hash || '',
             context_version: preview.context_pack_version,
             prompt_version: WRITING_PROMPT_VERSION,
             long_context: llmLongContextEnabled,
+            max_output_tokens: normalizeMaxTokens(llmMaxTokens),
             active_skill_ids: activeSkillSignature,
         });
-    }, [activeSkillSignature, contextPreview, llmLongContextEnabled, selectedChapter]);
+    }, [activeSkillSignature, chapterTarget, contextPreview, llmLongContextEnabled, llmMaxTokens, projectPath, selectedChapter]);
 
     const isCurrentContractConfirmed = Boolean(
         isContractConfirmed
@@ -798,6 +849,7 @@ export function Write() {
         nextContent?: string
     ) => {
         if (!projectPath) return null;
+        const revision = contentRevision.current;
         setIsCheckingStateDeltaSync(true);
         try {
             const status = await checkStateDeltaSync(
@@ -806,7 +858,7 @@ export function Write() {
                 chapterTitle,
                 nextContent ?? content
             );
-            setStateDeltaSyncStatus(status);
+            if (revision === contentRevision.current) setStateDeltaSyncStatus(status);
             return status;
         } finally {
             setIsCheckingStateDeltaSync(false);
@@ -868,6 +920,7 @@ export function Write() {
 
     const handlePreviewStateDelta = useCallback(async () => {
         if (!projectPath || !selectedChapter || !content.trim()) return;
+        const revision = contentRevision.current;
         setIsPreviewingStateDelta(true);
         setStateDeltaError('');
         try {
@@ -884,7 +937,8 @@ export function Write() {
                 llmDebugEnabled,
                 normalizeMaxTokens(llmMaxTokens)
             );
-            if (!report) {
+            if (revision !== contentRevision.current) return;
+            if (!report || report.chapter_ref !== selectedChapter.volTitle + ' - ' + selectedChapter.node.title) {
                 setStateDeltaReport(null);
                 setSelectedStateDeltaIndices([]);
                 setStateDeltaApplyReport(null);
@@ -892,14 +946,7 @@ export function Write() {
                 return;
             }
             setStateDeltaReport(report);
-            setStateDeltaSyncStatus({
-                version: 1,
-                chapter_ref: report.chapter_ref,
-                status: 'none',
-                current_hash: report.content_hash || '',
-                applied_count: 0,
-                message: '已基于当前正文重新生成候选，确认写入后会记录同步版本。',
-            });
+            void refreshStateDeltaSync();
             setStateDeltaRollbackReport(null);
             setSelectedStateDeltaIndices(report.candidates
                 .map((candidate, index) => candidate.validation_status === 'blocked' ? -1 : index)
@@ -908,6 +955,7 @@ export function Write() {
             setRightPanelMode('memory');
             showToast(`已生成 ${report.candidates.length} 条候选状态变化`, 'success');
         } catch (error) {
+            if (revision !== contentRevision.current) return;
             setStateDeltaReport(null);
             setSelectedStateDeltaIndices([]);
             setStateDeltaApplyReport(null);
@@ -915,7 +963,7 @@ export function Write() {
         } finally {
             setIsPreviewingStateDelta(false);
         }
-    }, [content, fallbackEndpoint, fallbackModel, llmApiKey, llmDebugEnabled, llmMaxTokens, llmModel, llmProxyEnabled, llmProxyUrl, projectPath, selectedChapter]);
+    }, [content, fallbackEndpoint, fallbackModel, llmApiKey, llmDebugEnabled, llmMaxTokens, llmModel, llmProxyEnabled, llmProxyUrl, projectPath, refreshStateDeltaSync, selectedChapter]);
 
     const runQualityCheck = useCallback(async (options?: {
         content?: string;
@@ -926,17 +974,26 @@ export function Write() {
         notify?: boolean;
     }) => {
         if (!selectedChapter) return null;
+        const revision = contentRevision.current;
         setIsCheckingQuality(true);
         setQualityError('');
         try {
+            const preview = await requestChapterContext();
+            if (revision !== contentRevision.current) return null;
+            if (!preview) {
+                setQualityError('未能读取当前章节的历史资料，请检查章节定位后重试。');
+                setIsQualityStale(true);
+                return null;
+            }
             const report = await checkWriteQuality(
                 options?.content ?? content,
                 options?.rawContent,
-                getQualityTargetWords(),
+                getQualityTargetWords() ?? preview.chapter_contract?.target_words,
                 options?.expectStoryTags ?? false,
                 options?.finishReason,
-                getQualityContext()
+                getQualityContext(preview)
             );
+            if (revision !== contentRevision.current) return null;
             if (!report) {
                 setQualityError('质检报告生成失败');
                 return null;
@@ -966,15 +1023,16 @@ export function Write() {
             }
             return report;
         } catch (error) {
-            setQualityError(String(error));
+            if (revision === contentRevision.current) setQualityError(String(error));
             return null;
         } finally {
             setIsCheckingQuality(false);
         }
-    }, [aiQualityReport, content, getQualityContext, getQualityTargetWords, selectedChapter]);
+    }, [aiQualityReport, content, getQualityContext, getQualityTargetWords, requestChapterContext, selectedChapter]);
 
     const handleAiQualityReview = useCallback(async () => {
         if (!selectedChapter || !content.trim()) return;
+        const revision = contentRevision.current;
         if (!llmApiKey.trim()) {
             showToast('请先在设置页填写 API Key，再进行 AI 复检', 'warning');
             return;
@@ -990,6 +1048,12 @@ export function Write() {
         setIsAiReviewingQuality(true);
         setAiQualityError('');
         try {
+            const preview = await requestChapterContext();
+            if (revision !== contentRevision.current) return;
+            if (!preview) {
+                setAiQualityError('未能读取当前章节的历史资料，请检查章节定位后重试。');
+                return;
+            }
             const report = await aiReviewWriteQuality(
                 projectPath,
                 fallbackEndpoint,
@@ -997,12 +1061,13 @@ export function Write() {
                 llmModel || fallbackModel,
                 content,
                 latestLocalReport,
-                getQualityContext(),
+                getQualityContext(preview),
                 llmProxyEnabled,
                 llmProxyUrl,
                 llmDebugEnabled,
                 Math.min(normalizeMaxTokens(llmMaxTokens), 8192)
             );
+            if (revision !== contentRevision.current) return;
             if (!report) {
                 setAiQualityError('AI 复检失败，请查看模型调试日志或稍后重试');
                 return;
@@ -1033,15 +1098,16 @@ export function Write() {
                 report.status === 'pass' && !aiAdjustedRequiredBeats ? 'success' : 'warning',
             );
         } catch (error) {
-            setAiQualityError(String(error));
+            if (revision === contentRevision.current) setAiQualityError(String(error));
         } finally {
             setIsAiReviewingQuality(false);
-            setRightPanelMode('review');
+            if (revision === contentRevision.current) setRightPanelMode('review');
         }
-    }, [aiQualityHistoryStorageKey, content, fallbackEndpoint, fallbackModel, getQualityContext, isQualityStale, llmApiKey, llmDebugEnabled, llmMaxTokens, llmModel, llmProxyEnabled, llmProxyUrl, projectPath, qualityReport, runQualityCheck, selectedChapter]);
+    }, [aiQualityHistoryStorageKey, content, fallbackEndpoint, fallbackModel, getQualityContext, isQualityStale, llmApiKey, llmDebugEnabled, llmMaxTokens, llmModel, llmProxyEnabled, llmProxyUrl, projectPath, qualityReport, requestChapterContext, runQualityCheck, selectedChapter]);
 
     // 内容变更处理：标记 dirty + 重置自动保存计时器
     const handleContentChange = useCallback((newContent: string) => {
+        contentRevision.current += 1;
         setContent(newContent);
         if (newContent !== savedContentRef.current) {
             setIsDirty(true);
@@ -1085,12 +1151,19 @@ export function Write() {
             return;
         }
         const doAutoSave = async () => {
+            const revision = contentRevision.current;
             try {
                 const chap = selectedChapter.node;
                 const volTitle = selectedChapter.volTitle;
                 const filename = `${chap.title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
                 const volname = volTitle.replace(/[\\/:*?"<>|]/g, '_');
-                await invoke('save_chapter', { projectPath, volume: volname, filename, content });
+                const result = await saveChapter(projectPath, volname, filename, content);
+                if (revision !== contentRevision.current) return;
+                if (!result.success) {
+                    showToast(result.error || '自动保存失败，请手动保存。', 'error');
+                    setAutoSaveStatus('');
+                    return;
+                }
                 savedContentRef.current = content;
                 setIsDirty(false);
                 setAutoSaveStatus('saved');
@@ -1175,6 +1248,10 @@ export function Write() {
 
     // 选择章节并尝试从本地读取已有内容
     const handleSelectChapter = async (vol: OutlineNode, chap: OutlineNode) => {
+        if (isGenerating || isApplyingStateDelta || isRollingBackStateDelta || isSaving) {
+            showToast('当前章节仍在生成或保存，请等待完成后切换。', 'warning');
+            return;
+        }
         // 未保存变更提醒
         if (isDirty && selectedChapter) {
             const confirmed = await appConfirm({
@@ -1186,6 +1263,12 @@ export function Write() {
             });
             if (!confirmed) return;
         }
+        chapterRevision.current += 1;
+        const revision = ++contentRevision.current;
+        if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
+        setAutoSaveStatus('');
+        setContent('');
+        savedContentRef.current = '';
         setSelectedChapter({ volId: vol.id, chapId: chap.id, node: chap, volTitle: vol.title });
         setLocalKeyEvents(chap.key_events?.join('\n') || '');
         setLocalCustomReqs(chap.custom_requirements || '');
@@ -1226,10 +1309,7 @@ export function Write() {
         if (!projectPath) return;
 
         try {
-            // 这里我们以 node.id 作为物理文件名（后端需要去掉连字符或者统一约定，暂时使用 uuid 的前缀或是特定的命名，为了演示方便，假设物理存储名为 chap.id + .md）
-            // 更好的做法是章节按其标题或序号命名，目前假设调用 read_chapter
-            // volume 我们传 vol.title 作为卷目录，filename 传 chap.title + ".md"
-            const filename = `${chap.title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
+            const filename = chapterFilename(chap.title);
             const volname = vol.title.replace(/[\\/:*?"<>|]/g, '_');
 
             const res = await invoke<any>('read_chapter', {
@@ -1238,6 +1318,7 @@ export function Write() {
                 filename: filename
             });
 
+            if (revision !== contentRevision.current) return;
             if (res.success && res.data) {
                 setContent(res.data);
                 savedContentRef.current = res.data;
@@ -1248,6 +1329,7 @@ export function Write() {
                 setStateDeltaSyncStatus(null);
             }
         } catch (err) {
+            if (revision !== contentRevision.current) return;
             console.error('读取章节内容失败', err);
             setContent('');
             savedContentRef.current = '';
@@ -1270,6 +1352,7 @@ export function Write() {
 
     const handleSave = async () => {
         if (!projectPath || !selectedChapter) return;
+        const revision = contentRevision.current;
 
         // 手动保存时，清除自动保存计时器，避免重复保存
         if (autoSaveTimerRef.current) {
@@ -1303,12 +1386,13 @@ export function Write() {
             );
             const canUpdateMemory = latestCombinedStatus === 'pass';
 
-            await invoke('save_chapter', {
-                projectPath,
-                volume: volname,
-                filename: filename,
-                content
-            });
+            if (revision !== contentRevision.current) return;
+            const result = await saveChapter(projectPath, volname, filename, content);
+            if (revision !== contentRevision.current) return;
+            if (!result.success) {
+                showToast(result.error || '章节保存失败，请重试。', 'error');
+                return;
+            }
 
             savedContentRef.current = content;
             setIsDirty(false);
@@ -1366,6 +1450,11 @@ export function Write() {
 
     const handleApplyStateDelta = useCallback(async () => {
         if (!projectPath || !stateDeltaReport) return;
+        const revision = contentRevision.current;
+        if (savedContentRef.current !== content) {
+            showToast('请先保存当前正文，再确认写入长期记忆。', 'warning');
+            return;
+        }
         if (selectedStateDeltaIndices.length === 0) {
             showToast('请先选择要写入的状态变化候选', 'warning');
             return;
@@ -1374,6 +1463,7 @@ export function Write() {
         setStateDeltaError('');
         try {
             const report = await applyStateDelta(projectPath, stateDeltaReport, selectedStateDeltaIndices);
+            if (revision !== contentRevision.current) return;
             if (!report) {
                 setStateDeltaError('状态变化写入失败');
                 showToast('状态变化写入失败', 'error');
@@ -1382,30 +1472,23 @@ export function Write() {
             setStateDeltaApplyReport(report);
             setStateDeltaRollbackReport(null);
             setSelectedStateDeltaIndices([]);
-            if (report.content_hash) {
-                setStateDeltaSyncStatus({
-                    version: 1,
-                    chapter_ref: report.chapter_ref,
-                    status: 'synced',
-                    current_hash: report.content_hash,
-                    recorded_hash: report.content_hash,
-                    applied_count: report.applied_count,
-                    message: '正文与已写入状态一致。',
-                });
-            } else {
-                void refreshStateDeltaSync();
-            }
+            // The sync record carries the cumulative count for this revision.
+            // The current batch may only contain already confirmed changes.
+            await refreshStateDeltaSync();
+            if (revision !== contentRevision.current) return;
             if (report.applied_count > 0) {
                 showToast(`已写入 ${report.applied_count} 条状态变化，新增 ${report.created_count}，更新 ${report.updated_count}`, 'success');
+            } else if (report.skipped.filter(item => item.action === 'already_applied').length === report.requested_count) {
+                showToast('所选变化已确认，本次已跳过重复项。', 'success');
             } else {
                 showToast('没有可写入的状态变化，请检查候选校验结果', 'warning');
             }
         } catch (error) {
-            setStateDeltaError(String(error));
+            if (revision === contentRevision.current) setStateDeltaError(String(error));
         } finally {
             setIsApplyingStateDelta(false);
         }
-    }, [projectPath, refreshStateDeltaSync, selectedStateDeltaIndices, stateDeltaReport]);
+    }, [content, projectPath, refreshStateDeltaSync, selectedStateDeltaIndices, stateDeltaReport]);
 
     const handleRollbackStateDelta = useCallback(async () => {
         if (!projectPath || !selectedChapter) return;
@@ -1472,39 +1555,31 @@ export function Write() {
     const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
 
     const handlePreviewContext = useCallback(async () => {
-        if (!projectPath || !selectedChapter) return;
-        const chapIndex = getSelectedVolumeChapterIndex();
+        if (!projectPath || !selectedChapter) return false;
+        const revision = chapterRevision.current;
         setIsLoadingContextPreview(true);
         setContextPreviewError('');
         try {
-            const preview = await previewChapterContext(
-                projectPath,
-                selectedChapter.volTitle,
-                selectedChapter.volTitle.replace(/[\\/:*?"<>|]/g, '_'),
-                selectedChapter.node.title,
-                selectedChapter.chapId,
-                chapterFilename(selectedChapter.node.title),
-                chapIndex,
-                selectedChapter.node.characters_involved || [],
-                llmLongContextEnabled,
-                normalizeMaxTokens(llmMaxTokens),
-                effectiveActiveSkillIds
-            );
+            const preview = await requestChapterContext();
+            if (revision !== chapterRevision.current) return false;
             if (!preview) {
                 setContextPreview(null);
                 setContextPreviewError('上下文预览生成失败');
-                return;
+                return false;
             }
             setContextPreview(preview);
             resetContractDraftFromPreview(preview);
             setRightPanelMode('review');
+            return true;
         } catch (error) {
+            if (revision !== chapterRevision.current) return false;
             setContextPreview(null);
             setContextPreviewError(String(error));
+            return false;
         } finally {
             setIsLoadingContextPreview(false);
         }
-    }, [effectiveActiveSkillIds, projectPath, selectedChapter, getSelectedVolumeChapterIndex, llmLongContextEnabled, llmMaxTokens, resetContractDraftFromPreview]);
+    }, [projectPath, selectedChapter, requestChapterContext, resetContractDraftFromPreview]);
 
     const handleGenerateArcSummary = async () => {
         if (!selectedChapter || !projectPath) return;
@@ -1580,8 +1655,9 @@ export function Write() {
 
         if (!contextPreview) {
             setRightPanelMode('review');
-            await handlePreviewContext();
-            showToast('已生成上下文预览，请确认本章契约后再开始生成', 'warning');
+            if (await handlePreviewContext()) {
+                showToast('已生成上下文预览，请确认本章契约后再开始生成', 'warning');
+            }
             return null;
         }
 
@@ -1591,26 +1667,59 @@ export function Write() {
             return null;
         }
 
-        if (contextPreviewStale) {
-            setRightPanelMode('review');
-            showToast('上下文预览已标记为过期，请刷新并重新确认契约后再生成', 'warning');
-            return null;
+        const chapter = chapterRevision.current;
+        const revision = contentRevision.current;
+        setIsLoadingContextPreview(true);
+        try {
+            const latest = await requestChapterContext();
+            if (chapter !== chapterRevision.current || revision !== contentRevision.current) return null;
+            if (!latest?.budget?.hash) {
+                setContextPreviewError('无法核对前文，请刷新上下文预览后重试。');
+                setRightPanelMode('review');
+                return null;
+            }
+            setContextPreviewError('');
+            if (buildContextConfirmationSignature(latest) !== confirmedContextSignature) {
+                const prior = contractFields(contextPreview);
+                const refreshed = contractFields(latest);
+                // Refresh defaults, preserving changes made by the author.
+                for (const key of Object.keys(prior) as Array<keyof typeof prior>) {
+                    if (contractDraft[key] !== prior[key]) refreshed[key] = contractDraft[key];
+                }
+                setContextPreview(latest);
+                setContractDraft(refreshed);
+                setIsContractConfirmed(false);
+                setConfirmedContextSignature(null);
+                setConfirmedContractAt(null);
+                setContextPreviewStale(true);
+                setIsQualityStale(true);
+                setIsAiQualityStale(true);
+                setRightPanelMode('review');
+                showToast('前情或章节资料有变化，已更新预览，请复核并重新确认契约。', 'warning');
+                return null;
+            }
+            return latest;
+        } finally {
+            setIsLoadingContextPreview(false);
         }
-
-        return true;
     };
 
     const runChapterAgentGeneration = async (options: {
         prompt: string;
         systemPrompt: string;
-        confirmedContextPack: ChapterContextPreview | null;
-        involvedChars: string[];
-        volumeChapIndex: number;
+        confirmedContextPack: ReturnType<typeof buildChapterConfirmation>;
         clearEditorBeforeStart: boolean;
         mode: 'write' | 'quality-repair';
     }) => {
-        if (!selectedChapter || !projectPath) return;
+        if (!selectedChapter || !projectPath || !chapterTarget) return;
 
+        contentRevision.current += 1;
+        setStateDeltaReport(null);
+        setStateDeltaApplyReport(null);
+        setStateDeltaRollbackReport(null);
+        setStateDeltaSyncStatus(null);
+        setSelectedStateDeltaIndices([]);
+        setIsGenerating(true);
         shouldFollowGenerationRef.current = true;
         setGenerationMode(options.mode);
         if (options.clearEditorBeforeStart) {
@@ -1631,7 +1740,6 @@ export function Write() {
         await updateChapterStatus(selectedChapter.node, 'in_progress');
         const generationId = createAgentGenerationId();
         activeGenerationIdRef.current = generationId;
-        setIsGenerating(true);
         setIsCancellingGeneration(false);
         setIsAgentRunStarted(false);
 
@@ -1718,11 +1826,18 @@ export function Write() {
                 }
                 if (runEvent.event_type === 'done') {
                     const status = typeof runEvent.payload === 'object' ? runEvent.payload.status : 'completed';
+                    const metrics = typeof runEvent.payload === 'object' ? runEvent.payload.metrics : undefined;
+                    if (metrics) {
+                        const elapsed = (metrics.elapsed_ms / 1000).toFixed(1);
+                        const tokens = metrics.total_tokens?.toLocaleString() ?? '未完整上报';
+                        const calls = metrics.tool_results;
+                        setAgentActions(prev => [...prev,
+                            `本次生成用时 ${elapsed} 秒，工具成功 ${calls.filter(Boolean).length}/${calls.length}，Token 用量 ${tokens}`]);
+                    }
                     if (status === 'cancelled') setQualityError('生成已取消');
                     activeGenerationIdRef.current = null;
                     setIsAgentRunStarted(false);
                     setIsCancellingGeneration(false);
-                    setIsGenerating(false);
                     cleanupListeners();
                 }
             });
@@ -1739,14 +1854,8 @@ export function Write() {
                 proxyUrl: llmProxyUrl,
                 llmDebugEnabled,
                 llmLongContextEnabled,
-                volumeTitle: selectedChapter.volTitle,
-                volumeFolder: selectedChapter.volTitle.replace(/[\\/:*?"<>|]/g, '_'),
-                chapterTitle: selectedChapter.node.title,
-                chapterId: selectedChapter.chapId,
-                chapterFilename: chapterFilename(selectedChapter.node.title),
-                chapterIndex: options.volumeChapIndex,
-                involvedCharacters: options.involvedChars,
-                confirmedContextPack: options.confirmedContextPack ? JSON.stringify(options.confirmedContextPack) : null,
+                ...chapterTarget,
+                confirmedContextPack: JSON.stringify(options.confirmedContextPack),
                 systemPrompt: options.systemPrompt,
                 userPrompt: options.prompt,
                 temperature: 0.8,
@@ -1791,17 +1900,16 @@ export function Write() {
     };
 
     const buildChapterPromptParts = () => {
-        if (!selectedChapter || !contextPreview) return null;
+        if (!selectedChapter || !contextPreview || !chapterTarget) return null;
         // 展示给模型使用全书连续章号；后端上下文定位仍使用卷内章号。
         const currentVol = outline.find(v => v.id === selectedChapter.volId);
         const chaptersInVol = currentVol?.children?.filter(c => c.level === 2) || [];
         const globalChapIndex = getSelectedChapterIndex() || 1;
-        const volumeChapIndex = getSelectedVolumeChapterIndex() || 1;
+        const volumeChapIndex = chapterTarget.chapterIndex;
         const totalChapsInVol = chaptersInVol.length;
         const totalChapsInBook = getTotalChaptersInBook();
-        const involvedChars = selectedChapter.node.characters_involved || [];
-        const confirmedContextPack = buildConfirmedContextPack();
-        const promptContextPack = confirmedContextPack || contextPreview;
+        const promptContextPack = buildConfirmedContextPack();
+        if (!promptContextPack) return null;
         const baseInput = {
             volumeTitle: selectedChapter.volTitle,
             chapterTitle: selectedChapter.node.title,
@@ -1811,16 +1919,14 @@ export function Write() {
             totalChaptersInVolume: totalChapsInVol,
             totalChaptersInBook: totalChapsInBook || undefined,
             keyEventsText: localKeyEvents,
-            involvedCharacters: involvedChars,
+            involvedCharacters: chapterTarget.involvedCharacters,
             customRequirements: localCustomReqs,
             contextPack: promptContextPack,
         };
         return {
             baseInput,
-            confirmedContextPack,
+            confirmedContextPack: buildChapterConfirmation(promptContextPack),
             promptContextPack,
-            involvedChars,
-            volumeChapIndex,
         };
     };
 
@@ -1843,8 +1949,6 @@ export function Write() {
             prompt,
             systemPrompt,
             confirmedContextPack: promptParts.confirmedContextPack,
-            involvedChars: promptParts.involvedChars,
-            volumeChapIndex: promptParts.volumeChapIndex,
             clearEditorBeforeStart: true,
             mode: 'write',
         });
@@ -1893,8 +1997,6 @@ export function Write() {
             prompt,
             systemPrompt,
             confirmedContextPack: promptParts.confirmedContextPack,
-            involvedChars: promptParts.involvedChars,
-            volumeChapIndex: promptParts.volumeChapIndex,
             clearEditorBeforeStart: false,
             mode: 'quality-repair',
         });
@@ -2083,7 +2185,7 @@ export function Write() {
                         </button>
                         <button
                             onClick={handleSave}
-                            disabled={isSaving || !selectedChapter}
+                            disabled={isSaving || isGenerating || !selectedChapter}
                             className="flex items-center px-3 sm:px-4 py-2 sm:py-1.5 bg-primary/10 text-primary hover:bg-primary/20 rounded-lg transition-colors font-medium text-sm disabled:opacity-50"
                         >
                             <Check className="w-4 h-4 mr-1.5" />
@@ -2123,6 +2225,7 @@ export function Write() {
                         <textarea
                             ref={editorRef}
                             value={content}
+                            readOnly={isGenerating}
                             onChange={(e) => handleContentChange(e.target.value)}
                             onScroll={handleEditorScroll}
                             onWheel={handleEditorWheel}
@@ -2531,7 +2634,7 @@ export function Write() {
                                             </button>
                                             <button
                                                 onClick={handleRepairFromQuality}
-                                                disabled={isGenerating || isCheckingQuality || !content.trim()}
+                                                disabled={isGenerating || isCheckingQuality || isLoadingContextPreview || !content.trim()}
                                                 className="flex items-center px-2 py-1 bg-amber-500/10 text-amber-600 dark:text-amber-400 rounded-md hover:bg-amber-500/20 transition-colors text-[11px] font-medium disabled:opacity-50"
                                                 title="携带当前正文、质检问题和确认上下文，让 AI 修复/补写本章"
                                             >
@@ -2767,7 +2870,7 @@ export function Write() {
                                         </h4>
                                         <button
                                             onClick={handlePreviewStateDelta}
-                                            disabled={isPreviewingStateDelta || !content.trim() || combinedQualityStatus !== 'pass'}
+                                            disabled={isPreviewingStateDelta || isQualityStale || !content.trim() || combinedQualityStatus !== 'pass'}
                                             className="flex items-center px-2 py-1 bg-indigo-500/10 text-indigo-400 rounded-md hover:bg-indigo-500/20 transition-colors text-[11px] font-medium disabled:opacity-50"
                                         >
                                             <RefreshCw className={`w-3 h-3 mr-1 ${isPreviewingStateDelta ? 'animate-spin' : ''}`} />
@@ -2775,7 +2878,7 @@ export function Write() {
                                         </button>
                                     </div>
                                     <p className="text-[11px] text-muted-foreground leading-relaxed">
-                                        只生成候选 delta，不写入知识库；后续需要人工确认后再入长期记忆。
+                                        请核对原文证据和知情角色，保存正文后勾选确认。重写后首次确认会替换本章旧记录，同一版本可分批补录。
                                     </p>
                                     {stateDeltaSyncStatus && (
                                         <div className={`rounded-lg border p-3 text-[11px] leading-relaxed ${stateDeltaSyncStatus.status === 'stale'
@@ -2799,7 +2902,7 @@ export function Write() {
                                                 <div className="mt-2 flex items-center gap-2">
                                                     <button
                                                         onClick={handlePreviewStateDelta}
-                                                        disabled={isPreviewingStateDelta || !content.trim() || combinedQualityStatus !== 'pass'}
+                                                        disabled={isPreviewingStateDelta || isQualityStale || !content.trim() || combinedQualityStatus !== 'pass'}
                                                         className="flex-1 flex items-center justify-center px-2 py-1.5 bg-indigo-500/10 text-indigo-500 rounded-md hover:bg-indigo-500/20 transition-colors disabled:opacity-50"
                                                     >
                                                         <RefreshCw className="w-3 h-3 mr-1" />
@@ -2833,7 +2936,7 @@ export function Write() {
                                             <div className="flex items-center gap-2">
                                                 <button
                                                     onClick={handleApplyStateDelta}
-                                                    disabled={isApplyingStateDelta || selectedStateDeltaIndices.length === 0}
+                                                    disabled={isApplyingStateDelta || isQualityStale || combinedQualityStatus !== 'pass' || selectedStateDeltaIndices.length === 0}
                                                     className="flex-1 flex items-center justify-center px-2 py-2 bg-indigo-500 text-white rounded-md hover:bg-indigo-600 transition-colors text-[11px] font-semibold disabled:opacity-50"
                                                 >
                                                     {isApplyingStateDelta ? <RefreshCw className="w-3 h-3 mr-1 animate-spin" /> : <Check className="w-3 h-3 mr-1" />}
@@ -2903,6 +3006,11 @@ export function Write() {
                                                         </div>
                                                         <div className="text-xs font-semibold text-foreground mt-1">{candidate.name}</div>
                                                         <p className="text-xs text-muted-foreground leading-relaxed mt-1">{candidate.summary}</p>
+                                                        <p className="mt-1 text-[11px] leading-relaxed text-foreground/80 break-words">
+                                                            {candidate.known_by?.length
+                                                                ? '明确知情角色为' + candidate.known_by.join('、')
+                                                                : '未标明知情角色，不推断在场人物知情。'}
+                                                        </p>
                                                         {candidate.evidence && (
                                                             <p className="text-[11px] text-foreground/70 leading-relaxed mt-2 border-l-2 border-indigo-500/30 pl-2">
                                                                 {candidate.evidence}
@@ -3096,7 +3204,7 @@ export function Write() {
                                 <button
                                     className="w-full flex items-center justify-center py-3 bg-primary text-primary-foreground rounded-xl shadow-md shadow-primary/20 hover:bg-primary/90 transition-all font-bold text-sm disabled:opacity-50"
                                     onClick={handleGenerate}
-                                    disabled={isGenerating || isCheckingQuality}
+                                    disabled={isGenerating || isCheckingQuality || isLoadingContextPreview || isSaving}
                                 >
                                     {isGenerating ? <RefreshCw className="w-4 h-4 mr-2 animate-spin" /> : <Sparkles className="w-4 h-4 mr-2" />}
                                     {isGenerating

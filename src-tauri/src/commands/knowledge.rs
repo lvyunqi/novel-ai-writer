@@ -24,16 +24,25 @@ pub async fn search_knowledge(
     query: String,
     category: Option<String>,
 ) -> Result<Vec<KnowledgeEntryData>, String> {
-    let entries = read_all_knowledge_entries(&project_path);
+    Ok(search_entries(
+        read_all_knowledge_entries(&project_path),
+        &query,
+        category.as_deref(),
+    ))
+}
+
+pub fn search_entries(
+    entries: Vec<KnowledgeEntryData>,
+    query: &str,
+    category: Option<&str>,
+) -> Vec<KnowledgeEntryData> {
     let q = query.to_lowercase();
 
     let mut results: Vec<(i32, KnowledgeEntryData)> = Vec::new();
 
     for entry in entries {
-        if let Some(ref cat) = category {
-            if &entry.category != cat {
-                continue;
-            }
+        if category.is_some_and(|cat| entry.category != cat) {
+            continue;
         }
 
         let name_lower = entry.name.to_lowercase();
@@ -49,7 +58,7 @@ pub async fn search_knowledge(
     }
 
     results.sort_by_key(|(p, _)| *p);
-    Ok(results.into_iter().map(|(_, e)| e).collect())
+    results.into_iter().map(|(_, e)| e).collect()
 }
 
 // =====================================================================
@@ -237,7 +246,12 @@ pub fn write_knowledge_entries(
                 let stem = path.file_stem().unwrap_or_default().to_string_lossy();
                 // 例如 characters.yaml → category = character (去掉结尾 s)
                 let cat = stem.trim_end_matches('s').to_string();
-                if !by_category.contains_key(&cat) {
+                // 同目录的人物快照等 YAML 使用独立结构，不属于知识条目分类。
+                if !by_category.contains_key(&cat)
+                    && std::fs::read_to_string(&path).ok().is_some_and(|text| {
+                        serde_yaml::from_str::<KnowledgeFileWrapper>(&text).is_ok()
+                    })
+                {
                     // 该类别已没有条目，写一个空列表
                     let wrapper = KnowledgeFileWrapper { entries: vec![] };
                     if let Ok(yaml_str) = serde_yaml::to_string(&wrapper) {
@@ -604,7 +618,7 @@ fn relationship_key_from_attrs(
     relationship_key_from_parts(&source, &target, &rel_type, attrs)
 }
 
-fn normalize_plot_thread_status(raw: &str) -> Option<&'static str> {
+pub(super) fn normalize_plot_thread_status(raw: &str) -> Option<&'static str> {
     match normalize_entity_key(raw).as_str() {
         "created" | "create" | "plant" | "planted" | "已埋设" | "埋设" | "新伏笔" => {
             Some("planted")
@@ -618,7 +632,8 @@ fn normalize_plot_thread_status(raw: &str) -> Option<&'static str> {
         "resolved" | "resolve" | "回收" | "已回收" | "解决" | "已解决" => {
             Some("resolved")
         }
-        "abandoned" | "abandon" | "废弃" | "已废弃" | "搁置" => Some("abandoned"),
+        "abandoned" | "abandon" | "invalidated" | "expired" | "失效" | "已失效" | "废弃"
+        | "已废弃" | "搁置" => Some("abandoned"),
         _ => None,
     }
 }
@@ -642,7 +657,7 @@ fn status_from_clue_type(raw: &str) -> Option<&'static str> {
         "advance" | "advanced" | "updated" => Some("active"),
         "reveal" | "revealed" | "twist" => Some("partially_resolved"),
         "resolve" | "resolved" => Some("resolved"),
-        "abandon" | "abandoned" => Some("abandoned"),
+        "abandon" | "abandoned" | "invalidated" | "expired" => Some("abandoned"),
         _ => None,
     }
 }
@@ -843,7 +858,7 @@ fn parse_chinese_number(text: &str) -> Option<i64> {
     }
 }
 
-fn chapter_order_from_ref(text: &str) -> Option<i64> {
+pub(super) fn chapter_order_from_ref(text: &str) -> Option<i64> {
     if let Some(chapter_end) = text.rfind('章') {
         let before_chapter = &text[..chapter_end];
         if let Some(chapter_start) = before_chapter.rfind('第') {

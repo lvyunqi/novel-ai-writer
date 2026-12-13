@@ -1,57 +1,82 @@
+use super::story_scope::StoryScope;
+use super::summaries::stable_summary_hash;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+
+mod vectors;
+use vectors::WordVectors;
 
 const MAX_CHUNK_CHARS: usize = 700;
 const CHUNK_OVERLAP_CHARS: usize = 100;
 const DEFAULT_RESULT_LIMIT: usize = 8;
 const MAX_RESULT_LIMIT: usize = 12;
-const MAX_CACHED_PROJECTS: usize = 2;
+const MAX_CACHED_PROJECTS: usize = if cfg!(mobile) { 1 } else { 2 };
 const MAX_RESULTS_PER_CHAPTER: usize = 2;
 
-static NOVEL_INDEX_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedNovelIndex>>> = OnceLock::new();
+// Only the LRU lookup holds the global lock. Refreshes of different books and
+// scoring of already captured snapshots can run concurrently.
+type ProjectIndex = Arc<Mutex<NovelIndex>>;
+static NOVEL_INDEX_CACHE: OnceLock<Mutex<VecDeque<(PathBuf, ProjectIndex)>>> = OnceLock::new();
 
-#[derive(Clone, Debug)]
-struct SearchDocument {
+#[derive(Default)]
+struct NovelIndex {
+    chapters: HashMap<PathBuf, Arc<IndexedChapter>>,
+    vectors: WordVectors,
+}
+
+struct IndexedChapter {
     volume: String,
     filename: String,
+    source_hash: String,
     title: String,
-    title_terms: Arc<HashSet<String>>,
-    is_first_chunk: bool,
+    title_terms: HashSet<String>,
+    documents: Vec<SearchDocument>,
+}
+
+// All sorted terms share one UTF-8 buffer per paragraph. A 700-character
+// paragraph emits at most 1,399 CJK terms (under 9 KiB), so u16 offsets
+// and frequencies are sufficient even for four-byte characters.
+struct SearchDocument {
     line_start: usize,
     line_end: usize,
     excerpt: String,
-    term_frequencies: HashMap<String, usize>,
+    terms: String,
+    postings: Vec<Posting>,
     term_count: usize,
+    embedding: Vec<f32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileFingerprint {
-    path: PathBuf,
-    length: u64,
-    modified: Option<SystemTime>,
+struct Posting {
+    start: u16,
+    end: u16,
+    frequency: u16,
 }
 
-#[derive(Clone, Debug)]
-struct CachedNovelIndex {
-    files: Vec<FileFingerprint>,
-    documents: Vec<SearchDocument>,
-    average_document_length: f64,
-    document_frequencies: HashMap<String, f64>,
+impl SearchDocument {
+    fn frequency(&self, term: &str) -> usize {
+        self.postings
+            .binary_search_by(|posting| {
+                self.terms[posting.start as usize..posting.end as usize].cmp(term)
+            })
+            .map(|index| self.postings[index].frequency as usize)
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Serialize)]
-struct NovelSearchHit {
-    volume: String,
-    filename: String,
-    title: String,
+struct NovelSearchHit<'a> {
+    volume: &'a str,
+    filename: &'a str,
+    title: &'a str,
+    source_hash: &'a str,
     line_start: usize,
     line_end: usize,
     score: f64,
-    excerpt: String,
+    channels: Vec<&'static str>,
+    excerpt: &'a str,
 }
 
 pub async fn search_novel_text(
@@ -59,126 +84,303 @@ pub async fn search_novel_text(
     query: String,
     requested_limit: Option<usize>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    search(project_path, query, requested_limit, None).await
+}
+
+pub async fn search_scoped(
+    project_path: String,
+    query: String,
+    requested_limit: Option<usize>,
+    scope: StoryScope,
+) -> Result<Vec<serde_json::Value>, String> {
+    search(project_path, query, requested_limit, Some(scope)).await
+}
+
+async fn search(
+    project_path: String,
+    query: String,
+    requested_limit: Option<usize>,
+    scope: Option<StoryScope>,
+) -> Result<Vec<serde_json::Value>, String> {
     tokio::task::spawn_blocking(move || {
-        search_novel_text_sync(&project_path, &query, requested_limit)
+        search_novel_text_sync(&project_path, &query, requested_limit, scope.as_ref())
     })
     .await
     .map_err(|error| format!("章节检索任务失败: {error}"))?
+}
+
+fn project_index(root: &Path) -> ProjectIndex {
+    let mut projects = NOVEL_INDEX_CACHE
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = projects
+        .iter()
+        .position(|(path, _)| path == root)
+        .and_then(|position| projects.remove(position))
+        .unwrap_or_else(|| (root.to_owned(), ProjectIndex::default()));
+    let index = entry.1.clone();
+    projects.push_front(entry);
+    projects.truncate(MAX_CACHED_PROJECTS);
+    index
+}
+
+impl NovelIndex {
+    fn refresh(
+        &mut self,
+        root: &Path,
+        scope: Option<&StoryScope>,
+    ) -> Result<Vec<Arc<IndexedChapter>>, String> {
+        let mut paths = Vec::new();
+        let directory = root.join("chapters");
+        collect_chapter_paths(&directory, &mut paths, 0)?;
+        paths.sort();
+        if self.vectors.refresh(root)? {
+            // A change of coordinate space invalidates all existing projections.
+            self.chapters.clear();
+        }
+        self.chapters
+            .retain(|path, _| paths.binary_search(path).is_ok());
+        let mut visible = Vec::new();
+        for path in paths {
+            let volume = path
+                .parent()
+                .and_then(Path::file_name)
+                .unwrap_or_default()
+                .to_string_lossy();
+            let filename = path.file_name().unwrap_or_default().to_string_lossy();
+            // Scoped chapters always live in a volume. A legacy root-level
+            // file cannot masquerade as a file in the volume named "chapters".
+            if scope.is_some_and(|scope| {
+                path.parent() == Some(directory.as_path()) || !scope.allows(&volume, &filename)
+            }) {
+                continue;
+            }
+            // File size and modification time can both survive a same-length
+            // overwrite on mobile filesystems. Hash before reusing postings.
+            let content = fs::read_to_string(&path)
+                .map_err(|error| format!("读取章节失败 {volume}/{filename}: {error}"))?;
+            let source_hash = stable_summary_hash(&content);
+            if let Some(chapter) = self
+                .chapters
+                .get(&path)
+                .filter(|ch| ch.source_hash == source_hash)
+            {
+                visible.push(chapter.clone());
+                continue;
+            }
+            let chapter = Arc::new(IndexedChapter::build(
+                volume.into_owned(),
+                filename.into_owned(),
+                source_hash,
+                &content,
+                &self.vectors,
+            ));
+            self.chapters.insert(path, chapter.clone());
+            visible.push(chapter);
+        }
+        Ok(visible)
+    }
+}
+
+impl IndexedChapter {
+    fn build(
+        volume: String,
+        filename: String,
+        source_hash: String,
+        content: &str,
+        vectors: &WordVectors,
+    ) -> Self {
+        let title = content
+            .lines()
+            .next()
+            .and_then(|line| line.trim_start().strip_prefix('#'))
+            .map(|line| line.trim_start_matches('#').trim().to_owned())
+            .filter(|line| !line.is_empty())
+            .unwrap_or_else(|| filename.trim_end_matches(".md").to_string());
+        let title_terms = tokenize(&title, TokenMode::Document).into_iter().collect();
+        let documents = chapter_chunks(content)
+            .into_iter()
+            .map(|(line_start, line_end, excerpt)| {
+                let mut terms = tokenize(&excerpt, TokenMode::Document);
+                let term_count = terms.len();
+                terms.sort_unstable();
+                let mut packed = String::new();
+                let mut postings = Vec::new();
+                for group in terms.chunk_by(|a, b| a == b) {
+                    let start = packed.len();
+                    packed.push_str(&group[0]);
+                    postings.push(Posting {
+                        start: start as u16,
+                        end: packed.len() as u16,
+                        frequency: group.len() as u16,
+                    });
+                }
+                let embedding = vectors.project(&excerpt);
+                SearchDocument {
+                    line_start,
+                    line_end,
+                    excerpt,
+                    terms: packed,
+                    postings,
+                    term_count,
+                    embedding,
+                }
+            })
+            .collect();
+        Self {
+            volume,
+            filename,
+            source_hash,
+            title,
+            title_terms,
+            documents,
+        }
+    }
 }
 
 fn search_novel_text_sync(
     project_path: &str,
     query: &str,
     requested_limit: Option<usize>,
+    scope: Option<&StoryScope>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let query_terms = tokenize(query);
-    if query_terms.is_empty() {
+    let query = query.trim().to_lowercase();
+    let mut terms = tokenize(&query, TokenMode::Query);
+    terms.sort_unstable();
+    terms.dedup();
+    if terms.is_empty() {
         return Ok(Vec::new());
     }
 
-    let mut chapter_paths = Vec::new();
-    collect_chapter_paths(
-        &Path::new(project_path).join("chapters"),
-        &mut chapter_paths,
-        0,
-    )?;
-    chapter_paths.sort();
+    let root = Path::new(project_path);
+    let project = project_index(root);
+    let (chapters, embedding) = {
+        let mut index = project
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let chapters = index.refresh(root, scope)?;
+        (chapters, index.vectors.project(&query))
+    };
+    // Compute document frequencies for query terms only, from the visible
+    // snapshot. Future chapters must not affect even the ranking of earlier ones.
+    let mut frequencies = vec![0usize; terms.len()];
+    let mut count = 0;
+    let mut total_length = 0;
+    for document in chapters.iter().flat_map(|chapter| &chapter.documents) {
+        count += 1;
+        total_length += document.term_count;
+        for (term, frequency) in terms.iter().zip(&mut frequencies) {
+            if document.frequency(term) > 0 {
+                *frequency += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let average_length = (total_length as f64 / count as f64).max(1.0);
+    let weighted_terms: Vec<_> = terms
+        .iter()
+        .zip(frequencies)
+        .map(|(term, frequency)| {
+            let idf = ((count as f64 + 1.0) / (frequency as f64 + 0.5)).ln();
+            (term.as_str(), idf)
+        })
+        .collect();
+
+    let entities = normalized_hints(scope.map(|scope| &scope.entities));
+    let events = normalized_hints(scope.map(|scope| &scope.events));
+    let phrase_query = query.chars().nth(1).is_some();
+    let mut scored = Vec::new();
+    for chapter in &chapters {
+        for (index, document) in chapter.documents.iter().enumerate() {
+            let mut score = bm25_score(document, &weighted_terms, average_length);
+            if index == 0 {
+                for term in &terms {
+                    if chapter.title_terms.contains(term) {
+                        score += 1.5;
+                    }
+                }
+                if chapter.title.to_lowercase().contains(&query) {
+                    score += 3.0;
+                }
+            }
+            let mut channels = Vec::new();
+            if score > 0.0 {
+                channels.push("bm25");
+            }
+            if let Some(similarity) = vectors::similarity(&embedding, &document.embedding) {
+                score += 4.0 * similarity;
+                channels.push("vector");
+            }
+            if score == 0.0 {
+                continue;
+            }
+            let text = document.excerpt.to_lowercase();
+            if phrase_query && text.contains(&query) {
+                score += 1.5;
+            }
+            // Entity and event references are tie-breakers for the requested
+            // evidence. A common protagonist alone cannot answer an unrelated query.
+            if entities.iter().any(|hint| text.contains(hint)) {
+                score += 2.0;
+                channels.push("entity");
+            }
+            if events.iter().any(|hint| text.contains(hint)) {
+                score += 3.0;
+                channels.push("event");
+            }
+            scored.push(NovelSearchHit {
+                volume: &chapter.volume,
+                filename: &chapter.filename,
+                title: &chapter.title,
+                source_hash: &chapter.source_hash,
+                line_start: document.line_start,
+                line_end: document.line_end,
+                score,
+                channels,
+                excerpt: &document.excerpt,
+            });
+        }
+    }
+
+    scored.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.volume.cmp(right.volume))
+            .then_with(|| left.filename.cmp(right.filename))
+            .then_with(|| left.line_start.cmp(&right.line_start))
+    });
 
     let result_limit = requested_limit
         .unwrap_or(DEFAULT_RESULT_LIMIT)
         .clamp(1, MAX_RESULT_LIMIT);
-    let project_root = PathBuf::from(project_path);
-    let fingerprints = chapter_paths
-        .iter()
-        .filter_map(|path| {
-            let metadata = fs::metadata(path).ok()?;
-            Some(FileFingerprint {
-                path: path.clone(),
-                length: metadata.len(),
-                modified: metadata.modified().ok(),
-            })
-        })
-        .collect::<Vec<_>>();
-    let cache = NOVEL_INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let needs_rebuild = cache
-        .get(&project_root)
-        .map_or(true, |index| index.files != fingerprints);
-    if needs_rebuild {
-        let index = build_novel_index(&chapter_paths, fingerprints);
-        if cache.len() >= MAX_CACHED_PROJECTS && !cache.contains_key(&project_root) {
-            cache.clear();
-        }
-        cache.insert(project_root.clone(), index);
-    }
-    let index = cache
-        .get(&project_root)
-        .expect("novel index is inserted before it is read");
-    let document_count = index.documents.len() as f64;
-    if document_count == 0.0 {
-        return Ok(Vec::new());
-    }
-    let unique_query_terms = query_terms.iter().cloned().collect::<HashSet<_>>();
-    let normalized_query = query.to_lowercase();
-
-    let mut scored = index
-        .documents
-        .iter()
-        .filter_map(|document| {
-            let score = bm25_score(
-                document,
-                &unique_query_terms,
-                document_count,
-                index.average_document_length,
-                &index.document_frequencies,
-                &normalized_query,
-            );
-            (score > 0.0).then_some((score, document))
-        })
-        .collect::<Vec<_>>();
-
-    scored.sort_by(|(left_score, left), (right_score, right)| {
-        right_score
-            .total_cmp(left_score)
-            .then_with(|| left.volume.cmp(&right.volume))
-            .then_with(|| left.filename.cmp(&right.filename))
-            .then_with(|| left.line_start.cmp(&right.line_start))
-    });
-
     let mut results = Vec::new();
-    let mut selected_ranges: HashMap<(String, String), Vec<(usize, usize)>> = HashMap::new();
-    for (score, document) in scored {
-        let chapter_key = (document.volume.clone(), document.filename.clone());
-        let ranges = selected_ranges.entry(chapter_key).or_default();
+    let mut selected_ranges: HashMap<(&str, &str), Vec<(usize, usize)>> = HashMap::new();
+    for hit in scored {
+        let ranges = selected_ranges
+            .entry((hit.volume, hit.filename))
+            .or_default();
         if ranges.len() >= MAX_RESULTS_PER_CHAPTER
             || ranges.iter().any(|(start, end)| {
-                let overlap_start = (*start).max(document.line_start);
-                let overlap_end = (*end).min(document.line_end);
+                let overlap_start = (*start).max(hit.line_start);
+                let overlap_end = (*end).min(hit.line_end);
                 if overlap_start > overlap_end {
                     return false;
                 }
                 let overlap = overlap_end - overlap_start + 1;
-                let shorter_range =
-                    (end - start + 1).min(document.line_end - document.line_start + 1);
+                let shorter_range = (end - start + 1).min(hit.line_end - hit.line_start + 1);
                 overlap * 2 >= shorter_range
             })
         {
             continue;
         }
-        ranges.push((document.line_start, document.line_end));
+        ranges.push((hit.line_start, hit.line_end));
         results.push(
-            serde_json::to_value(NovelSearchHit {
-                volume: document.volume.clone(),
-                filename: document.filename.clone(),
-                title: document.title.clone(),
-                line_start: document.line_start,
-                line_end: document.line_end,
-                score,
-                excerpt: document.excerpt.clone(),
-            })
-            .map_err(|error| format!("序列化章节检索结果失败: {error}"))?,
+            serde_json::to_value(hit)
+                .map_err(|error| format!("序列化章节检索结果失败: {error}"))?,
         );
         if results.len() >= result_limit {
             break;
@@ -187,73 +389,25 @@ fn search_novel_text_sync(
     Ok(results)
 }
 
-fn build_novel_index(chapter_paths: &[PathBuf], files: Vec<FileFingerprint>) -> CachedNovelIndex {
-    let mut documents = Vec::new();
-    for chapter_path in chapter_paths {
-        let Ok(content) = fs::read_to_string(chapter_path) else {
-            continue;
-        };
-        let volume = chapter_path
-            .parent()
-            .and_then(Path::file_name)
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let filename = chapter_path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let title = content
-            .lines()
-            .next()
-            .map(|line| line.trim_start_matches('#').trim().to_string())
-            .filter(|line| !line.is_empty())
-            .unwrap_or_else(|| filename.trim_end_matches(".md").to_string());
-        let title_terms = Arc::new(tokenize(&title).into_iter().collect::<HashSet<_>>());
+fn normalized_hints(hints: Option<&Vec<String>>) -> Vec<String> {
+    hints
+        .into_iter()
+        .flatten()
+        .map(|hint| hint.trim())
+        .filter(|hint| !hint.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
 
-        for (chunk_index, (line_start, line_end, excerpt)) in
-            chapter_chunks(&content).into_iter().enumerate()
-        {
-            let terms = tokenize(&excerpt);
-            let mut term_frequencies = HashMap::new();
-            for term in &terms {
-                *term_frequencies.entry(term.clone()).or_insert(0) += 1;
-            }
-            documents.push(SearchDocument {
-                volume: volume.clone(),
-                filename: filename.clone(),
-                title: title.clone(),
-                title_terms: title_terms.clone(),
-                is_first_chunk: chunk_index == 0,
-                line_start,
-                line_end,
-                excerpt,
-                term_frequencies,
-                term_count: terms.len(),
-            });
-        }
-    }
-
-    let document_count = documents.len() as f64;
-    let average_document_length = documents
+fn bm25_score(document: &SearchDocument, terms: &[(&str, f64)], average_length: f64) -> f64 {
+    let normalization = 1.2 * (0.25 + 0.75 * document.term_count as f64 / average_length);
+    terms
         .iter()
-        .map(|document| document.term_count)
-        .sum::<usize>() as f64
-        / document_count.max(1.0);
-    let mut document_frequencies = HashMap::new();
-    for document in &documents {
-        for term in document.term_frequencies.keys() {
-            *document_frequencies.entry(term.clone()).or_insert(0.0) += 1.0;
-        }
-    }
-
-    CachedNovelIndex {
-        files,
-        documents,
-        average_document_length,
-        document_frequencies,
-    }
+        .map(|(term, idf)| {
+            let frequency = document.frequency(term) as f64;
+            idf * frequency * 2.2 / (frequency + normalization)
+        })
+        .sum()
 }
 
 fn collect_chapter_paths(
@@ -261,7 +415,10 @@ fn collect_chapter_paths(
     results: &mut Vec<PathBuf>,
     depth: usize,
 ) -> Result<(), String> {
-    if !directory.exists() {
+    if !directory
+        .try_exists()
+        .map_err(|error| format!("访问章节目录失败 {}: {error}", directory.display()))?
+    {
         return Ok(());
     }
 
@@ -368,48 +525,12 @@ fn chapter_chunks(content: &str) -> Vec<(usize, usize, String)> {
     chunks
 }
 
-fn bm25_score(
-    document: &SearchDocument,
-    query_terms: &HashSet<String>,
-    document_count: f64,
-    average_document_length: f64,
-    document_frequencies: &HashMap<String, f64>,
-    normalized_query: &str,
-) -> f64 {
-    let length = document.term_count as f64;
-    let length_normalization =
-        1.2 * (1.0 - 0.75 + 0.75 * length / average_document_length.max(1.0));
-    let mut score = 0.0;
-
-    for term in query_terms {
-        if document.is_first_chunk && document.title_terms.contains(term) {
-            score += 1.5;
-        }
-        let Some(&frequency) = document.term_frequencies.get(term) else {
-            continue;
-        };
-        let document_frequency = document_frequencies.get(term).copied().unwrap_or(0.0);
-        let inverse_frequency =
-            ((document_count - document_frequency + 0.5) / (document_frequency + 0.5) + 1.0).ln();
-        score +=
-            inverse_frequency * frequency as f64 * 2.2 / (frequency as f64 + length_normalization);
-    }
-
-    let normalized_title = document.title.to_lowercase();
-    let normalized_excerpt = document.excerpt.to_lowercase();
-    if document.is_first_chunk
-        && !normalized_query.is_empty()
-        && normalized_title.contains(normalized_query)
-    {
-        score += 3.0;
-    }
-    if normalized_query.chars().count() >= 2 && normalized_excerpt.contains(normalized_query) {
-        score += 1.5;
-    }
-    score
+enum TokenMode {
+    Document,
+    Query,
 }
 
-fn tokenize(text: &str) -> Vec<String> {
+fn tokenize(text: &str, mode: TokenMode) -> Vec<String> {
     let mut terms = Vec::new();
     let mut ascii_word = String::new();
     let mut cjk_run = Vec::new();
@@ -421,7 +542,11 @@ fn tokenize(text: &str) -> Vec<String> {
         }
     };
     let flush_cjk = |terms: &mut Vec<String>, current: &mut Vec<char>| {
-        terms.extend(current.iter().map(char::to_string));
+        // Index individual characters for explicit single-character searches,
+        // but never match a multi-character query on a shared surname alone.
+        if matches!(mode, TokenMode::Document) || current.len() == 1 {
+            terms.extend(current.iter().map(char::to_string));
+        }
         terms.extend(
             current
                 .windows(2)
@@ -463,15 +588,149 @@ fn is_cjk(character: char) -> bool {
 mod tests {
     use super::*;
 
+    struct TestBook {
+        root: PathBuf,
+        volume: PathBuf,
+    }
+
+    impl TestBook {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("novel-index-{}", uuid::Uuid::new_v4()));
+            let volume = root.join("chapters").join("卷一");
+            fs::create_dir_all(&volume).unwrap();
+            Self { root, volume }
+        }
+
+        fn path(&self) -> String {
+            self.root.to_str().unwrap().to_owned()
+        }
+
+        fn write(&self, chapter: &str, text: &str) {
+            fs::write(self.volume.join(chapter), format!("# 篇章\n\n{text}\n")).unwrap();
+        }
+    }
+
+    impl Drop for TestBook {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn refresh_reuses_unmodified_chapters_and_detects_same_length_edits_and_deletion() {
+        let book = TestBook::new();
+        book.write("001.md", "海泪");
+        book.write("002.md", "雪夜");
+        let mut index = NovelIndex::default();
+        let initial = index.refresh(&book.root, None).unwrap();
+        book.write("001.md", "鲛珠");
+        book.write("003.md", "烛火");
+        let changed = index.refresh(&book.root, None).unwrap();
+        assert_eq!(changed.len(), 3);
+        assert!(!Arc::ptr_eq(&initial[0], &changed[0]));
+        assert!(Arc::ptr_eq(&initial[1], &changed[1]));
+        assert_eq!(initial[0].documents[0].excerpt, "海泪");
+        assert_eq!(changed[0].documents[0].excerpt, "鲛珠");
+        fs::remove_file(book.volume.join("002.md")).unwrap();
+        assert_eq!(index.refresh(&book.root, None).unwrap().len(), 2);
+        assert_eq!(index.chapters.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn scoped_ranking_uses_only_prior_chapters_even_after_global_search() {
+        use super::super::agent_context::ChapterContextRequest;
+        use super::super::story_scope::writing_scope;
+
+        let book = TestBook::new();
+        book.write("001.md", "顾安拿着玉佩赶路。");
+        book.write("002.md", "沈青拿着玉佩祭祖。");
+        book.write("003.md", "沈青拿着玉佩赶路。");
+        book.write("004.md", "沈青玉佩玉佩祭祖，凶手现身。");
+        let request = ChapterContextRequest {
+            volume_folder: Some("卷一".into()),
+            chapter_filename: Some("003.md".into()),
+            chapter_index: Some(3),
+            involved_characters: vec!["沈青".into()],
+            ..Default::default()
+        };
+        let mut scope = writing_scope(&book.path(), &request);
+        scope.events = vec!["祭祖".into()];
+        let full = search_novel_text(book.path(), "玉佩".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(full.len(), 4);
+        let scoped = search_scoped(book.path(), "玉佩".into(), None, scope.clone())
+            .await
+            .unwrap();
+        assert_eq!(scoped.len(), 2);
+        assert_eq!(scoped[0]["filename"], "002.md");
+        assert_eq!(
+            scoped[0]["channels"],
+            serde_json::json!(["bm25", "entity", "event"])
+        );
+        assert_eq!(
+            scoped[0]["source_hash"],
+            stable_summary_hash("# 篇章\n\n沈青拿着玉佩祭祖。\n")
+        );
+        fs::write(book.volume.join("004.md"), [0xff]).unwrap();
+        let after = search_scoped(book.path(), "玉佩".into(), None, scope)
+            .await
+            .unwrap();
+        assert_eq!(scoped, after);
+        let error = search_novel_text(book.path(), "玉佩".into(), None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("004.md"));
+    }
+
+    #[tokio::test]
+    async fn optional_word_vectors_find_synonyms_and_refresh_cached_projections() {
+        let book = TestBook::new();
+        book.write("001.md", "鲛珠");
+        book.write("002.md", "雪夜");
+        let search = || search_novel_text(book.path(), "海泪".into(), None);
+        assert!(search().await.unwrap().is_empty());
+        let config = book.root.join("config");
+        fs::create_dir_all(&config).unwrap();
+        let path = config.join("search_vectors.json");
+        fs::write(&path, r#"{"鲛珠":[1,0],"雪夜":[0,1],"海泪":[2,0]}"#).unwrap();
+        let results = search().await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["filename"], "001.md");
+        assert_eq!(results[0]["channels"], serde_json::json!(["vector"]));
+        fs::write(&path, r#"{"鲛珠":[0,1],"雪夜":[1,0],"海泪":[2,0]}"#).unwrap();
+        assert_eq!(search().await.unwrap()[0]["filename"], "002.md");
+        fs::write(&path, r#"{"鲛珠":[1,0],"海泪":[1]}"#).unwrap();
+        assert!(search().await.unwrap_err().contains("search_vectors.json"));
+        fs::remove_file(path).unwrap();
+        assert!(search().await.unwrap().is_empty());
+    }
+
     #[test]
     fn tokenizer_matches_chinese_bigrams_and_english_words() {
-        let terms = tokenize("林默找到星核，Nova waits");
+        let terms = tokenize("林默找到星核，Nova waits", TokenMode::Query);
 
         assert!(terms.contains(&"林默".to_string()));
         assert!(terms.contains(&"找到".to_string()));
         assert!(terms.contains(&"星核".to_string()));
         assert!(terms.contains(&"nova".to_string()));
         assert!(terms.contains(&"waits".to_string()));
+    }
+
+    #[tokio::test]
+    async fn chinese_name_does_not_match_a_shared_surname_without_an_explicit_single_char_query() {
+        let book = TestBook::new();
+        book.write("001.md", "沈青前往灯塔。");
+        book.write("002.md", "沈清回到码头。");
+        let name = search_novel_text(book.path(), "沈青".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(name.len(), 1);
+        assert_eq!(name[0]["filename"], "001.md");
+        let surname = search_novel_text(book.path(), "沈".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(surname.len(), 2);
     }
 
     #[test]

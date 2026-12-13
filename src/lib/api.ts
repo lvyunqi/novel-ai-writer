@@ -4,7 +4,17 @@ export interface AgentRunEvent {
     generation_id: string;
     sequence: number;
     event_type: 'started' | 'action' | 'token' | 'reasoning' | 'done';
-    payload: string | { status: string; error?: string };
+    payload: string | {
+        status: string;
+        error?: string;
+        metrics?: {
+            elapsed_ms: number;
+            total_tokens: number | null;
+            tool_names: string[];
+            tool_results: boolean[];
+            search_status: 'found' | 'empty' | 'invalid_query' | 'failed' | null;
+        };
+    };
 }
 
 export async function cancelAgentWrite(generationId: string): Promise<boolean> {
@@ -294,8 +304,18 @@ export interface ChapterContextPreview {
     };
     previous_chapters?: Array<Record<string, unknown>>;
     characters?: Array<Record<string, unknown>>;
+    character_knowledge?: Record<string, Array<{
+        fact: string;
+        source_ref: string;
+        evidence?: string | null;
+        volume?: string | null;
+        filename?: string | null;
+        line_start?: number | null;
+        line_end?: number | null;
+    }>>;
     relationships?: Array<Record<string, unknown>>;
     active_plot_threads?: Array<Record<string, unknown>>;
+    closed_plot_threads?: Array<Record<string, unknown>>;
     timelines?: Array<Record<string, unknown>>;
 }
 
@@ -402,6 +422,7 @@ export interface StateDeltaCandidate {
     before?: string;
     after?: string;
     source_chapter: string;
+    known_by?: string[];
     evidence: string;
     confidence: number;
     validation_status: 'valid' | 'warning' | 'blocked';

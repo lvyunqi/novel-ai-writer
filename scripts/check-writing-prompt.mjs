@@ -1,5 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import assert from 'node:assert/strict';
+import ts from 'typescript';
 
 const root = process.cwd();
 const promptTemplate = readFileSync(resolve(root, 'src/lib/writingPrompt.ts'), 'utf8');
@@ -12,6 +14,9 @@ const requiredSnippets = [
   'opening_bridge',
   'forbidden_moves',
   'context_gaps',
+  'closed_plot_threads',
+  'get_character_knowledge',
+  'search_novel_text',
   '正文不得输出分析、提纲、读者说明、工具痕迹',
   '本章执行指令',
   '<story> 标签内只能写小说正文',
@@ -39,4 +44,47 @@ if (inlineMarkers.length > 0) {
   process.exit(1);
 }
 
+// Execute the same pure prompt functions used by the editor on Node 20.
+const { outputText } = ts.transpileModule(promptTemplate, {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 },
+});
+const prompt = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
+const hidden = 'FUTURE_CHAPTER_SENTINEL';
+const preview = {
+  context_pack_version: 2,
+  current_chapter: { chapter_id: 'c12', chapter_index: 2, outline: hidden },
+  chapter_contract: {
+    required_beats: ['核实账本'],
+    target_words: 2300,
+    outline_status: { next_chapter: hidden },
+  },
+  budget: { hash: 'preview-hash', unexpected: hidden },
+  legacy: { previous_chapters: [hidden] },
+  source_refs: { chapters: [hidden] },
+  outline_focus: { future: hidden },
+  character_knowledge: { 沈清: [{ fact: hidden }] },
+};
+const confirmation = prompt.buildChapterConfirmation(preview);
+assert.equal(confirmation.current_chapter.chapter_index, 2);
+assert.equal(confirmation.chapter_contract.target_words, 2300);
+assert.deepEqual(confirmation.chapter_contract.required_beats, ['核实账本']);
+assert.equal(confirmation.budget.hash, 'preview-hash');
+assert.ok(!JSON.stringify(confirmation).includes(hidden));
+const input = {
+  contextPack: preview, volumeTitle: '第二卷', chapterTitle: '暗流',
+  volumeChapterIndex: 2, chapterIndex: 12, totalChaptersInVolume: 8,
+  chapterSummary: '核实账本', keyEventsText: '', involvedCharacters: ['沈清'],
+  customRequirements: '', currentDraft: '旧稿', qualityIssues: [], qualityMetrics: {},
+  qualityStatus: 'warning', activeSkillIds: [], availableSkills: [],
+};
+const system = prompt.buildWritingSystemPrompt(input);
+assert.ok(!system.includes(hidden));
+assert.match(system, /get_character_knowledge/);
+for (const build of [prompt.buildWritingUserPrompt, prompt.buildQualityRevisionUserPrompt]) {
+  const text = build(input);
+  assert.ok(!text.includes(hidden));
+  assert.match(text, /character_knowledge/);
+  assert.match(text, /closed_plot_threads/);
+  assert.match(text, /全书第12章.*第二卷.*第2章/);
+}
 console.log('writing prompt contract check passed');

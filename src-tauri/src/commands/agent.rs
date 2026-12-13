@@ -4,9 +4,7 @@ use std::sync::{Mutex, OnceLock};
 use tauri::Emitter;
 use uuid::Uuid;
 
-use super::agent_context::{
-    prepare_chapter_context, preview_chapter_context, ChapterContextRequest,
-};
+use super::agent_context::{ChapterContextRequest, WritingContext};
 use super::agent_runtime::{AgentManager, AgentRunEmitter};
 use super::common::GenericResult;
 use super::knowledge::search_knowledge;
@@ -14,11 +12,10 @@ use super::llm_shared::{
     attach_tools_to_body, build_assistant_tool_message,
     build_chat_completion_body_with_capabilities, build_function_tool, build_http_client,
     build_standard_tools, build_streaming_client, build_tool_result_message, emit_llm_error,
-    execute_tool, filter_tools_by_names, normalize_chat_url, object_schema,
-    parse_token_usage_from_response, send_streaming_request_with_options, LlmDebugConfig,
-    LlmProviderCapabilities, LlmProxyConfig, StreamEmitOptions, DEFAULT_LLM_MAX_TOKENS,
+    filter_tools_by_names, normalize_chat_url, object_schema, parse_token_usage_from_response,
+    send_streaming_request_with_options, LlmDebugConfig, LlmProviderCapabilities, LlmProxyConfig,
+    StreamEmitOptions, DEFAULT_LLM_MAX_TOKENS,
 };
-use super::novel_search::search_novel_text;
 use super::skill::{get_writing_style_guide_internal, query_writing_skill_internal};
 use super::stats::record_llm_token_usage;
 use super::summaries::{
@@ -26,6 +23,7 @@ use super::summaries::{
     refresh_summary_store_freshness, source_hash_from_materials, stable_summary_hash,
     structured_arc_summary_to_markdown, upsert_tiered_summary, write_summary_store, TieredSummary,
 };
+use super::writing_tools::{SearchStatus, StoryRetriever, ToolReply, WritingTools, READING_TOOLS};
 
 fn emit_agent_action(emitter: &AgentRunEmitter, message: impl Into<String>) {
     let _ = emitter.emit("action", serde_json::json!(message.into()));
@@ -45,7 +43,7 @@ pub fn cancel_agent_write(manager: tauri::State<'_, AgentManager>, generation_id
 }
 
 static CHAPTER_GENERATION_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-const WRITING_PROMPT_VERSION: &str = "novel_ai_writer.write.v2.4";
+const WRITING_PROMPT_VERSION: &str = "novel_ai_writer.write.v2.5";
 
 struct ChapterGenerationLockGuard {
     key: String,
@@ -484,20 +482,39 @@ pub async fn generate_tiered_summary(
 struct AgentToolState {
     thought_count: u32,
     context_pack_ready: bool,
-    novel_search_ready: bool,
+    search: Option<SearchStatus>,
+    tool_results: Vec<bool>,
+    tool_names: Vec<String>,
     style_guide_ready: bool,
     optional_rounds: u32,
+    refused_rounds: u32,
 }
 
 impl AgentToolState {
-    fn record_tool(&mut self, name: &str) {
+    fn record_tool(&mut self, name: &str, reply: &ToolReply) {
+        self.tool_results.push(reply.success);
+        self.tool_names.push(name.to_owned());
+        // A bounded fallback lets planning continue even if no evidence exists.
+        if name == "search_novel_text" && self.search != Some(SearchStatus::Found) {
+            if let Some(status) = reply.search {
+                self.search = Some(status);
+            }
+        }
+        if !reply.success {
+            return;
+        }
         match name {
             "think_out_loud" => self.thought_count += 1,
             "prepare_chapter_context" => self.context_pack_ready = true,
-            "search_novel_text" => self.novel_search_ready = true,
             "get_writing_style_guide" => self.style_guide_ready = true,
             _ => {}
         }
+    }
+
+    fn retry_refusal(&mut self, name: &str) -> bool {
+        self.refused_rounds += 1;
+        self.record_tool(name, &ToolReply::error("模型未调用要求的工具。"));
+        self.refused_rounds < 2
     }
 
     fn next_required_tool(&self, has_skills: bool) -> Option<&'static str> {
@@ -507,7 +524,7 @@ impl AgentToolState {
         if !self.context_pack_ready {
             return Some("prepare_chapter_context");
         }
-        if !self.novel_search_ready {
+        if self.search.is_none() {
             return Some("search_novel_text");
         }
         if has_skills && !self.style_guide_ready {
@@ -608,7 +625,7 @@ fn build_final_writing_prompt(context_pack: &str) -> String {
 写作提示词版本：{version}\n\n\
 【最高优先级事实源】\n\
 以下确定性上下文包是本章最高事实源。必须优先遵守 `project_bible`、`chapter_contract`、`opening_bridge`、`arc_continuity`、`continuity_facts`、`context_gaps`、`knowledge_conflicts`。\n\n\
-```json\n{context_pack}\n```\n\n\
+{context_pack}\n\n\
 【硬性规则】\n\
 1. 必须兑现 `chapter_contract.required_beats`，不得遗漏或替换成无关事件。\n\
 2. 必须把最近一章当作同一段连续正文来读；若 `previous_chapters` 最近章节 `content_mode=full_content`，优先依据完整前文续写，而不是只抓 `previous_tail_excerpt` 的关键词。\n\
@@ -618,7 +635,9 @@ fn build_final_writing_prompt(context_pack: &str) -> String {
 6. `project_bible` 是初始化时确认的全书方向，必须保持题材、核心冲突、主题表达、主角弧线、结局方向和本卷角色不漂移；它不替代当前章节契约，但限制临场乱改大方向。\n\
 7. `arc_continuity` 是阶段弧摘要提炼出的剧情进展、人物状态、未闭合伏笔、时间地点、语气和下一步重点；必须用于承接前方剧情，不得把已经解决的冲突重写成未发生。\n\
 8. 不得违背 `continuity_facts`；`context_gaps` 和 `knowledge_conflicts` 中的信息不得自行发明答案。\n\
-9. <story> 标签内只能写小说正文，不能写分析、提纲、读者说明、工具痕迹或 Markdown 报告。\n\n\
+9. 只采用 reading_scope 内的原文证据。检索状态 empty、invalid_query、failed 或工具错误都代表证据缺口；备用词命中仅证明片段中的事实。不得引用后文，禁止将作者规划视作已发生事件。\n\
+10. 角色只能依据 character_knowledge 中的已知事实、亲历或本章明确获得的信息行动。未标注知情人不等于全员知晓。closed_plot_threads 中已回收或废弃的线索不得自动重启。\n\
+11. <story> 标签内只能写小说正文，不能写分析、提纲、读者说明、工具痕迹或 Markdown 报告。\n\n\
 【风格建议】\n\
 风格建议服务于可读性，不能覆盖硬性事实规则。章节开头要像读者翻页后继续读：少解释、少回放、少远景，优先写新动作、新反应、新信息。\n\n\
 现在禁止继续请求工具，只输出最终小说正文。必须使用 <story> 和 </story> 包裹正文，标签外不要输出任何解释。",
@@ -627,45 +646,7 @@ fn build_final_writing_prompt(context_pack: &str) -> String {
     )
 }
 
-/// 获取最终写作上下文包。前端确认过的上下文包优先，确保用户编辑后的章节契约不会被后端重新覆盖。
-async fn prepare_effective_context_pack(
-    app: Option<&tauri::AppHandle>,
-    project_path: &str,
-    defaults: &ChapterContextRequest,
-    confirmed_context_pack: Option<&String>,
-) -> String {
-    if let Some(pack) = confirmed_context_pack {
-        pack.clone()
-    } else if let Some(app) = app {
-        match preview_chapter_context(
-            app.clone(),
-            project_path.to_string(),
-            defaults.volume_title.clone(),
-            defaults.volume_folder.clone(),
-            defaults.chapter_title.clone(),
-            defaults.chapter_id.clone(),
-            defaults.chapter_filename.clone(),
-            defaults.chapter_index,
-            Some(defaults.involved_characters.clone()),
-            Some(defaults.long_context),
-            defaults.max_output_tokens,
-            Some(defaults.active_skill_ids.clone()),
-        )
-        .await
-        {
-            Ok(result) => result.data.unwrap_or_else(|| "{}".to_string()),
-            Err(_) => prepare_chapter_context(project_path, defaults.clone()).await,
-        }
-    } else {
-        prepare_chapter_context(project_path, defaults.clone()).await
-    }
-}
-
-async fn search_novel_text_for_chapter(
-    project_path: &str,
-    defaults: &ChapterContextRequest,
-    user_prompt: &str,
-) -> String {
+fn chapter_query(defaults: &ChapterContextRequest, user_prompt: &str) -> String {
     let mut query_parts = Vec::new();
     if let Some(title) = defaults.chapter_title.as_deref().map(str::trim) {
         if !title.is_empty() {
@@ -690,19 +671,70 @@ async fn search_novel_text_for_chapter(
             query_parts.push(value.chars().take(120).collect());
         }
     }
-    let query = query_parts.join(" ");
-    if query.is_empty() {
-        return "后端连续性检索没有可用的人物名或章节标题作为查询词。".to_string();
-    }
+    query_parts.join(" ")
+}
 
-    match search_novel_text(project_path.to_string(), query, Some(4)).await {
-        Ok(results) if results.is_empty() => {
-            "后端连续性检索未找到匹配章节。不要把模型记忆当作正文事实。".to_string()
-        }
-        Ok(results) => serde_json::to_string_pretty(&results)
-            .unwrap_or_else(|_| "后端连续性检索结果无法序列化。".to_string()),
-        Err(error) => format!("后端连续性检索失败：{}", error),
+fn writing_tool_args(
+    name: &str,
+    arguments: &str,
+    offered: &[&str],
+) -> Result<serde_json::Value, ToolReply> {
+    if !offered.contains(&name) {
+        return Err(ToolReply::error("本轮未提供此工具，请按本轮工具列表调用。"));
     }
+    serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .filter(|v| v.is_object())
+        .ok_or_else(|| ToolReply::error("工具参数必须是合法 JSON 对象，请修正后重试。"))
+}
+
+fn build_writing_tools(strict: bool, has_skills: bool) -> serde_json::Value {
+    let mut tools = build_standard_tools(
+        "写作前核对章节定位、上下文包和必写点，按人物与事件检索原文。查无证据时不要补造事实。",
+        strict,
+        true,
+    );
+    for tool in tools.as_array_mut().unwrap() {
+        let f = &mut tool["function"];
+        match f["name"].as_str() {
+            Some("read_chapter") => {
+                f["parameters"]["properties"]["line_start"] = serde_json::json!({"type":"integer","description":"从原文第几行开始回读，默认 1。长章节可按检索结果分段回读。"});
+                if strict {
+                    f["parameters"]["required"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(serde_json::json!("line_start"));
+                }
+            }
+            Some("get_outline") => {
+                f["description"] = serde_json::json!("查看本章及邻近前文的细纲。")
+            }
+            Some("prepare_chapter_context") => {
+                f["description"] = serde_json::json!(
+                    "获取编辑器选定章节的契约、前文、人物认知、伏笔和缺口。章节位置由后端固定。"
+                );
+                f["parameters"] = object_schema(serde_json::json!({}), vec![], strict);
+            }
+            _ => {}
+        }
+    }
+    extend_tools(
+        &mut tools,
+        vec![build_function_tool(
+            "get_character_knowledge",
+            "查找截至上一章某角色明确知晓的事实和来源，不可把世界设定当作角色认知。",
+            object_schema(
+                serde_json::json!({"name":{"type":"string","description":"人物全名"}}),
+                vec!["name"],
+                strict,
+            ),
+            strict,
+        )],
+    );
+    if has_skills {
+        extend_tools(&mut tools, build_skill_tools(strict));
+    }
+    tools
 }
 
 /// AI 写作 Agent — 支持工具调用的流式写作
@@ -734,6 +766,8 @@ pub async fn agent_write(
     llm_debug_enabled: Option<bool>,
     llm_long_context_enabled: Option<bool>,
 ) -> Result<GenericResult, String> {
+    let started = std::time::Instant::now();
+    let mut total_tokens = Some(0_u64);
     let (cancellation, run_emitter, mut run_guard) =
         manager.start_run(app.clone(), generation_id)?;
     let _ = run_emitter.emit("started", serde_json::json!({ "status": "running" }));
@@ -758,18 +792,20 @@ pub async fn agent_write(
     let long_context = llm_long_context_enabled.unwrap_or(false);
     let confirmed_context_pack = match confirmed_context_pack {
         Some(raw) if !raw.trim().is_empty() => {
-            if let Err(e) = serde_json::from_str::<serde_json::Value>(&raw) {
-                run_guard.finish(serde_json::json!({
-                    "status": "failed",
-                    "error": format!("确认上下文包 JSON 无效: {}", e),
-                }));
-                return Ok(GenericResult {
-                    success: false,
-                    data: None,
-                    error: Some(format!("确认上下文包 JSON 无效: {}", e)),
-                });
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(value) => Some(value),
+                Err(e) => {
+                    run_guard.finish(serde_json::json!({
+                        "status": "failed",
+                        "error": format!("确认上下文包 JSON 无效: {}", e),
+                    }));
+                    return Ok(GenericResult {
+                        success: false,
+                        data: None,
+                        error: Some(format!("确认上下文包 JSON 无效: {}", e)),
+                    });
+                }
             }
-            Some(raw)
         }
         _ => None,
     };
@@ -806,15 +842,33 @@ pub async fn agent_write(
         active_skill_ids: active_skill_ids.clone(),
     };
 
-    let mut tools = build_standard_tools(
-        "【写作前必用】在动笔前先核对章节定位、上下文包和必写情节点。若本章依赖非相邻章节的人物行为、事件或伏笔，先调用 search_novel_text 检索正文并核实返回的来源片段；专有设定再用 search_knowledge 核实。查无证据时不要补造前文事实。严禁在最终小说正文中混入推演文字。",
-        capabilities.strict_tools,
-        true,
-    );
-
-    if has_skills {
-        extend_tools(&mut tools, build_skill_tools(capabilities.strict_tools));
-    }
+    let path = project_path.clone();
+    let request = context_defaults.clone();
+    let run = tokio::select! {
+        _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
+        result = tokio::task::spawn_blocking(move || WritingContext::load(&path, &request)) =>
+            result.map_err(|error| format!("无法加载前文：{error}"))?,
+    };
+    let pack = tokio::select! {
+        _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
+        pack = run.pack(&project_path, &context_defaults, Some(&app), confirmed_context_pack.as_ref(), false) => pack,
+    };
+    let reader = WritingTools {
+        project_path: &project_path,
+        run: &run,
+        pack: &pack,
+    };
+    let query = chapter_query(&context_defaults, &user_prompt);
+    let fallback = run
+        .scope
+        .entities
+        .first()
+        .or_else(|| run.scope.events.first())
+        .map(String::as_str)
+        .unwrap_or(&query);
+    let tools = build_writing_tools(capabilities.strict_tools, has_skills);
+    let mut state = AgentToolState::default();
+    let mut remaining_tool_chars = if long_context { 96_000 } else { 24_000 };
 
     let api_url = normalize_chat_url(&endpoint);
     eprintln!(
@@ -823,7 +877,6 @@ pub async fn agent_write(
     );
     let client = build_streaming_client(&proxy_config)?;
     let mut final_content = String::new();
-    let mut final_context_pack: Option<String> = None;
 
     // deepseek-reasoner 等不支持 Function Calling 的模型走确定性上下文包降级路径。
     if !capabilities.supports_tools {
@@ -831,65 +884,14 @@ pub async fn agent_write(
             &run_emitter,
             "ℹ️ 当前模型不支持工具调用，已切换为后端上下文包模式。",
         );
-        let context_pack_future = prepare_effective_context_pack(
-            Some(&app),
-            &project_path,
-            &context_defaults,
-            confirmed_context_pack.as_ref(),
-        );
-        let context_pack = tokio::select! {
-            _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
-            result = context_pack_future => result,
-        };
-        final_context_pack = Some(context_pack.clone());
-        let retrieval_future =
-            search_novel_text_for_chapter(&project_path, &context_defaults, &user_prompt);
-        let retrieval = tokio::select! {
-            _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
-            result = retrieval_future => result,
-        };
-        messages.push(serde_json::json!({
-            "role": "user",
-            "content": format!("本章连续性检索结果：\n{}", retrieval),
-        }));
     } else {
-        let mut state = AgentToolState::default();
         let max_tool_rounds = _max_tool_rounds
             .unwrap_or(if has_skills { 12 } else { 9 })
             .clamp(4, 18);
-        let optional_tools = if has_skills {
-            vec![
-                "search_knowledge",
-                "search_novel_text",
-                "get_outline",
-                "list_chapters",
-                "read_chapter",
-                "list_arc_summaries",
-                "read_arc_summary",
-                "get_character_profile",
-                "get_character_state",
-                "get_character_relationships",
-                "get_active_plot_threads",
-                "get_timeline",
-                "query_writing_skill",
-                "get_writing_style_guide",
-            ]
-        } else {
-            vec![
-                "search_knowledge",
-                "search_novel_text",
-                "get_outline",
-                "list_chapters",
-                "read_chapter",
-                "list_arc_summaries",
-                "read_arc_summary",
-                "get_character_profile",
-                "get_character_state",
-                "get_character_relationships",
-                "get_active_plot_threads",
-                "get_timeline",
-            ]
-        };
+        let mut optional_tools = READING_TOOLS.to_vec();
+        if has_skills {
+            optional_tools.extend(["query_writing_skill", "get_writing_style_guide"]);
+        }
 
         for round in 1..=max_tool_rounds {
             if cancellation.is_cancelled() {
@@ -900,11 +902,13 @@ pub async fn agent_write(
                 break;
             }
 
-            let allowed_tools = if let Some(tool_name) = required_tool {
-                filter_tools_by_names(&tools, &[tool_name])
+            let offered = required_tool.as_slice();
+            let offered = if offered.is_empty() {
+                &optional_tools[..]
             } else {
-                filter_tools_by_names(&tools, &optional_tools)
+                offered
             };
+            let allowed_tools = filter_tools_by_names(&tools, offered);
 
             let mut request_messages = messages.clone();
             if let Some(tool_name) = required_tool {
@@ -954,6 +958,9 @@ pub async fn agent_write(
                 .await
                 {
                     Ok(r) => {
+                        total_tokens = total_tokens
+                            .zip(r.usage.as_ref())
+                            .map(|(total, usage)| total.saturating_add(usage.total_tokens));
                         if let Some(usage) = &r.usage {
                             let _ = record_llm_token_usage(&project_path, usage);
                         }
@@ -999,24 +1006,19 @@ pub async fn agent_write(
                             last_err
                         ),
                     );
-                    let context_pack_future = prepare_effective_context_pack(
-                        Some(&app),
-                        &project_path,
-                        &context_defaults,
-                        confirmed_context_pack.as_ref(),
-                    );
-                    let context_pack = tokio::select! {
-                        _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
-                        result = context_pack_future => result,
-                    };
-                    final_context_pack = Some(context_pack.clone());
-                    state.context_pack_ready = true;
                     break;
                 }
             };
 
             if result.tool_calls.is_empty() {
                 if let Some(tool_name) = required_tool {
+                    if !state.retry_refusal(tool_name) {
+                        emit_agent_action(
+                            &run_emitter,
+                            "模型连续未调用指定工具，后端将补齐检索和上下文。",
+                        );
+                        break;
+                    }
                     messages.push(serde_json::json!({
                         "role": "user",
                         "content": format!("上一轮没有调用必需工具 `{}`。请立即调用该工具，不要输出正文。", tool_name),
@@ -1026,6 +1028,7 @@ pub async fn agent_write(
                 break;
             }
 
+            state.refused_rounds = 0;
             messages.push(build_assistant_tool_message(
                 &result.content,
                 &result.reasoning_content,
@@ -1033,33 +1036,30 @@ pub async fn agent_write(
                 capabilities.preserve_reasoning_content,
             ));
 
-            for t in &result.tool_calls {
+            for (index, t) in result.tool_calls.iter().enumerate() {
                 if cancellation.is_cancelled() {
                     return Ok(cancelled_generation_result());
                 }
-                let args: serde_json::Value = match serde_json::from_str(&t.arguments) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let err_msg = format!(
-                            "工具参数 JSON 格式错误：{}。你传入的参数为：{}。请修正后重新调用 {}。",
-                            e, t.arguments, t.name
-                        );
+                let effective_args = match writing_tool_args(&t.name, &t.arguments, offered) {
+                    Ok(args) => args,
+                    Err(reply) => {
                         emit_agent_action(
                             &run_emitter,
-                            format!("⚠️ [第{}轮] {} 参数格式错误，已提示模型修正", round, t.name),
+                            format!("第{round}轮工具或参数无效，已提示模型修正。"),
                         );
-                        messages.push(build_tool_result_message(&t.id, err_msg));
+                        state.record_tool(&t.name, &reply);
+                        messages.push(build_tool_result_message(&t.id, reply.text));
                         continue;
                     }
                 };
-
-                let effective_args = if t.name == "prepare_chapter_context" {
-                    ChapterContextRequest::from_tool_args(&args)
-                        .merge_defaults(&context_defaults)
-                        .to_tool_args()
-                } else {
-                    args
-                };
+                if (required_tool.is_some() && index > 0)
+                    || (required_tool.is_none() && (remaining_tool_chars == 0 || index >= 4))
+                {
+                    let reply = ToolReply::error("已达到本轮调用或上下文上限。");
+                    state.record_tool(&t.name, &reply);
+                    messages.push(build_tool_result_message(&t.id, reply.text));
+                    continue;
+                }
 
                 let friendly_msg = match t.name.as_str() {
                     "prepare_chapter_context" => format!("📦 [第{}轮] 准备章节写作上下文包", round),
@@ -1099,7 +1099,7 @@ pub async fn agent_write(
                 emit_agent_action(&run_emitter, friendly_msg);
 
                 let tool_result_future = async {
-                    match t.name.as_str() {
+                    let skill_result = match t.name.as_str() {
                         "query_writing_skill" => {
                             let query = effective_args
                                 .get("query")
@@ -1134,11 +1134,12 @@ pub async fn agent_write(
                                 .get("skill_id")
                                 .and_then(|s| s.as_str())
                                 .unwrap_or("");
-                            let selected_id = if sid.is_empty() {
-                                active_skill_ids.first().map(|s| s.as_str()).unwrap_or("")
-                            } else {
-                                sid
-                            };
+                            let selected_id =
+                                if sid.is_empty() || !active_skill_ids.iter().any(|id| id == sid) {
+                                    active_skill_ids.first().map(|s| s.as_str()).unwrap_or("")
+                                } else {
+                                    sid
+                                };
                             if selected_id.is_empty() {
                                 "错误：没有激活的写作技能。".to_string()
                             } else {
@@ -1155,85 +1156,61 @@ pub async fn agent_write(
                                 }
                             }
                         }
-                        "prepare_chapter_context" => {
-                            prepare_effective_context_pack(
-                                Some(&app),
-                                &project_path,
-                                &context_defaults,
-                                confirmed_context_pack.as_ref(),
-                            )
-                            .await
-                        }
-                        _ => execute_tool(&t.name, &effective_args, &project_path).await,
+                        _ => return reader.dispatch(&t.name, &effective_args, fallback).await,
+                    };
+                    if skill_result.starts_with("错误：") || skill_result.starts_with("未找到")
+                    {
+                        ToolReply::error(&skill_result)
+                    } else {
+                        ToolReply::text(skill_result)
                     }
                 };
-                let tool_result = tokio::select! {
+                let mut reply = tokio::select! {
                     _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
                     result = tool_result_future => result,
                 };
-
-                if !cancellation.is_cancelled() {
-                    state.record_tool(&t.name);
-                } else {
-                    return Ok(cancelled_generation_result());
+                if required_tool.is_none() {
+                    let count = reply.text.chars().count();
+                    if count > remaining_tool_chars {
+                        reply =
+                            ToolReply::error("本轮补查结果超过剩余预算，请按已核实的记录写作。");
+                    }
+                    remaining_tool_chars = remaining_tool_chars.saturating_sub(count);
                 }
-                messages.push(build_tool_result_message(&t.id, tool_result));
+                if let Some(action) = &reply.action {
+                    emit_agent_action(&run_emitter, action);
+                }
+                state.record_tool(&t.name, &reply);
+                messages.push(build_tool_result_message(&t.id, reply.text));
             }
 
             if required_tool.is_none() {
                 state.optional_rounds += 1;
             }
         }
-
-        if !state.context_pack_ready {
-            let context_pack_future = prepare_effective_context_pack(
-                Some(&app),
-                &project_path,
-                &context_defaults,
-                confirmed_context_pack.as_ref(),
-            );
-            let context_pack = tokio::select! {
-                _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
-                result = context_pack_future => result,
-            };
-            final_context_pack = Some(context_pack.clone());
-            messages.push(serde_json::json!({
-                "role": "user",
-                "content": format!("工具阶段没有成功生成上下文包，后端已补充确定性上下文包：\n\n```json\n{}\n```", context_pack),
-            }));
-        }
-
-        if !state.novel_search_ready {
-            let retrieval_future =
-                search_novel_text_for_chapter(&project_path, &context_defaults, &user_prompt);
-            let retrieval = tokio::select! {
-                _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
-                result = retrieval_future => result,
-            };
-            messages.push(serde_json::json!({
-                "role": "user",
-                "content": format!("模型工具阶段未完成正文检索，后端已执行连续性检索：\n{}", retrieval),
-            }));
-        }
     }
 
+    // Unsupported tools, refused calls, malformed JSON and exhausted rounds
+    // all converge here. A completed search already tried its fallback.
+    if state.search.is_none() {
+        let outcome = tokio::select! {
+            _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
+            result = reader.retrieve(&query, fallback, 4) => result,
+        };
+        let reply = ToolReply::search(outcome);
+        if let Some(action) = &reply.action {
+            emit_agent_action(&run_emitter, action);
+        }
+        state.record_tool("search_novel_text", &reply);
+        messages.push(serde_json::json!({"role":"user","content":format!("本章连续性检索结果：\n{}",reply.text)}));
+    }
     if cancellation.is_cancelled() {
         return Ok(cancelled_generation_result());
     }
-    let final_context_pack = match final_context_pack {
-        Some(pack) => pack,
-        None => {
-            let context_pack_future = prepare_effective_context_pack(
-                Some(&app),
-                &project_path,
-                &context_defaults,
-                confirmed_context_pack.as_ref(),
-            );
-            tokio::select! {
-                _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
-                result = context_pack_future => result,
-            }
-        }
+    let final_context_pack = if state.context_pack_ready {
+        "请使用本轮 prepare_chapter_context 返回的唯一上下文包。".to_string()
+    } else {
+        pack.to_string()
     };
     messages.push(serde_json::json!({
         "role": "user",
@@ -1274,6 +1251,9 @@ pub async fn agent_write(
         .await
         {
             Ok(r) => {
+                total_tokens = total_tokens
+                    .zip(r.usage.as_ref())
+                    .map(|(total, usage)| total.saturating_add(usage.total_tokens));
                 if let Some(usage) = &r.usage {
                     let _ = record_llm_token_usage(&project_path, usage);
                 }
@@ -1327,7 +1307,10 @@ pub async fn agent_write(
         return Ok(cancelled_generation_result());
     }
 
-    run_guard.finish(serde_json::json!({ "status": "completed" }));
+    run_guard.finish(serde_json::json!({ "status": "completed", "metrics": {
+        "elapsed_ms": started.elapsed().as_millis() as u64, "total_tokens": total_tokens,
+        "tool_names":state.tool_names, "tool_results":state.tool_results, "search_status":state.search,
+    }}));
     Ok(GenericResult {
         success: true,
         data: Some(final_content),
@@ -1344,15 +1327,61 @@ mod tests {
         let mut state = AgentToolState::default();
 
         assert_eq!(state.next_required_tool(false), Some("think_out_loud"));
-        state.record_tool("think_out_loud");
+        state.record_tool("think_out_loud", &ToolReply::text("ok".into()));
         assert_eq!(
             state.next_required_tool(false),
             Some("prepare_chapter_context")
         );
-        state.record_tool("prepare_chapter_context");
+        state.record_tool("prepare_chapter_context", &ToolReply::text("ok".into()));
         assert_eq!(state.next_required_tool(false), Some("search_novel_text"));
-        state.record_tool("search_novel_text");
+        state.record_tool("search_novel_text", &ToolReply::error("bad JSON"));
+        assert_eq!(state.next_required_tool(false), Some("search_novel_text"));
+        let mut reply = ToolReply::error("no evidence");
+        reply.search = Some(SearchStatus::Empty);
+        state.record_tool("search_novel_text", &reply);
+        assert_eq!(state.search, Some(SearchStatus::Empty));
+        assert_eq!(state.tool_results.last(), Some(&false));
         assert_eq!(state.next_required_tool(false), Some("think_out_loud"));
+    }
+
+    #[test]
+    fn model_refusal_and_invalid_calls_leave_retrieval_pending() {
+        let mut state = AgentToolState::default();
+        let name = "search_novel_text";
+        assert!(state.retry_refusal(name));
+        assert!(!state.retry_refusal(name));
+        for (tool, args) in [("read_chapter", "{}"), (name, "{"), (name, "null")] {
+            let reply = writing_tool_args(tool, args, &[name]).unwrap_err();
+            state.record_tool(tool, &reply);
+        }
+        assert_eq!(state.search, None);
+        assert_eq!(state.tool_results, vec![false; 5]);
+    }
+
+    #[test]
+    fn all_offered_readers_have_strict_schemas_and_fixed_chapter_selection() {
+        let tools = build_writing_tools(true, false);
+        let readers = filter_tools_by_names(&tools, READING_TOOLS);
+        assert_eq!(readers.as_array().unwrap().len(), READING_TOOLS.len());
+        for tool in tools.as_array().unwrap() {
+            let f = &tool["function"];
+            let schema = &f["parameters"];
+            assert_eq!(schema["additionalProperties"], false);
+            let keys = schema["properties"].as_object().unwrap();
+            if f["name"] == "prepare_chapter_context" {
+                assert!(keys.is_empty());
+            }
+            if f["name"] == "read_chapter" {
+                assert!(keys.contains_key("line_start"));
+            }
+            for key in keys.keys() {
+                assert!(schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == key));
+            }
+        }
     }
 
     #[test]
@@ -1402,6 +1431,7 @@ mod tests {
             active_skill_ids: Vec::new(),
         };
         let confirmed = serde_json::json!({
+            "previous_chapters": [{"tail_excerpt":"未来章节不应注入"}],
             "context_pack_version": 2,
             "schema": "novel_ai_writer.context_pack.v2",
             "chapter_contract": {
@@ -1412,12 +1442,22 @@ mod tests {
         })
         .to_string();
 
-        let pack =
-            prepare_effective_context_pack(None, &project_path, &defaults, Some(&confirmed)).await;
-
-        assert_eq!(pack, confirmed);
-        assert!(pack.contains("用户确认后的本章目标"));
-        assert!(!pack.contains("outline_missing"));
+        let run = WritingContext::load(&project_path, &defaults);
+        let confirmed = serde_json::from_str(&confirmed).unwrap();
+        let pack = run
+            .pack(&project_path, &defaults, None, Some(&confirmed), false)
+            .await;
+        assert_eq!(
+            pack["chapter_contract"]["scene_function"],
+            "用户确认后的本章目标"
+        );
+        assert_eq!(
+            pack["chapter_contract"]["required_beats"][0],
+            "用户确认事件"
+        );
+        assert!(pack.get("legacy").is_none());
+        assert!(!pack.to_string().contains("未来章节不应注入"));
+        assert_ne!(pack["budget"]["hash"], "confirmed-hash");
     }
 
     #[test]

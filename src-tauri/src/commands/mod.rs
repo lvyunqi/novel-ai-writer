@@ -1,5 +1,7 @@
 pub mod agent;
 pub mod agent_context;
+#[cfg(test)]
+mod agent_evaluation;
 pub mod agent_runtime;
 pub mod ai_project;
 pub mod chapter;
@@ -16,5 +18,8 @@ pub mod project;
 pub mod skill;
 pub mod state_delta;
 pub mod stats;
+pub mod story_memory;
+pub mod story_scope;
 pub mod summaries;
 pub mod write_quality;
+pub mod writing_tools;
