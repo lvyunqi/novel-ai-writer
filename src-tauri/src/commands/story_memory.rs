@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 
 use super::character_state::{read_all_character_states, CharacterStateSnapshot};
 use super::knowledge::{
-    normalize_knowledge_attributes, normalize_plot_thread_status, read_all_knowledge_entries,
-    KnowledgeEntryData,
+    clear_identity_review, flag_character_identity_conflicts, normalize_knowledge_attributes,
+    normalize_plot_thread_status, read_all_knowledge_entries, KnowledgeEntryData,
 };
 use super::state_delta::{restore_entry_from_latest_delta, synced_chapters};
 use super::story_scope::StoryScope;
@@ -65,11 +65,12 @@ impl StoryMemory {
                 state.created_at.clone(),
             )
         });
-        let entries: Vec<_> = read_all_knowledge_entries(project_path)
+        let mut entries: Vec<_> = read_all_knowledge_entries(project_path)
             .into_iter()
             .filter(|_| scope.is_bound())
             .filter_map(|entry| project_entry(entry, scope, &visible))
             .collect();
+        flag_character_identity_conflicts(&mut entries);
         inherit_partial_states(&mut states, &entries);
         Self {
             entries,
@@ -246,6 +247,7 @@ fn project_entry(
     scope: &StoryScope,
     visible: &impl Fn(&str) -> bool,
 ) -> Option<KnowledgeEntryData> {
+    clear_identity_review(&mut entry);
     let base = base_description(&entry);
     let has_history = entry
         .attributes
@@ -372,6 +374,15 @@ fn project_entry(
             .join("；");
     }
     if entry.category == "plot_thread" {
+        // A note saved out of order used to copy the book's last status into
+        // the clue. Discard that derived value, including in older projects.
+        if let Some(items) = entry
+            .attributes
+            .get_mut("status_history")
+            .and_then(Value::as_array_mut)
+        {
+            items.retain(|item| item["change_type"] != "updated");
+        }
         if let Some(status) = thread_status(&entry, scope) {
             entry.attributes.insert("status".into(), json!(status));
         }
@@ -390,7 +401,11 @@ fn thread_status(entry: &KnowledgeEntryData, scope: &StoryScope) -> Option<&'sta
         .iter()
         .filter_map(|key| entry.attributes.get(*key).and_then(Value::as_array))
         .flatten()
-        .filter(|item| item["reason"] != "normalized_current_status")
+        .filter(|item| {
+            item["reason"] != "normalized_current_status"
+                && item["change_type"] != "updated"
+                && item["type"] != "updated"
+        })
         .filter_map(|item| {
             let position = scope.chapter_rank(reference_of(item))?;
             let status = ["status", "status_after", "change_type", "type"]
@@ -543,6 +558,50 @@ mod tests {
                 .attributes["status"],
             "resolved"
         );
+    }
+
+    #[test]
+    fn future_aliases_cannot_trigger_or_describe_an_earlier_identity_conflict() {
+        let book = Book::new();
+        let character = |name: &str, n: usize| {
+            serde_json::from_value::<KnowledgeEntryData>(json!({
+            "id":name,"category":"character","name":name,"description":"守门人",
+            "first_appearance":format!("卷一 - 第{n}章"),"attributes":{"aliases":["黑衣人","城主"]}
+        })).unwrap()
+        };
+        write_knowledge_entries(book.path(), &[character("林照", 1), character("唐远", 3)])
+            .unwrap();
+        let early = book.memory(2);
+        assert_eq!(early.entries.len(), 1);
+        assert_eq!(early.entries[0].status, "confirmed");
+        assert!(!serde_json::to_string(&early.entries)
+            .unwrap()
+            .contains("唐远"));
+        let late = book.memory(4);
+        assert!(late.entries.iter().all(|e| e.status == "conflicted"));
+        assert_eq!(json!(late.entries), json!(book.memory(4).entries));
+    }
+
+    #[tokio::test]
+    async fn an_earlier_note_cannot_import_a_future_resolution() {
+        let book = Book::new();
+        book.confirm(1, vec![thread("planted", "铜印还在", &[])])
+            .await;
+        book.confirm(4, vec![thread("resolved", "幕后主使现身", &[])])
+            .await;
+        book.confirm(2, vec![thread("updated", "补记铜印的纹饰", &[])])
+            .await;
+        let earlier = book.memory(3);
+        let entry = earlier
+            .entries
+            .iter()
+            .find(|e| is_active_thread(e))
+            .unwrap();
+        assert_eq!(entry.attributes["status"], "planted");
+        assert!(!serde_json::to_string(&earlier.entries)
+            .unwrap()
+            .contains("resolved"));
+        assert!(!book.memory(5).entries.iter().any(is_active_thread));
     }
 
     #[tokio::test]

@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use super::agent_context::{sanitize_fs_name, ChapterContextRequest};
 use super::character_state::{
-    read_all_character_states, write_all_character_states, CharacterStateDetail,
-    CharacterStateSnapshot,
+    read_character_state_file, write_character_state_file, CharacterStateDetail,
+    CharacterStateSnapshot, CharacterStatesFile, DeltaStateOrigin,
 };
 use super::common::GenericResult;
 use super::knowledge::{
@@ -328,45 +328,35 @@ fn delta_source_matches_chapter(value: &serde_json::Value, chapter_ref: &str) ->
             .is_some_and(|chapter| chapter == chapter_ref)
 }
 
-fn retain_json_array_without_chapter(
-    attributes: &mut HashMap<String, serde_json::Value>,
-    key: &str,
+// Older deltas did not mark all auxiliary records. Match those against
+// a confirmed change rather than deleting every entry from the same chapter.
+fn belongs_to_delta(
+    record: &serde_json::Value,
+    removed: &[serde_json::Value],
     chapter_ref: &str,
-) -> usize {
-    let Some(value) = attributes.get_mut(key) else {
-        return 0;
-    };
-    let Some(items) = value.as_array_mut() else {
-        return 0;
-    };
-    let before = items.len();
-    items.retain(|item| !delta_source_matches_chapter(item, chapter_ref));
-    before.saturating_sub(items.len())
-}
-
-fn retain_events_without_chapter(
-    attributes: &mut HashMap<String, serde_json::Value>,
-    key: &str,
-    chapter_ref: &str,
-) -> usize {
-    let Some(value) = attributes.get_mut(key) else {
-        return 0;
-    };
-    let Some(items) = value.as_array_mut() else {
-        return 0;
-    };
-    let before = items.len();
-    items.retain(|item| {
-        !item
-            .get("chapter_ref")
-            .and_then(|value| value.as_str())
-            .is_some_and(|chapter| chapter == chapter_ref)
-            && !item
-                .get("chapter")
-                .and_then(|value| value.as_str())
-                .is_some_and(|chapter| chapter == chapter_ref)
-    });
-    before.saturating_sub(items.len())
+) -> bool {
+    if !delta_source_matches_chapter(record, chapter_ref) {
+        return false;
+    }
+    if record["created_by"] == "state_delta_confirmation"
+        || record["visibility"] == "confirmed_delta"
+    {
+        return true;
+    }
+    removed.iter().any(|delta| {
+        (!delta["recorded_at"].is_null()
+            && delta["recorded_at"] == record["recorded_at"]
+            && !delta["evidence"].is_null()
+            && delta["evidence"] == record["evidence"])
+            || (!delta["summary"].is_null()
+                && delta["summary"] == record["summary"]
+                && delta["recorded_at"] == record["recorded_at"])
+            || (record["reason"] == "normalized_current_status"
+                && delta["change_type"]
+                    .as_str()
+                    .and_then(super::knowledge::normalize_plot_thread_status)
+                    .is_some_and(|s| record["status"] == s))
+    })
 }
 
 fn latest_delta_source_for_entry(entry: &KnowledgeEntryData) -> Option<&serde_json::Value> {
@@ -474,41 +464,40 @@ fn rollback_knowledge_entries_for_chapter(
     let mut kept = Vec::with_capacity(entries.len());
 
     for mut entry in entries.drain(..) {
-        if let Some(history) = entry
+        let removed: Vec<_> = entry
             .attributes
             .get("state_delta_history")
             .and_then(|v| v.as_array())
-        {
-            for removed in history
-                .iter()
-                .filter(|source| delta_source_matches_chapter(source, chapter_ref))
-            {
-                if let Some(summary) = removed.get("summary").and_then(|v| v.as_str()) {
-                    entry.description = entry
-                        .description
-                        .replace(&format!("；{chapter_ref}：{summary}"), "");
-                }
+            .into_iter()
+            .flatten()
+            .filter(|v| delta_source_matches_chapter(v, chapter_ref))
+            .cloned()
+            .collect();
+        if removed.is_empty() {
+            kept.push(entry);
+            continue;
+        }
+        for source in &removed {
+            if let Some(summary) = source["summary"].as_str() {
+                entry.description = entry
+                    .description
+                    .replace(&format!("；{chapter_ref}：{summary}"), "");
             }
         }
-        let removed_history = retain_json_array_without_chapter(
-            &mut entry.attributes,
-            "state_delta_history",
-            chapter_ref,
-        );
-        let removed_sources =
-            retain_json_array_without_chapter(&mut entry.attributes, "source_refs", chapter_ref);
-        let removed_events =
-            retain_events_without_chapter(&mut entry.attributes, "events", chapter_ref);
-        let removed_clues =
-            retain_events_without_chapter(&mut entry.attributes, "clues", chapter_ref);
-        let removed_status_history =
-            retain_events_without_chapter(&mut entry.attributes, "status_history", chapter_ref);
-        let touched = removed_history
-            + removed_sources
-            + removed_events
-            + removed_clues
-            + removed_status_history;
-
+        let keep = |v: &serde_json::Value| !belongs_to_delta(v, &removed, chapter_ref);
+        entry.source_refs.retain(keep);
+        for key in ["source_refs", "events", "clues", "status_history"] {
+            if let Some(records) = entry.attributes.get_mut(key).and_then(|v| v.as_array_mut()) {
+                records.retain(keep);
+            }
+        }
+        if let Some(records) = entry
+            .attributes
+            .get_mut("state_delta_history")
+            .and_then(|v| v.as_array_mut())
+        {
+            records.retain(|v| !delta_source_matches_chapter(v, chapter_ref));
+        }
         let created_by_delta = entry
             .attributes
             .get("created_by")
@@ -522,30 +511,24 @@ fn rollback_knowledge_entries_for_chapter(
             .unwrap_or(true);
         let first_seen_here = entry.first_appearance == chapter_ref;
 
-        if touched > 0 && created_by_delta && history_empty {
+        if created_by_delta && history_empty && entry.source_refs.is_empty() {
             removed_entries += 1;
             continue;
         }
 
-        if touched > 0 {
-            entry
-                .source_refs
-                .retain(|source| !delta_source_matches_chapter(source, chapter_ref));
-            if first_seen_here && created_by_delta {
-                if let Some(first) = entry
-                    .attributes
-                    .get("state_delta_history")
-                    .and_then(|v| v.as_array())
-                    .and_then(|items| items.first())
-                {
-                    entry.first_appearance =
-                        first["chapter"].as_str().unwrap_or_default().to_owned();
-                    entry.description = first["summary"].as_str().unwrap_or_default().to_owned();
-                }
+        if first_seen_here && created_by_delta {
+            if let Some(first) = entry
+                .attributes
+                .get("state_delta_history")
+                .and_then(|v| v.as_array())
+                .and_then(|items| items.first())
+            {
+                entry.first_appearance = first["chapter"].as_str().unwrap_or_default().to_owned();
+                entry.description = first["summary"].as_str().unwrap_or_default().to_owned();
             }
-            restore_entry_from_latest_delta(&mut entry);
-            updated_entries += 1;
         }
+        restore_entry_from_latest_delta(&mut entry);
+        updated_entries += 1;
         kept.push(entry);
     }
 
@@ -553,18 +536,99 @@ fn rollback_knowledge_entries_for_chapter(
     (removed_entries, updated_entries)
 }
 
+/// Before delta_origins, each confirmation replaced the whole snapshot with
+/// the last change. Only undo that exact record, never infer from name alone.
+fn legacy_delta_snapshots(
+    entries: &[KnowledgeEntryData],
+    chapter_ref: &str,
+) -> Vec<CharacterStateSnapshot> {
+    entries
+        .iter()
+        .filter(|entry| entry.category == "character")
+        .filter_map(|entry| {
+            let item = entry
+                .attributes
+                .get("state_delta_history")?
+                .as_array()?
+                .iter()
+                .rev()
+                .find(|item| delta_source_matches_chapter(item, chapter_ref))?;
+            if item.get("known_by").is_some() {
+                return None;
+            }
+            let change = item["change_type"].as_str()?;
+            let after = item["after"].as_str();
+            let summary = item["summary"].as_str()?;
+            let evidence = item["evidence"].as_str()?;
+            let recorded = item["recorded_at"]
+                .as_str()
+                .filter(|value| !value.is_empty())?;
+            let mut snapshot = CharacterStateDetail::default();
+            if change == "moved" {
+                snapshot.location = after.unwrap_or_default().to_owned();
+            }
+            if matches!(change, "advanced" | "updated" | "revealed") {
+                snapshot.current_goals.push(summary.to_owned());
+            }
+            if change == "revealed" {
+                snapshot.secrets_known.push(
+                    after
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{summary}：{evidence}")),
+                );
+            }
+            Some(CharacterStateSnapshot {
+                character_id: entry.id.clone(),
+                character_name: entry.name.clone(),
+                chapter_ref: chapter_ref.to_owned(),
+                snapshot,
+                created_at: recorded.to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn undo_chapter_states(
+    file: &mut CharacterStatesFile,
+    chapter_ref: &str,
+    legacy: &[CharacterStateSnapshot],
+) -> usize {
+    let count = file.states.len();
+    file.states.retain(|s| !legacy.contains(s));
+    let mut restored = count - file.states.len();
+    file.delta_origins.retain(|origin| {
+        if origin.applied.chapter_ref != chapter_ref {
+            return true;
+        }
+        // Never replace a subsequent author edit, including edits made directly in YAML.
+        if let Some(index) = file
+            .states
+            .iter()
+            .position(|state| state == &origin.applied)
+        {
+            if let Some(before) = &origin.before {
+                file.states[index] = before.clone();
+            } else {
+                file.states.remove(index);
+            }
+            restored += 1;
+        }
+        false
+    });
+    restored
+}
+
 fn rollback_character_states_for_chapter(
     project_path: &str,
     chapter_ref: &str,
+    legacy: &[CharacterStateSnapshot],
 ) -> Result<usize, String> {
-    let mut states = read_all_character_states(project_path);
-    let before = states.len();
-    states.retain(|state| state.chapter_ref != chapter_ref);
-    let removed = before.saturating_sub(states.len());
-    if removed > 0 {
-        write_all_character_states(project_path, &states)?;
+    let mut file = read_character_state_file(project_path)?;
+    let restored = undo_chapter_states(&mut file, chapter_ref, legacy);
+    if restored > 0 {
+        write_character_state_file(project_path, &file)?;
     }
-    Ok(removed)
+    Ok(restored)
 }
 
 fn rollback_summaries_for_chapter(project_path: &str, chapter_ref: &str) -> Result<usize, String> {
@@ -616,6 +680,7 @@ pub async fn rollback_state_delta_for_chapter(
 
     let mut warnings = Vec::new();
     let mut entries = read_all_knowledge_entries(&project_path);
+    let legacy = legacy_delta_snapshots(&entries, &chapter_ref);
     let (removed_knowledge_entries, updated_knowledge_entries) =
         rollback_knowledge_entries_for_chapter(&mut entries, &chapter_ref);
     if removed_knowledge_entries > 0 || updated_knowledge_entries > 0 {
@@ -623,7 +688,7 @@ pub async fn rollback_state_delta_for_chapter(
     }
 
     let removed_character_states =
-        rollback_character_states_for_chapter(&project_path, &chapter_ref)?;
+        rollback_character_states_for_chapter(&project_path, &chapter_ref, &legacy)?;
     let removed_summaries = rollback_summaries_for_chapter(&project_path, &chapter_ref)?;
     let removed_sync_records = remove_state_delta_sync_record(&project_path, &chapter_ref)?;
 
@@ -1255,6 +1320,15 @@ fn make_delta_source(candidate: &StateDeltaCandidate, now: &str) -> serde_json::
     })
 }
 
+fn mark_delta_source(entry: &mut KnowledgeEntryData) {
+    if let Some(record) = entry.source_refs.last_mut() {
+        record["created_by"] = serde_json::json!("state_delta_confirmation");
+        entry
+            .attributes
+            .insert("source_refs".into(), serde_json::json!(entry.source_refs));
+    }
+}
+
 fn build_delta_attributes(
     candidate: &StateDeltaCandidate,
     now: &str,
@@ -1301,6 +1375,7 @@ fn build_delta_attributes(
                 "name": candidate.name,
                 "summary": candidate.summary,
                 "chapter_ref": candidate.source_chapter,
+                "created_by": "state_delta_confirmation",
                 "evidence": candidate.evidence,
                 "before": normalize_optional_text(&candidate.before),
                 "after": normalize_optional_text(&candidate.after),
@@ -1387,6 +1462,7 @@ fn apply_candidate_to_entries(
             candidate.confidence,
             now,
         );
+        mark_delta_source(&mut entries[idx]);
         entries[idx]
             .attributes
             .insert("fact_status".to_string(), serde_json::json!("confirmed"));
@@ -1428,6 +1504,7 @@ fn apply_candidate_to_entries(
                     "name": candidate.name,
                     "summary": candidate.summary,
                     "chapter_ref": candidate.source_chapter,
+                "created_by": "state_delta_confirmation",
                     "evidence": candidate.evidence,
                     "before": normalize_optional_text(&candidate.before),
                     "after": normalize_optional_text(&candidate.after),
@@ -1456,6 +1533,7 @@ fn apply_candidate_to_entries(
                     serde_json::json!({
                         "chapter": candidate.source_chapter,
                         "status": status,
+                        "created_by": "state_delta_confirmation",
                         "change_type": candidate.change_type,
                         "evidence": candidate.evidence,
                         "recorded_at": now,
@@ -1534,6 +1612,7 @@ fn apply_candidate_to_entries(
         candidate.confidence,
         now,
     );
+    mark_delta_source(&mut new_entry);
     normalize_knowledge_attributes(
         &new_entry.category,
         &new_entry.name,
@@ -1815,21 +1894,28 @@ fn upsert_confirmed_delta_summary(
 fn save_delta_states(
     project_path: &str,
     chapter_ref: &str,
-    replace: bool,
+    replace: Option<&[CharacterStateSnapshot]>,
     changes: Vec<CharacterStateSnapshot>,
     now: &str,
 ) -> Result<usize, String> {
-    let mut states = read_all_character_states(project_path);
-    if replace {
-        states.retain(|state| state.chapter_ref != chapter_ref);
+    let mut file = read_character_state_file(project_path)?;
+    if let Some(legacy) = replace {
+        undo_chapter_states(&mut file, chapter_ref, legacy);
     }
     let mut touched = HashSet::new();
     for mut change in changes {
         touched.insert(change.character_name.clone());
         change.created_at = now.to_owned();
-        if let Some(state) = states.iter_mut().find(|state| {
+        let same = |state: &CharacterStateSnapshot| {
             state.chapter_ref == chapter_ref && state.character_name == change.character_name
-        }) {
+        };
+        let current = file.states.iter_mut().find(|state| same(state));
+        let origin = file
+            .delta_origins
+            .iter_mut()
+            .find(|origin| same(&origin.applied));
+        let before = current.as_deref().cloned();
+        let after = if let Some(state) = current {
             state.created_at = change.created_at;
             state.character_id = change.character_id;
             let delta = change.snapshot;
@@ -1846,11 +1932,24 @@ fn save_delta_states(
                     state.snapshot.secrets_known.push(secret);
                 }
             }
+            state.clone()
         } else {
-            states.push(change);
+            file.states.push(change.clone());
+            change
+        };
+        if let Some(origin) = origin {
+            if before.as_ref() != Some(&origin.applied) {
+                origin.before = before;
+            }
+            origin.applied = after;
+        } else {
+            file.delta_origins.push(DeltaStateOrigin {
+                before,
+                applied: after,
+            });
         }
     }
-    write_all_character_states(project_path, &states)?;
+    write_character_state_file(project_path, &file)?;
     Ok(touched.len())
 }
 
@@ -2012,6 +2111,7 @@ pub async fn apply_state_delta(
             .as_ref()
             .is_some_and(|hash| hash != &r.content_hash)
     });
+    let legacy = rewritten.then(|| legacy_delta_snapshots(&entries, &report.chapter_ref));
     if rewritten {
         rollback_knowledge_entries_for_chapter(&mut entries, &report.chapter_ref);
     }
@@ -2048,7 +2148,7 @@ pub async fn apply_state_delta(
         match save_delta_states(
             &project_path,
             &report.chapter_ref,
-            rewritten,
+            legacy.as_deref(),
             character_states,
             &now,
         ) {
@@ -2324,6 +2424,7 @@ pub async fn preview_state_delta(
 
 #[cfg(test)]
 mod tests {
+    use super::super::character_state::{read_all_character_states, write_all_character_states};
     use super::*;
     use std::collections::HashMap;
     use std::fs;
@@ -2440,7 +2541,7 @@ mod tests {
                     ],
                     "status_history": [
                         { "chapter": previous_ref, "status": "planted" },
-                        { "chapter": chapter_ref, "status": "active" }
+                        { "chapter": chapter_ref, "status": "active", "created_by":"state_delta_confirmation" }
                     ],
                     "clues": [
                         { "chapter": previous_ref, "content": "水声异常" },
@@ -2519,8 +2620,15 @@ mod tests {
             ],
         )
         .expect("character states should be written");
+        // Mark the target snapshot as generated. The previous one was manually authored.
+        let mut file = read_character_state_file(&project).unwrap();
+        file.delta_origins.push(DeltaStateOrigin {
+            before: None,
+            applied: file.states[0].clone(),
+        });
+        write_character_state_file(&project, &file).unwrap();
         assert_eq!(
-            rollback_character_states_for_chapter(&project, chapter_ref)
+            rollback_character_states_for_chapter(&project, chapter_ref, &[])
                 .expect("character rollback should succeed"),
             1
         );
@@ -2598,6 +2706,107 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(project_path);
+    }
+
+    #[test]
+    fn legacy_snapshot_rollback_requires_exact_automatic_content() {
+        let chapter = "卷一 - 第一章";
+        let entry = knowledge_entry(
+            "character",
+            "甲",
+            serde_json::json!({"state_delta_history":[{
+                "chapter":chapter,"recorded_at":"2026-06-12","summary":"甲到了旧街","evidence":"甲到了旧街",
+                "change_type":"moved","after":"旧街"
+            }]}),
+        );
+        let legacy = legacy_delta_snapshots(&[entry], chapter);
+        let mut file = CharacterStatesFile::default();
+        file.states.push(legacy[0].clone());
+        file.states[0].snapshot.power_level = "筑基".into();
+        assert_eq!(undo_chapter_states(&mut file, chapter, &legacy), 0);
+        file.states[0].snapshot.power_level.clear();
+        assert_eq!(undo_chapter_states(&mut file, chapter, &legacy), 1);
+        assert!(file.states.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rewriting_and_rolling_back_only_undo_confirmed_changes() {
+        use serde_json::json;
+        let root = temp_project_path("delta-manual");
+        let path = root.to_str().unwrap();
+        let chapter = "卷一 - 第一章";
+        let file = root.join("chapters/卷一/第一章.md");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let manual = |name: &str| -> CharacterStateSnapshot {
+            serde_json::from_value(
+                json!({"chapter_ref":chapter,"character_name":name,"character_id":name,
+                "snapshot":{"power_level":"筑基","location":"城门","key_possessions":["短剑"]}}),
+            )
+            .unwrap()
+        };
+        let original = vec![manual("甲"), manual("乙")];
+        write_all_character_states(path, &original).unwrap();
+        let timeline = knowledge_entry(
+            "timeline",
+            main_timeline_name(),
+            json!({
+                "events":[{"chapter_ref":chapter,"name":"作者设定"}],
+                "source_refs":[{"chapter":chapter,"evidence":"作者设定"}],
+            }),
+        );
+        write_knowledge_entries(path, &[timeline]).unwrap();
+        let confirm = |text: &str, candidates: serde_json::Value| {
+            fs::write(&file, text).unwrap();
+            let mut report = parse_state_delta_report(
+                &json!({"candidates":candidates}).to_string(),
+                chapter,
+                None,
+            );
+            report.content_hash = Some(state_delta_content_hash(text));
+            let selected = (0..report.candidates.len()).collect();
+            apply_state_delta(
+                path.into(),
+                serde_json::to_string(&report).unwrap(),
+                selected,
+            )
+        };
+        let moved = |who: &str| {
+            json!({"category":"character","name":who,"change_type":"moved",
+                "summary":"抵达东门","after":"东门","evidence":"抵达东门","confidence":1.0})
+        };
+        assert!(confirm("甲丙抵达东门。",json!([moved("甲"),moved("丙"),
+            {"category":"timeline","name":"旧事件","change_type":"created","summary":"抵达东门","evidence":"抵达东门","confidence":1.0}
+        ])).await.unwrap().success);
+        let states = read_all_character_states(path);
+        assert_eq!(states.len(), 3);
+        assert_eq!(states[0].snapshot.location, "东门");
+        assert!(confirm("铜符碎裂了。",json!([
+            {"category":"item","name":"铜符","change_type":"created","summary":"铜符碎裂","evidence":"铜符碎裂","confidence":1.0}
+        ])).await.unwrap().success);
+        assert_eq!(read_all_character_states(path), original);
+        let entries = read_all_knowledge_entries(path);
+        let timeline = entries
+            .iter()
+            .find(|entry| entry.category == "timeline")
+            .unwrap();
+        assert_eq!(timeline.source_refs.len(), 1);
+        assert_eq!(timeline.source_refs[0]["evidence"], "作者设定");
+        assert_eq!(timeline.attributes["events"].as_array().unwrap().len(), 1);
+        assert_eq!(timeline.attributes["events"][0]["name"], "作者设定");
+        assert!(
+            confirm("甲丙抵达东门。", json!([moved("甲"), moved("丙")]))
+                .await
+                .unwrap()
+                .success
+        );
+        let mut edited = read_all_character_states(path);
+        edited[0].snapshot.location = "作者修正".into();
+        write_all_character_states(path, &edited).unwrap();
+        rollback_state_delta_for_chapter(path.into(), "卷一".into(), "第一章".into())
+            .await
+            .unwrap();
+        assert_eq!(read_all_character_states(path), &edited[..2]);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

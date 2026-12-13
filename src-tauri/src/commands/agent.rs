@@ -7,7 +7,7 @@ use uuid::Uuid;
 use super::agent_context::{ChapterContextRequest, WritingContext};
 use super::agent_runtime::{AgentManager, AgentRunEmitter};
 use super::common::GenericResult;
-use super::knowledge::search_knowledge;
+use super::knowledge::search_entries;
 use super::llm_shared::{
     attach_tools_to_body, build_assistant_tool_message,
     build_chat_completion_body_with_capabilities, build_function_tool, build_http_client,
@@ -20,8 +20,8 @@ use super::skill::{get_writing_style_guide_internal, query_writing_skill_interna
 use super::stats::record_llm_token_usage;
 use super::summaries::{
     collect_chapter_summary_sources, parse_structured_arc_summary, read_summary_store,
-    refresh_summary_store_freshness, source_hash_from_materials, stable_summary_hash,
-    structured_arc_summary_to_markdown, upsert_tiered_summary, write_summary_store, TieredSummary,
+    source_hash_from_materials, stable_summary_hash, structured_arc_summary_to_markdown,
+    upsert_tiered_summary, write_summary_store, TieredSummary,
 };
 use super::writing_tools::{SearchStatus, StoryRetriever, ToolReply, WritingTools, READING_TOOLS};
 
@@ -150,6 +150,16 @@ pub async fn generate_tiered_summary(
     max_tokens: Option<u32>,
 ) -> Result<GenericResult, String> {
     let proxy_config = LlmProxyConfig::new(proxy_enabled, proxy_url);
+    // Include the last chapter of the requested arc, never later knowledge.
+    let summary_scope = super::story_scope::writing_scope(
+        &project_path,
+        &ChapterContextRequest {
+            volume_title: Some(volume.clone()),
+            chapter_index: end_chapter.checked_add(1),
+            ..Default::default()
+        },
+    );
+    let mut summary_memory = None;
     // 1. 收集素材
     let mut source_content = String::new();
     let mut source_refs: Vec<String> = Vec::new();
@@ -192,13 +202,16 @@ pub async fn generate_tiered_summary(
         }
         format!("{} 第{}~{}章 阶段简报", volume, start_chapter, end_chapter)
     } else {
-        let mut store = read_summary_store(&project_path);
-        if refresh_summary_store_freshness(&project_path, &mut store) {
-            let _ = write_summary_store(&project_path, &store);
+        let summaries = summary_scope.summaries(&project_path);
+        if sub_summary_ids
+            .iter()
+            .any(|id| !summaries.iter().any(|s| s.id == *id))
+        {
+            return Err("子摘要已过期、缺失或超出当前章节范围，请先核对。".into());
         }
         let mut child_hash_source = String::new();
         for id in &sub_summary_ids {
-            if let Some(s) = store.summaries.iter().find(|x| x.id == *id) {
+            if let Some(s) = summaries.iter().find(|x| x.id == *id) {
                 source_refs.push(format!("summary:{}", id));
                 child_hash_source.push_str(id);
                 child_hash_source.push('\n');
@@ -334,39 +347,41 @@ pub async fn generate_tiered_summary(
             None,
             capabilities,
         );
-        body["tools"] = serde_json::json!([
-            {
-                "type": "function",
-                "function": {
-                    "name": "think_out_loud",
-                    "description": "记录内在思考过程和接下来的查证计划",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "thought": { "type": "string", "description": "你的思考内容" }
-                        },
-                        "required": ["thought"]
+        if capabilities.supports_tools && current_round < max_rounds {
+            body["tools"] = serde_json::json!([
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "think_out_loud",
+                        "description": "记录内在思考过程和接下来的查证计划",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "thought": { "type": "string", "description": "你的思考内容" }
+                            },
+                            "required": ["thought"]
+                        }
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "search_knowledge",
+                        "description": "搜索知识库以核实设定",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "query": { "type": "string", "description": "关键词" },
+                                "category": { "type": "string", "enum": ["characters", "factions", "locations", "items", "system_rules", "worldview_elements", "historical_events", "relationships"], "description": "分类" }
+                            },
+                            "required": ["query"]
+                        }
                     }
                 }
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "search_knowledge",
-                    "description": "搜索知识库以核实设定",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "query": { "type": "string", "description": "关键词" },
-                            "category": { "type": "string", "enum": ["characters", "factions", "locations", "items", "system_rules", "worldview_elements", "historical_events", "relationships"], "description": "分类" }
-                        },
-                        "required": ["query"]
-                    }
-                }
+            ]);
+            if capabilities.supports_tool_choice {
+                body["tool_choice"] = serde_json::json!("auto");
             }
-        ]);
-        if capabilities.supports_tool_choice {
-            body["tool_choice"] = serde_json::json!("auto");
         }
 
         let response_json = match call_llm_json(&endpoint, &api_key, &body, &proxy_config).await {
@@ -398,15 +413,20 @@ pub async fn generate_tiered_summary(
             }
         }
 
-        if message["tool_calls"].is_null() {
+        let Some(calls) = message["tool_calls"]
+            .as_array()
+            .filter(|calls| !calls.is_empty())
+        else {
             break;
-        }
-
+        };
+        final_content.clear();
         messages.push(message.clone());
 
-        for tool_call in message["tool_calls"].as_array().unwrap() {
-            let func_name = tool_call["function"]["name"].as_str().unwrap();
-            let args_str = tool_call["function"]["arguments"].as_str().unwrap();
+        for tool_call in calls {
+            let func_name = tool_call["function"]["name"].as_str().unwrap_or_default();
+            let args_str = tool_call["function"]["arguments"]
+                .as_str()
+                .unwrap_or_default();
             let args: serde_json::Value = serde_json::from_str(args_str).unwrap_or_default();
 
             let tool_res = match func_name {
@@ -417,12 +437,26 @@ pub async fn generate_tiered_summary(
                 }
                 "search_knowledge" => {
                     let q = args["query"].as_str().unwrap_or("");
-                    let cat = args["category"].as_str().map(|s| s.to_string());
+                    let cat = args["category"]
+                        .as_str()
+                        .filter(|cat| !cat.is_empty())
+                        .map(|cat| cat.strip_suffix('s').unwrap_or(cat));
                     let _ = app.emit("kb-extract-progress", format!("🔍 Summary 核实设定: {}", q));
-                    match search_knowledge(project_path.clone(), q.to_string(), cat).await {
-                        Ok(res) => serde_json::to_string(&res).unwrap_or_default(),
-                        Err(e) => format!("Error: {}", e),
-                    }
+                    let memory = summary_memory.get_or_insert_with(|| {
+                        super::story_memory::StoryMemory::load(&project_path, &summary_scope)
+                    });
+                    let mut hits = search_entries(
+                        memory
+                            .entries
+                            .iter()
+                            .filter(|e| e.status == "confirmed")
+                            .cloned()
+                            .collect(),
+                        q,
+                        cat,
+                    );
+                    hits.truncate(8);
+                    serde_json::to_string(&hits).unwrap_or_default()
                 }
                 _ => "Unknown tool".to_string(),
             };
@@ -1119,6 +1153,8 @@ pub async fn agent_write(
                                     &active_skill_ids,
                                     &query,
                                     category,
+                                    &project_path,
+                                    &run.scope,
                                 ) {
                                     Ok(entries) if entries.is_empty() => {
                                         format!("未找到与「{}」相关的写作技巧。请换用更短关键词，或传 category=null 搜索全部维度。", query)

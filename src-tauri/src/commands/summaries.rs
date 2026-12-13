@@ -78,15 +78,6 @@ fn default_arc_summary_schema_version() -> u8 {
     1
 }
 
-fn sanitize_fs_name(name: &str) -> String {
-    name.chars()
-        .map(|c| match c {
-            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            _ => c,
-        })
-        .collect()
-}
-
 fn parse_structured_arc_summary_value(value: serde_json::Value) -> Option<StructuredArcSummary> {
     let candidate = ["structured", "arc_summary", "summary"]
         .iter()
@@ -213,35 +204,6 @@ pub fn stable_summary_hash(input: &str) -> String {
     format!("fnv64:{:016x}", hash)
 }
 
-fn find_volume_dir(project_path: &str, volume: &str) -> Option<std::path::PathBuf> {
-    let chapters_dir = Path::new(project_path).join("chapters");
-    let candidates = [volume.to_string(), sanitize_fs_name(volume)];
-    for candidate in candidates {
-        let path = chapters_dir.join(candidate);
-        if path.is_dir() {
-            return Some(path);
-        }
-    }
-
-    let volume_key = sanitize_fs_name(volume);
-    let entries = fs::read_dir(chapters_dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        if name == volume || sanitize_fs_name(&name) == volume_key {
-            return Some(path);
-        }
-    }
-    None
-}
-
 fn source_ref_to_path(project_path: &str, reference: &str) -> Option<std::path::PathBuf> {
     let normalized = reference.replace('\\', "/");
     if normalized.contains("..") {
@@ -267,54 +229,20 @@ pub fn collect_chapter_summary_sources(
     start_chapter: usize,
     end_chapter: usize,
 ) -> Result<Vec<SummarySourceMaterial>, String> {
-    let volume_dir =
-        find_volume_dir(project_path, volume).ok_or_else(|| "卷目录不存在".to_string())?;
-    let volume_name = volume_dir
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-
-    let mut chapter_files: Vec<std::path::PathBuf> = fs::read_dir(&volume_dir)
-        .map_err(|e| format!("读取卷目录失败: {}", e))?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().map_or(false, |ext| ext == "md"))
-        .collect();
-    chapter_files.sort();
-
-    let start_idx = (start_chapter.max(1) - 1).min(chapter_files.len());
-    let end_idx = end_chapter.min(chapter_files.len());
-    if start_idx >= end_idx {
-        return Err("章节范围无效".to_string());
-    }
-
-    let mut materials = Vec::new();
-    for path in chapter_files[start_idx..end_idx].iter() {
-        let filename = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let content = fs::read_to_string(path).unwrap_or_default();
-        let title = content
-            .lines()
-            .next()
-            .map(|line| line.trim_start_matches('#').trim().to_string())
-            .filter(|line| !line.is_empty())
-            .unwrap_or_else(|| {
-                path.file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string()
-            });
-        materials.push(SummarySourceMaterial {
-            reference: format!("{}/{}", volume_name, filename),
-            title,
-            content,
-        });
-    }
-    Ok(materials)
+    super::story_scope::arc_chapters(project_path, volume, start_chapter, end_chapter)?
+        .into_iter()
+        .map(|chapter| {
+            let reference = format!("{}/{}", chapter.volume, chapter.filename);
+            let content =
+                fs::read_to_string(Path::new(project_path).join("chapters").join(&reference))
+                    .map_err(|e| format!("无法读取摘要原文 {reference}：{e}"))?;
+            Ok(SummarySourceMaterial {
+                reference,
+                title: chapter.title,
+                content,
+            })
+        })
+        .collect()
 }
 
 pub fn source_hash_from_materials(materials: &[SummarySourceMaterial]) -> String {
@@ -579,6 +507,30 @@ mod tests {
         let markdown = structured_arc_summary_to_markdown(&structured);
         assert!(markdown.contains("## 核心剧情进展"));
         assert!(markdown.contains("后续不得让沈砚突然掌握玉牌全部用法"));
+    }
+
+    #[test]
+    fn arc_sources_follow_outline_and_never_fill_gaps_with_later_text() {
+        let dir = temp_summary_project();
+        let vol = dir.join("chapters/第一卷");
+        fs::create_dir_all(&vol).unwrap();
+        fs::write(vol.join("002.md"), "# 第二章\n后文真相").unwrap();
+        let path = dir.to_str().unwrap();
+        assert!(collect_chapter_summary_sources(path, "第一卷", 1, 1).is_err());
+        fs::write(vol.join("010.md"), "# 第十章\n开场").unwrap();
+        let outline = serde_json::json!({"title":"雾港","volumes":[
+            {"id":"a","title":"第一卷","level":1,"children":[
+                {"id":"c10","level":2,"title":"第十章"},{"id":"c2","level":2,"title":"第二章"}
+            ]}
+        ]});
+        fs::write(
+            dir.join("outline.yaml"),
+            serde_yaml::to_string(&outline).unwrap(),
+        )
+        .unwrap();
+        let sources = collect_chapter_summary_sources(path, "第一卷", 1, 1).unwrap();
+        assert_eq!(sources[0].reference, "第一卷/010.md");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

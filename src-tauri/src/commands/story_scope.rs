@@ -214,6 +214,58 @@ fn resolve(positions: &Positions, filename: &str, title: &str) -> Result<Option<
     Ok(resolved)
 }
 
+/// Collect the exact arc by ordinal. Taking a slice of the sorted disk
+/// directory would shift later chapters into gaps left by unsaved chapters.
+pub(super) fn arc_chapters(
+    project_path: &str,
+    volume: &str,
+    start: usize,
+    end: usize,
+) -> Result<Vec<ChapterEntry>, String> {
+    if start == 0 || end < start {
+        return Err("章节范围无效".into());
+    }
+    let folder = sanitize_fs_name(volume);
+    let outline = load_outline_data(project_path);
+    let request = ChapterContextRequest {
+        volume_title: Some(volume.to_owned()),
+        volume_folder: Some(folder.clone()),
+        chapter_index: end.checked_add(1),
+        ..Default::default()
+    };
+    let scope = scope_from_chapters(chapter_entries(project_path), &request, outline.as_ref());
+    let positions = outline
+        .as_ref()
+        .and_then(|book| {
+            book.volumes
+                .iter()
+                .find(|v| sanitize_fs_name(&v.title) == folder)
+        })
+        .filter(|v| !v.children.is_empty())
+        .map(outline_positions);
+    let selected: Vec<_> = scope
+        .chapters
+        .into_iter()
+        .filter(|c| c.volume == folder)
+        .filter_map(|c| {
+            let index = match &positions {
+                Some(names) => resolve(names, &c.filename, &c.title).ok().flatten(),
+                None => chapter_number(&c),
+            }?;
+            (start..=end).contains(&index).then_some((index, c))
+        })
+        .collect();
+    if selected.len() != end - start + 1
+        || selected
+            .iter()
+            .enumerate()
+            .any(|(offset, (n, _))| *n != start + offset)
+    {
+        return Err("摘要范围内有未保存、重名或无法定位的章节，请核对大纲和正文。".into());
+    }
+    Ok(selected.into_iter().map(|(_, chapter)| chapter).collect())
+}
+
 fn legacy_target(
     chapters: &[ChapterEntry],
     folder: &str,

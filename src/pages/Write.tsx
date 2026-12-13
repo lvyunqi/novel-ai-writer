@@ -1611,19 +1611,12 @@ export function Write() {
         setIsGeneratingSummary(true);
         setAgentActions([]);
 
+        let stopProgress: (() => void) | undefined;
         try {
-            const unlistenToken = await listen<string>('chat-token', () => { });
-            const unlistenAction = await listen<string>('agent-action', (event) => {
+            stopProgress = await listen<string>('kb-extract-progress', event => {
                 setAgentActions(prev => [...prev, event.payload]);
             });
-            const unlistenDone = await listen<string>('chat-done', () => {
-                setIsGeneratingSummary(false);
-                unlistenToken();
-                unlistenAction();
-                unlistenDone();
-            });
-
-            const result = await invoke<any>('generate_tiered_summary', {
+            const result = await invoke<{ success: boolean; error?: string }>('generate_tiered_summary', {
                 projectPath,
                 volume: volDir,
                 tier: 1,
@@ -1638,15 +1631,14 @@ export function Write() {
                 maxTokens: normalizeMaxTokens(llmMaxTokens),
             });
 
-            if (result) {
-                await appAlert({ title: '弧摘要已生成', message: '已存入层级索引。', variant: 'success' });
-            } else {
-                await appAlert({ title: '弧摘要生成失败', message: '后端未返回有效结果。', variant: 'error' });
-            }
+            if (!result?.success) throw new Error(result?.error || '后端未返回有效结果。');
+            await appAlert({ title: '弧摘要已生成', message: '已存入层级索引。', variant: 'success' });
         } catch (err) {
             console.error('弧摘要生成失败', err);
-            setIsGeneratingSummary(false);
             await appAlert({ title: '弧摘要生成失败', message: String(err), variant: 'error' });
+        } finally {
+            stopProgress?.();
+            setIsGeneratingSummary(false);
         }
     };
 

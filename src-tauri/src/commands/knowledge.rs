@@ -187,8 +187,12 @@ pub fn read_all_knowledge_entries(project_path: &str) -> Vec<KnowledgeEntryData>
     }
 
     if let Ok(dir_entries) = std::fs::read_dir(&kb_dir) {
-        for entry in dir_entries.flatten() {
-            let path = entry.path();
+        let mut paths = dir_entries
+            .flatten()
+            .map(|item| item.path())
+            .collect::<Vec<_>>();
+        paths.sort();
+        for path in paths {
             if path
                 .extension()
                 .map_or(false, |e| e == "yaml" || e == "yml")
@@ -446,6 +450,14 @@ fn mark_character_identity_conflict(
     refs: &[serde_json::Value],
     reason: &str,
 ) {
+    if entry.status != "conflicted" {
+        entry.attributes.insert(
+            "before_identity_review".into(),
+            serde_json::json!({
+                "status": entry.status, "confidence": entry.confidence,
+            }),
+        );
+    }
     entry.status = "conflicted".to_string();
     entry.confidence = entry.confidence.min(0.5);
     entry
@@ -466,8 +478,56 @@ fn mark_character_identity_conflict(
     );
 }
 
-fn flag_character_identity_conflicts(entries: &mut [KnowledgeEntryData]) -> usize {
-    let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+/// Whole-book identity warnings contain the names and aliases of other
+/// characters. Remove only generated warnings, then recompute after scoping.
+pub(super) fn clear_identity_review(entry: &mut KnowledgeEntryData) {
+    if entry.category != "character"
+        || !entry
+            .attributes
+            .get("identity_review_required")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    {
+        return;
+    }
+    let before = entry
+        .attributes
+        .remove("before_identity_review")
+        .unwrap_or_default();
+    // For legacy entries, never promote a candidate without confirmed evidence.
+    let original = before["status"]
+        .as_str()
+        .or_else(|| {
+            entry
+                .source_refs
+                .iter()
+                .find_map(|s| s["visibility"].as_str())
+                .map(|v| match v {
+                    "confirmed" | "confirmed_delta" => "confirmed",
+                    "candidate" => "candidate",
+                    _ => "conflicted",
+                })
+        })
+        .unwrap_or("conflicted");
+    entry.status = original.to_owned();
+    if let Some(confidence) = before["confidence"].as_f64() {
+        entry.confidence = confidence as f32;
+    }
+    for key in [
+        "conflict",
+        "conflict_reason",
+        "conflict_with",
+        "identity_review_required",
+    ] {
+        entry.attributes.remove(key);
+    }
+    entry
+        .attributes
+        .insert("fact_status".to_owned(), serde_json::json!(entry.status));
+}
+
+pub(super) fn flag_character_identity_conflicts(entries: &mut [KnowledgeEntryData]) -> usize {
+    let mut by_key = std::collections::BTreeMap::<String, Vec<usize>>::new();
     for (idx, entry) in entries.iter().enumerate() {
         if entry.category != "character" {
             continue;
@@ -682,6 +742,13 @@ fn normalize_plot_clues(attrs: &mut HashMap<String, serde_json::Value>, fallback
                 .or_else(|| obj.get("clue_type").and_then(|value| value.as_str()))
                 .unwrap_or("hint")
                 .to_string();
+            if clue_type == "updated" {
+                // Supplementary notes are not lifecycle transitions.
+                obj.remove("status_after");
+                obj.remove("status_stage_after");
+                obj.insert("clue_order".to_string(), serde_json::json!(idx + 1));
+                return serde_json::Value::Object(obj);
+            }
             let status_after = obj
                 .get("status_after")
                 .and_then(|value| value.as_str())

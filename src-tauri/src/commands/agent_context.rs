@@ -941,6 +941,8 @@ fn build_style_directives(
     app: Option<&tauri::AppHandle>,
     active_skill_ids: &[String],
     chapter_contract: &serde_json::Value,
+    project_path: &str,
+    scope: &StoryScope,
 ) -> serde_json::Value {
     let mut executable_rules = vec![
         "句子、节奏和视角必须服务于本章契约。".to_string(),
@@ -998,9 +1000,14 @@ fn build_style_directives(
             ("transition_technique", 1),
             ("foreshadowing", 1),
         ] {
-            if let Ok(entries) =
-                top_writing_skill_entries_internal(app, active_skill_ids, Some(category), limit)
-            {
+            if let Ok(entries) = top_writing_skill_entries_internal(
+                app,
+                active_skill_ids,
+                Some(category),
+                limit,
+                project_path,
+                scope,
+            ) {
                 for entry in entries {
                     push_skill_entry_directive(
                         &entry,
@@ -1029,7 +1036,9 @@ fn build_style_directives(
             scene_function, emotional_target
         );
 
-        if let Ok(entries) = query_writing_skill_internal(app, active_skill_ids, &query, None) {
+        if let Ok(entries) =
+            query_writing_skill_internal(app, active_skill_ids, &query, None, project_path, scope)
+        {
             for entry in entries.into_iter().take(5) {
                 push_skill_entry_directive(
                     &entry,
@@ -2272,8 +2281,13 @@ impl WritingContext {
                 })
             }).collect::<Vec<_>>(),
         });
-        let style_directives =
-            build_style_directives(app, &request.active_skill_ids, &chapter_contract);
+        let style_directives = build_style_directives(
+            app,
+            &request.active_skill_ids,
+            &chapter_contract,
+            project_path,
+            &self.scope,
+        );
         let previous_source_chars = previous
             .iter()
             .filter_map(|item| item.get("content_chars").and_then(|value| value.as_u64()))
