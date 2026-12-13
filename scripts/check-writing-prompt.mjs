@@ -8,7 +8,7 @@ const promptTemplate = readFileSync(resolve(root, 'src/lib/writingPrompt.ts'), '
 const writePage = readFileSync(resolve(root, 'src/pages/Write.tsx'), 'utf8');
 
 const requiredSnippets = [
-  'novel_ai_writer.write.v2',
+  'novel_ai_writer.write.v3.0',
   '上下文包是最高事实源',
   'required_beats',
   'opening_bridge',
@@ -80,6 +80,24 @@ const input = {
 const system = prompt.buildWritingSystemPrompt(input);
 assert.ok(!system.includes(hidden));
 assert.match(system, /get_character_knowledge/);
+assert.match(system, /finish_research/);
+assert.match(system, /sources 是字符串数组/);
+assert.doesNotMatch(system, /think_out_loud|prepare_chapter_context/);
+const withSkills = prompt.buildWritingSystemPrompt({
+  ...input, activeSkillIds: ['mystery'], availableSkills: [{id:'mystery', name:'悬疑', description:'伏笔'}],
+});
+assert.match(withSkills, /本章执行指令/);
+assert.doesNotMatch(withSkills, /think_out_loud|prepare_chapter_context/);
+
+// Both writing and repair must retain the original editor on cancellation,
+// command failure, empty text or a partial/ambiguous story.
+const response = {success: true, data: ' <story>\n门外传来雨声。\n沈青停步。\n</story>\n'};
+assert.equal(prompt.completedAgentStory(response, false), '门外传来雨声。\n沈青停步。');
+assert.equal(prompt.completedAgentStory(response, true), null);
+assert.equal(prompt.completedAgentStory({...response, success:false}, false), null);
+for (const data of [null, '', '<story> </story>', '<story>未完', '模型拒绝', '<story>一</story><story>二</story>']) {
+  assert.equal(prompt.completedAgentStory({success:true, data}, false), null);
+}
 for (const build of [prompt.buildWritingUserPrompt, prompt.buildQualityRevisionUserPrompt]) {
   const text = build(input);
   assert.ok(!text.includes(hidden));

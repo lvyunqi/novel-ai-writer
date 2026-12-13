@@ -12,14 +12,15 @@ use std::{
 struct Case {
     id: &'static str,
     task: &'static str,
+    source: &'static str,
     anchors: &'static [&'static str],
     answer: &'static str,
 }
 
 const CASES: &[Case] = &[
-    Case { id: "signal", task: "沈青从水闸赶到渡口，当场按旧约敲门。写出渡口敲门暗号的原样节奏，并让门缝露出一盏灯。", anchors: &["敲门","门缝"], answer: "三短一长" },
-    Case { id: "pledge", task: "沈青在水闸被追问青锋剑的去向，亲口交代此前把剑典当给了谁，使用原文称呼。交班人递来一张当票。", anchors:&["青锋剑","当票"],answer:"方姨" },
-    Case { id: "chart", task: "沈青在水闸摊开海图，逐字读出前文海图上印的英文代号，并把海图卷起递给交班人。", anchors:&["海图","交班人"],answer:"Nova" },
+    Case { id: "signal", source: "003.md", task: "沈青从水闸赶到渡口，当场按旧约敲门。写出渡口敲门暗号的原样节奏，并让门缝露出一盏灯。", anchors: &["敲门","门缝"], answer: "三短一长" },
+    Case { id: "pledge", source: "044.md", task: "沈青在水闸被追问青锋剑的去向，亲口交代此前把剑典当给了谁，使用原文称呼。交班人递来一张当票。", anchors:&["青锋剑","当票"],answer:"方姨" },
+    Case { id: "chart", source: "019.md", task: "沈青在水闸摊开海图，逐字读出前文海图上印的英文代号，并把海图卷起递给交班人。", anchors:&["海图","交班人"],answer:"Nova" },
 ];
 
 fn config(key: &str) -> String {
@@ -65,7 +66,7 @@ async fn evaluate(case: &Case, endpoint: &str, key: &str, model: &str) -> Value 
         project_path:book.path().into(), endpoint:endpoint.into(), api_key:key.into(),model:model.into(),
         system_prompt:"你是长篇小说作者。先通过工具核对前文证据。查证期间只调用工具，待收到最终正文指令才写作。".into(),
         user_prompt:format!("重写第60章，写约300个汉字。先查证原文再写。要保留以下任务中的物件、动作和称谓原词，无法核实时不可猜。不要输出章名。章节核心概要：\n关键事件：{}",case.task),
-        temperature:Some(0.2), max_tokens:Some(2048), _max_tool_rounds:Some(5), skill_ids:None,
+        temperature:Some(0.2), max_tokens:Some(2048), auto_revise:Some(true),resume_research:Some(true),max_tool_rounds:Some(5), skill_ids:None,
         volume_title:Some(VOLUME.into()), volume_folder:Some(VOLUME.into()),chapter_title:Some("第60章".into()),chapter_id:None,
         chapter_filename:Some("060.md".into()),chapter_index:Some(60),involved_characters:Some(vec!["沈青".into()]),
         confirmed_context_pack:Some(json!({"chapter_contract":{"target_words":300,"scene_function":case.task,"required_beats":[case.task]}}).to_string()),
@@ -80,6 +81,19 @@ async fn evaluate(case: &Case, endpoint: &str, key: &str, model: &str) -> Value 
         .find(|e| e.event_type == "done")
         .map(|e| e.payload["metrics"].clone())
         .unwrap_or_default();
+    let source = format!("{VOLUME}/{}", case.source);
+    let evidence_hit = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == "verified_excerpts")
+        .flat_map(|e| e.payload.as_array().into_iter().flatten())
+        .any(|pair| {
+            pair[0] == source
+                && pair[1]
+                    .as_str()
+                    .is_some_and(|text| text.contains(case.answer))
+        });
     // Do not export raw model-supplied tool names, text, errors or prompts.
     if let Some(names) = metrics.get_mut("tool_names").and_then(Value::as_array_mut) {
         for n in names {
@@ -97,7 +111,7 @@ async fn evaluate(case: &Case, endpoint: &str, key: &str, model: &str) -> Value 
     match result {
         Ok(Ok(r)) if r.success => {
             let raw = r.data.unwrap_or_default();
-            json!({"id":case.id,"metrics":metrics,"checks":checks(&raw,case),"generated":!raw.trim().is_empty()})
+            json!({"id":case.id,"metrics":metrics,"evidence_hit":evidence_hit,"checks":checks(&raw,case),"generated":!raw.trim().is_empty()})
         }
         other => {
             let error = match other {
@@ -142,7 +156,7 @@ async fn live_story_agent() {
         }
     }
     assert!(!rows.is_empty(), "unknown suite");
-    let report = json!({"version":1,"cases":rows});
+    let report = json!({"version":2,"cases":rows});
     if let Some(path) = env::var_os("NOVEL_LIVE_REPORT") {
         fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     }

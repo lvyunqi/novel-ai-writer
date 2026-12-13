@@ -8,6 +8,11 @@ export interface AgentRunEvent {
         status: string;
         error?: string;
         metrics?: {
+            research_rounds: number;
+            resumed: boolean;
+            revision_attempted: boolean;
+            revised: boolean;
+            compacted: number;
             elapsed_ms: number;
             total_tokens: number | null;
             tool_names: string[];

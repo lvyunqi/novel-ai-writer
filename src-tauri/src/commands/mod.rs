@@ -8,6 +8,7 @@ pub mod chapter;
 pub mod character_state;
 pub mod common;
 pub mod config;
+pub(super) mod draft_review;
 pub mod inspiration;
 pub mod knowledge;
 pub mod llm;
@@ -22,4 +23,7 @@ pub mod story_memory;
 pub mod story_scope;
 pub mod summaries;
 pub mod write_quality;
+#[cfg(test)]
+mod writing_integration;
+pub(super) mod writing_session;
 pub mod writing_tools;

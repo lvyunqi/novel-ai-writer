@@ -6,9 +6,9 @@ import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
 import { appAlert, appConfirm } from '../components/ui/AppDialog';
-import { aiReviewWriteQuality, appendProjectStyleSample, applyStateDelta, cancelAgentWrite, checkStateDeltaSync, checkWriteQuality, ensureProjectStyleSkill, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, saveChapter, type AgentRunEvent, type AiQualityReviewReport, type ChapterContextPreview, type QualityContext, type QualityReport, type QualityStatus, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
+import { aiReviewWriteQuality, appendProjectStyleSample, applyStateDelta, cancelAgentWrite, checkStateDeltaSync, checkWriteQuality, ensureProjectStyleSkill, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, saveChapter, type AgentRunEvent, type GenericResult, type AiQualityReviewReport, type ChapterContextPreview, type QualityContext, type QualityReport, type QualityStatus, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
-import { buildChapterConfirmation, buildQualityRevisionUserPrompt, buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION, type AiQualityReviewHistoryItem } from '../lib/writingPrompt';
+import { completedAgentStory, buildChapterConfirmation, buildQualityRevisionUserPrompt, buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION, type AiQualityReviewHistoryItem } from '../lib/writingPrompt';
 import { isMobilePlatform } from '../lib/platform';
 import { cn } from '../lib/utils';
 
@@ -435,7 +435,10 @@ export function Write() {
     const [isAgentRunStarted, setIsAgentRunStarted] = useState(false);
     const [generationMode, setGenerationMode] = useState<'write' | 'quality-repair'>('write');
     const [isSaving, setIsSaving] = useState(false);
-    // Agent 模式：AI 通过工具自主查阅知识库/前文，不再预塞上下文
+    const [autoRevise, setAutoRevise] = useState(true);
+    const [resumeResearch, setResumeResearch] = useState(true);
+    // 临时预览和编辑稿分开，任何草稿、截断或错误都不能触发正文自动保存。
+    const [storyPreview, setStoryPreview] = useState('');
     const [agentActions, setAgentActions] = useState<string[]>([]);
     const [localKeyEvents, setLocalKeyEvents] = useState('');
     const [localCustomReqs, setLocalCustomReqs] = useState('');
@@ -529,15 +532,18 @@ export function Write() {
     }, []);
 
     useEffect(() => {
-        if (!isGenerating || !shouldFollowGenerationRef.current) return;
+        if (!storyPreview || !shouldFollowGenerationRef.current) return;
         scrollEditorToBottom();
-    }, [content, isGenerating, scrollEditorToBottom]);
+    }, [storyPreview, scrollEditorToBottom]);
 
     useEffect(() => () => {
+        const running = activeGenerationIdRef.current;
+        activeGenerationIdRef.current = null;
+        if (running) void cancelAgentWrite(running);
         if (editorScrollFrameRef.current !== null) {
             window.cancelAnimationFrame(editorScrollFrameRef.current);
         }
-    }, []);
+    }, [projectPath]);
 
     const handleEditorScroll = useCallback(() => {
         if (!isGenerating || !editorRef.current) return;
@@ -970,7 +976,6 @@ export function Write() {
         rawContent?: string;
         expectStoryTags?: boolean;
         finishReason?: string;
-        applyRecoveredStory?: boolean;
         notify?: boolean;
     }) => {
         if (!selectedChapter) return null;
@@ -1005,15 +1010,6 @@ export function Write() {
                 setIsAiQualityStale(true);
             }
             setRightPanelMode('review');
-
-            // 生成流没有捕获到 <story> 时，用后端兜底正文回填，避免编辑器空白。
-            if (options?.applyRecoveredStory && report.story_text && report.story_text.trim()) {
-                const recovered = report.story_text.trim();
-                if (recovered !== content.trim()) {
-                    setContent(recovered);
-                    setIsDirty(true);
-                }
-            }
 
             if (report.status === 'blocked') {
                 showToast('质检发现阻断项，本章不会自动写入长期记忆', 'warning');
@@ -1268,6 +1264,7 @@ export function Write() {
         if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
         setAutoSaveStatus('');
         setContent('');
+        setAgentActions([]);
         savedContentRef.current = '';
         setSelectedChapter({ volId: vol.id, chapId: chap.id, node: chap, volTitle: vol.title });
         setLocalKeyEvents(chap.key_events?.join('\n') || '');
@@ -1553,6 +1550,9 @@ export function Write() {
     };
 
     const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
+    const generationBusy = isGenerating || isCheckingQuality || isAiReviewingQuality
+        || isLoadingContextPreview || isSaving || isApplyingStateDelta || isRollingBackStateDelta
+        || isGeneratingSummary || isPreviewingStateDelta || autoSaveStatus === 'saving';
 
     const handlePreviewContext = useCallback(async () => {
         if (!projectPath || !selectedChapter) return false;
@@ -1700,36 +1700,21 @@ export function Write() {
         prompt: string;
         systemPrompt: string;
         confirmedContextPack: ReturnType<typeof buildChapterConfirmation>;
-        clearEditorBeforeStart: boolean;
         mode: 'write' | 'quality-repair';
     }) => {
-        if (!selectedChapter || !projectPath || !chapterTarget) return;
+        if (!selectedChapter || !projectPath || !chapterTarget || activeGenerationIdRef.current) return;
 
-        contentRevision.current += 1;
-        setStateDeltaReport(null);
-        setStateDeltaApplyReport(null);
-        setStateDeltaRollbackReport(null);
-        setStateDeltaSyncStatus(null);
-        setSelectedStateDeltaIndices([]);
+        // Do not change chapter status or the confirmed context hash before
+        // the run completes. An interrupted run must be resumable as-is.
+        const revision = ++contentRevision.current;
+        if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
+        setAutoSaveStatus('');
         setIsGenerating(true);
+        setStoryPreview('');
         shouldFollowGenerationRef.current = true;
         setGenerationMode(options.mode);
-        if (options.clearEditorBeforeStart) {
-            setContent(''); // 普通生成会覆盖旧稿；质检修复保留旧稿直到新正文流入。
-        }
-        scrollEditorToBottom();
-        setAgentActions([]); // 清空思考日志
-        setQualityReport(null);
+        setAgentActions([]);
         setQualityError('');
-        setIsQualityStale(false);
-        setQualityCheckedAt('');
-        setAiQualityReport(null);
-        setAiQualityError('');
-        setIsAiQualityStale(false);
-        setAiQualityCheckedAt('');
-
-        // 更新大纲中章节状态为"进行中"
-        await updateChapterStatus(selectedChapter.node, 'in_progress');
         const generationId = createAgentGenerationId();
         activeGenerationIdRef.current = generationId;
         setIsCancellingGeneration(false);
@@ -1749,47 +1734,22 @@ export function Write() {
 
         try {
             // 注册运行级事件监听器，避免同一应用内其他生成任务串流到当前章节。
-            let isInStory = false;
-            let fullText = ''; // 缓存完整原始文本用于解析标签
+            let stopped = false;
             let lastEventSequence = 0;
-            let reasoningChunkCount = 0;
-
-            const appendGenerationToken = (token: string) => {
-                fullText += token;
-
-                // 简单的流式标签检测
-                if (!isInStory && fullText.includes('<story>')) {
-                    isInStory = true;
-                    // 取 <story> 之后的内容
-                    const afterTag = fullText.split('<story>').pop() || '';
-                    // 检查是否同时包含 </story>
-                    if (afterTag.includes('</story>')) {
-                        isInStory = false;
-                        const storyContent = afterTag.split('</story>')[0];
-                        setContent(storyContent);
-                    } else {
-                        setContent(afterTag);
-                    }
-                    return;
-                }
-
-                if (isInStory) {
-                    // 检查累积文本中是否出现了 </story>（可能跨 token 拆分）
-                    if (fullText.includes('</story>')) {
-                        isInStory = false;
-                        // 从完整文本中提取 <story>...</story> 之间的内容
-                        const afterOpen = fullText.split('<story>').pop() || '';
-                        const storyContent = afterOpen.split('</story>')[0];
-                        setContent(storyContent);
-                    } else {
-                        setContent(prev => prev + token);
-                    }
-                }
+            let streamed = '';
+            const previewToken = (token: string) => {
+                streamed += token;
+                const open = streamed.indexOf('<story>');
+                if (open < 0) return;
+                const body = streamed.slice(open + '<story>'.length).split('</story>')[0];
+                const tagStart = body.lastIndexOf('<');
+                const partialClose = tagStart >= 0 && '</story>'.startsWith(body.slice(tagStart));
+                setStoryPreview(partialClose ? body.slice(0, tagStart) : body);
             };
 
             const unlistenRun = await listen<AgentRunEvent>('agent-run-event', (event) => {
                 const runEvent = event.payload;
-                if (runEvent.generation_id !== generationId || runEvent.sequence <= lastEventSequence) return;
+                if (activeGenerationIdRef.current !== generationId || runEvent.generation_id !== generationId || runEvent.sequence <= lastEventSequence) return;
                 lastEventSequence = runEvent.sequence;
 
                 if (runEvent.event_type === 'started') {
@@ -1801,19 +1761,7 @@ export function Write() {
                     return;
                 }
                 if (runEvent.event_type === 'token' && typeof runEvent.payload === 'string') {
-                    appendGenerationToken(runEvent.payload);
-                    return;
-                }
-                if (runEvent.event_type === 'reasoning') {
-                    reasoningChunkCount++;
-                    // 每收到首个和每 80 个 chunk 更新一次提示，避免刷屏
-                    if (reasoningChunkCount === 1 || reasoningChunkCount % 80 === 0) {
-                        setAgentActions(prev => {
-                            const tag = '💭 模型深度思考中';
-                            const filtered = prev.filter(a => !a.startsWith(tag));
-                            return [...filtered, `${tag}（已接收 ${reasoningChunkCount} 个思维片段...）`];
-                        });
-                    }
+                    previewToken(runEvent.payload);
                     return;
                 }
                 if (runEvent.event_type === 'done') {
@@ -1823,11 +1771,14 @@ export function Write() {
                         const elapsed = (metrics.elapsed_ms / 1000).toFixed(1);
                         const tokens = metrics.total_tokens?.toLocaleString() ?? '未完整上报';
                         const calls = metrics.tool_results;
+                        const revisionStatus = metrics.revised ? '已采用修订稿'
+                            : metrics.revision_attempted ? '已复核，保留初稿' : '未自动修订';
+                        const researchStatus = metrics.resumed ? '已续用查证记录' : '本次查证';
                         setAgentActions(prev => [...prev,
-                            `本次生成用时 ${elapsed} 秒，工具成功 ${calls.filter(Boolean).length}/${calls.length}，Token 用量 ${tokens}`]);
+                            `${researchStatus} ${metrics.research_rounds} 轮，压缩上下文 ${metrics.compacted} 次，${revisionStatus}`,
+                            `用时 ${elapsed} 秒，工具成功 ${calls.filter(Boolean).length}/${calls.length}，Token 用量 ${tokens}`]);
                     }
-                    if (status === 'cancelled') setQualityError('生成已取消');
-                    activeGenerationIdRef.current = null;
+                    stopped = status === 'cancelled' || status === 'failed';
                     setIsAgentRunStarted(false);
                     setIsCancellingGeneration(false);
                     cleanupListeners();
@@ -1835,8 +1786,10 @@ export function Write() {
             });
             unlisteners.push(unlistenRun);
 
-            // 触发 AI Agent 带有自主思考和查阅能力的流式生成
-            const result = await invoke<any>('agent_write', {
+            if (activeGenerationIdRef.current !== generationId) return;
+            const result = await invoke<GenericResult>('agent_write', {
+                autoRevise,
+                resumeResearch,
                 generationId,
                 projectPath,
                 endpoint: fallbackEndpoint,
@@ -1856,23 +1809,48 @@ export function Write() {
                 skillIds: effectiveActiveSkillIds.length > 0 ? effectiveActiveSkillIds : null
             });
 
-            if (result?.success && typeof result.data === 'string') {
-                await runQualityCheck({
-                    content: '',
-                    rawContent: result.data,
-                    expectStoryTags: true,
-                    finishReason: 'ok',
-                    applyRecoveredStory: true,
-                });
-            } else if (result?.error) {
-                setQualityError(`生成失败，未运行质检：${result.error}`);
+            if (activeGenerationIdRef.current !== generationId || contentRevision.current !== revision) return;
+            setIsAgentRunStarted(false);
+            const story = completedAgentStory(result, stopped);
+            if (!story) {
+                const message = result.error || (stopped ? '生成已停止' : '未收到完整正文');
+                setQualityError(message);
+                showToast(`${message}，已保留原稿。`, 'warning');
+                return;
             }
 
+            setContent(story);
+            setStoryPreview('');
+            setIsDirty(story !== savedContentRef.current);
+            setStateDeltaReport(null);
+            setStateDeltaApplyReport(null);
+            setStateDeltaRollbackReport(null);
+            setStateDeltaSyncStatus(null);
+            setSelectedStateDeltaIndices([]);
+            setQualityReport(null);
+            setIsQualityStale(false);
+            setQualityCheckedAt('');
+            setAiQualityReport(null);
+            setAiQualityError('');
+            setIsAiQualityStale(false);
+            setAiQualityCheckedAt('');
+
+            await runQualityCheck({
+                content: story,
+                rawContent: result.data,
+                expectStoryTags: true,
+                finishReason: 'ok',
+            });
+            if (story !== savedContentRef.current && activeGenerationIdRef.current === generationId) {
+                await updateChapterStatus(selectedChapter.node, 'in_progress');
+            }
         } catch (err) {
-            console.error('生成失败', err);
-            setContent(prev => prev + '\n\n[AI 生成发生错误: ' + err + ']');
+            if (activeGenerationIdRef.current !== generationId) return;
+            setQualityError(String(err));
+            showToast('生成失败，已保留原稿。', 'error');
         } finally {
             cleanupListeners();
+            setStoryPreview('');
             activeGenerationIdRef.current = null;
             setIsAgentRunStarted(false);
             setIsCancellingGeneration(false);
@@ -1941,7 +1919,6 @@ export function Write() {
             prompt,
             systemPrompt,
             confirmedContextPack: promptParts.confirmedContextPack,
-            clearEditorBeforeStart: true,
             mode: 'write',
         });
     };
@@ -1989,7 +1966,6 @@ export function Write() {
             prompt,
             systemPrompt,
             confirmedContextPack: promptParts.confirmedContextPack,
-            clearEditorBeforeStart: false,
             mode: 'quality-repair',
         });
     };
@@ -2216,7 +2192,7 @@ export function Write() {
                     ) : (
                         <textarea
                             ref={editorRef}
-                            value={content}
+                            value={storyPreview || content}
                             readOnly={isGenerating}
                             onChange={(e) => handleContentChange(e.target.value)}
                             onScroll={handleEditorScroll}
@@ -2251,17 +2227,17 @@ export function Write() {
                                                 <span className="text-sm font-bold text-primary">
                                                     {generationMode === 'quality-repair'
                                                         ? 'AI 正在按质检修复'
-                                                        : agentActions.length > 0 ? 'Agent 自主查阅中' : 'AI 正在生成正文'}
+                                                        : storyPreview ? '正在接收正文' : '本章写作中'}
                                                 </span>
                                                 <span className="rounded-full border border-border/60 bg-muted/40 px-2 py-0.5 text-[11px] text-muted-foreground">
-                                                    {content.replace(/\s/g, '').length} 字
+                                                    {storyPreview ? '新稿' : '原稿'} {(storyPreview || content).replace(/\s/g, '').length} 字
                                                 </span>
                                                 <span className="rounded-full border border-primary/20 bg-primary/10 px-2 py-0.5 text-[11px] text-primary">
-                                                    自动跟随最新文字
+                                                    {autoRevise ? '可自动修订一次' : '仅质检'}
                                                 </span>
                                             </div>
                                             <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                                                正文区保持可滚动，流式内容会自动滚到最新位置；手动上翻时会暂时停止跟随。
+                                                查证、写作和质检期间保留原稿，收到完整正文后再替换。
                                             </p>
                                         </div>
                                         <button
@@ -2366,6 +2342,7 @@ export function Write() {
                                 <div className="space-y-2">
                                     <h4 className="font-bold text-foreground">关键事件</h4>
                                     <textarea
+                                        disabled={isGenerating || isLoadingContextPreview}
                                         value={localKeyEvents}
                                         onChange={(e) => setLocalKeyEvents(e.target.value)}
                                         className="w-full bg-muted/30 border border-border/50 rounded-lg p-3 text-sm text-foreground focus:ring-1 focus:ring-primary focus:outline-none placeholder:text-muted-foreground resize-none custom-scrollbar"
@@ -2378,6 +2355,7 @@ export function Write() {
                                 <div className="space-y-2">
                                     <h4 className="font-bold text-foreground">自定义写作要求</h4>
                                     <textarea
+                                        disabled={isGenerating || isLoadingContextPreview}
                                         value={localCustomReqs}
                                         onChange={(e) => setLocalCustomReqs(e.target.value)}
                                         className="w-full bg-muted/30 border border-border/50 rounded-lg p-3 text-sm text-foreground focus:ring-1 focus:ring-primary focus:outline-none placeholder:text-muted-foreground resize-none custom-scrollbar"
@@ -2407,7 +2385,21 @@ export function Write() {
 
                                 <div className="space-y-2">
                                     <h4 className="font-bold text-foreground">生成选项</h4>
-                                    <p className="text-xs text-muted-foreground">Agent 模式：AI 会自主调用工具查阅知识库、大纲、前文等资料后再写作</p>
+                                    <fieldset disabled={isGenerating || isLoadingContextPreview} className="space-y-1 rounded-xl bg-muted/30 p-3 disabled:opacity-60">
+                                        <legend className="sr-only">本次写作与修复选项</legend>
+                                        <label className="flex cursor-pointer items-start gap-2 py-1.5">
+                                            <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-primary" checked={autoRevise} onChange={e => setAutoRevise(e.target.checked)} />
+                                            <span className="text-xs font-medium">质检后自动修订
+                                                <span className="mt-0.5 block text-[11px] font-normal leading-relaxed text-muted-foreground">发现问题时最多再请求一次模型，可能增加用量。</span>
+                                            </span>
+                                        </label>
+                                        <label className="flex cursor-pointer items-start gap-2 py-1.5">
+                                            <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-primary" checked={resumeResearch} onChange={e => setResumeResearch(e.target.checked)} />
+                                            <span className="text-xs font-medium">续用本章查证记录
+                                                <span className="mt-0.5 block text-[11px] font-normal leading-relaxed text-muted-foreground">上次中断且资料仍匹配时沿用证据，关闭后重新查证。</span>
+                                            </span>
+                                        </label>
+                                    </fieldset>
                                 </div>
                                 </div>
 
@@ -2426,7 +2418,7 @@ export function Write() {
                                             </button>
                                             <button
                                                 onClick={handlePreviewContext}
-                                                disabled={isLoadingContextPreview}
+                                                disabled={isGenerating || isLoadingContextPreview}
                                                 className="flex items-center px-2 py-1 bg-primary/10 text-primary rounded-md hover:bg-primary/20 transition-colors text-[11px] font-medium disabled:opacity-50"
                                             >
                                                 <RefreshCw className={`w-3 h-3 mr-1 ${isLoadingContextPreview ? 'animate-spin' : ''}`} />
@@ -2492,6 +2484,7 @@ export function Write() {
                                                 <div className="grid grid-cols-[4.5rem_1fr] gap-2 items-center">
                                                     <label className="text-[11px] text-muted-foreground">目标字数</label>
                                                     <input
+                                                        disabled={isGenerating || isLoadingContextPreview}
                                                         value={contractDraft.targetWords}
                                                         onChange={e => updateContractDraft({ targetWords: e.target.value })}
                                                         className="bg-background/40 border border-border/40 rounded px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-primary/50"
@@ -2501,6 +2494,7 @@ export function Write() {
                                                 <div>
                                                     <label className="text-[11px] text-muted-foreground">本章目标</label>
                                                     <textarea
+                                                        disabled={isGenerating || isLoadingContextPreview}
                                                         value={contractDraft.sceneFunction}
                                                         onChange={e => updateContractDraft({ sceneFunction: e.target.value })}
                                                         className="mt-1 w-full bg-background/40 border border-border/40 rounded px-2 py-1 text-xs leading-relaxed resize-none focus:outline-none focus:ring-1 focus:ring-primary/50"
@@ -2511,6 +2505,7 @@ export function Write() {
                                                 <div>
                                                     <label className="text-[11px] text-muted-foreground">必须事件（每行一条）</label>
                                                     <textarea
+                                                        disabled={isGenerating || isLoadingContextPreview}
                                                         value={contractDraft.requiredBeats}
                                                         onChange={e => updateContractDraft({ requiredBeats: e.target.value })}
                                                         className="mt-1 w-full bg-background/40 border border-border/40 rounded px-2 py-1 text-xs leading-relaxed resize-none focus:outline-none focus:ring-1 focus:ring-primary/50"
@@ -2521,6 +2516,7 @@ export function Write() {
                                                 <div>
                                                     <label className="text-[11px] text-muted-foreground">禁止事项（每行一条）</label>
                                                     <textarea
+                                                        disabled={isGenerating || isLoadingContextPreview}
                                                         value={contractDraft.forbiddenMoves}
                                                         onChange={e => updateContractDraft({ forbiddenMoves: e.target.value })}
                                                         className="mt-1 w-full bg-background/40 border border-border/40 rounded px-2 py-1 text-xs leading-relaxed resize-none focus:outline-none focus:ring-1 focus:ring-primary/50"
@@ -2531,6 +2527,7 @@ export function Write() {
                                                 <div>
                                                     <label className="text-[11px] text-muted-foreground">章尾钩子</label>
                                                     <textarea
+                                                        disabled={isGenerating || isLoadingContextPreview}
                                                         value={contractDraft.endingHook}
                                                         onChange={e => updateContractDraft({ endingHook: e.target.value })}
                                                         className="mt-1 w-full bg-background/40 border border-border/40 rounded px-2 py-1 text-xs leading-relaxed resize-none focus:outline-none focus:ring-1 focus:ring-primary/50"
@@ -2541,6 +2538,7 @@ export function Write() {
                                                 <div>
                                                     <label className="text-[11px] text-muted-foreground">情绪推进</label>
                                                     <input
+                                                        disabled={isGenerating || isLoadingContextPreview}
                                                         value={contractDraft.emotionalTarget}
                                                         onChange={e => updateContractDraft({ emotionalTarget: e.target.value })}
                                                         className="mt-1 w-full bg-background/40 border border-border/40 rounded px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-primary/50"
@@ -2548,6 +2546,7 @@ export function Write() {
                                                     />
                                                 </div>
                                                 <button
+                                                    disabled={isGenerating || isLoadingContextPreview}
                                                     onClick={handleConfirmContract}
                                                     className="w-full flex items-center justify-center px-3 py-1.5 bg-primary/10 text-primary rounded-md hover:bg-primary/20 transition-colors text-[11px] font-medium"
                                                 >
@@ -2626,7 +2625,7 @@ export function Write() {
                                             </button>
                                             <button
                                                 onClick={handleRepairFromQuality}
-                                                disabled={isGenerating || isCheckingQuality || isLoadingContextPreview || !content.trim()}
+                                                disabled={generationBusy || !content.trim()}
                                                 className="flex items-center px-2 py-1 bg-amber-500/10 text-amber-600 dark:text-amber-400 rounded-md hover:bg-amber-500/20 transition-colors text-[11px] font-medium disabled:opacity-50"
                                                 title="携带当前正文、质检问题和确认上下文，让 AI 修复/补写本章"
                                             >
@@ -2644,7 +2643,7 @@ export function Write() {
                                             </button>
                                             <button
                                                 onClick={() => runQualityCheck({ content, expectStoryTags: false, notify: true })}
-                                                disabled={isCheckingQuality || !content.trim()}
+                                                disabled={isGenerating || isCheckingQuality || !content.trim()}
                                                 className="flex items-center px-2 py-1 bg-primary/10 text-primary rounded-md hover:bg-primary/20 transition-colors text-[11px] font-medium disabled:opacity-50"
                                             >
                                                 <RefreshCw className={`w-3 h-3 mr-1 ${isCheckingQuality ? 'animate-spin' : ''}`} />
@@ -2862,7 +2861,7 @@ export function Write() {
                                         </h4>
                                         <button
                                             onClick={handlePreviewStateDelta}
-                                            disabled={isPreviewingStateDelta || isQualityStale || !content.trim() || combinedQualityStatus !== 'pass'}
+                                            disabled={isGenerating || isPreviewingStateDelta || isQualityStale || !content.trim() || combinedQualityStatus !== 'pass'}
                                             className="flex items-center px-2 py-1 bg-indigo-500/10 text-indigo-400 rounded-md hover:bg-indigo-500/20 transition-colors text-[11px] font-medium disabled:opacity-50"
                                         >
                                             <RefreshCw className={`w-3 h-3 mr-1 ${isPreviewingStateDelta ? 'animate-spin' : ''}`} />
@@ -2883,7 +2882,7 @@ export function Write() {
                                                 <span>{stateDeltaSyncStatus.message}</span>
                                                 <button
                                                     onClick={() => void refreshStateDeltaSync()}
-                                                    disabled={isCheckingStateDeltaSync}
+                                                    disabled={isGenerating || isCheckingStateDeltaSync}
                                                     className="shrink-0 flex items-center px-2 py-1 bg-background/60 rounded-md hover:bg-background transition-colors disabled:opacity-50"
                                                 >
                                                     <RefreshCw className={`w-3 h-3 mr-1 ${isCheckingStateDeltaSync ? 'animate-spin' : ''}`} />
@@ -2894,7 +2893,7 @@ export function Write() {
                                                 <div className="mt-2 flex items-center gap-2">
                                                     <button
                                                         onClick={handlePreviewStateDelta}
-                                                        disabled={isPreviewingStateDelta || isQualityStale || !content.trim() || combinedQualityStatus !== 'pass'}
+                                                        disabled={isGenerating || isPreviewingStateDelta || isQualityStale || !content.trim() || combinedQualityStatus !== 'pass'}
                                                         className="flex-1 flex items-center justify-center px-2 py-1.5 bg-indigo-500/10 text-indigo-500 rounded-md hover:bg-indigo-500/20 transition-colors disabled:opacity-50"
                                                     >
                                                         <RefreshCw className="w-3 h-3 mr-1" />
@@ -2902,7 +2901,7 @@ export function Write() {
                                                     </button>
                                                     <button
                                                         onClick={handleRollbackStateDelta}
-                                                        disabled={isRollingBackStateDelta}
+                                                        disabled={isGenerating || isRollingBackStateDelta}
                                                         className="flex-1 flex items-center justify-center px-2 py-1.5 bg-amber-500/10 text-amber-600 dark:text-amber-300 rounded-md hover:bg-amber-500/20 transition-colors disabled:opacity-50"
                                                     >
                                                         <RotateCcw className={`w-3 h-3 mr-1 ${isRollingBackStateDelta ? 'animate-spin' : ''}`} />
@@ -2928,7 +2927,7 @@ export function Write() {
                                             <div className="flex items-center gap-2">
                                                 <button
                                                     onClick={handleApplyStateDelta}
-                                                    disabled={isApplyingStateDelta || isQualityStale || combinedQualityStatus !== 'pass' || selectedStateDeltaIndices.length === 0}
+                                                    disabled={isGenerating || isApplyingStateDelta || isQualityStale || combinedQualityStatus !== 'pass' || selectedStateDeltaIndices.length === 0}
                                                     className="flex-1 flex items-center justify-center px-2 py-2 bg-indigo-500 text-white rounded-md hover:bg-indigo-600 transition-colors text-[11px] font-semibold disabled:opacity-50"
                                                 >
                                                     {isApplyingStateDelta ? <RefreshCw className="w-3 h-3 mr-1 animate-spin" /> : <Check className="w-3 h-3 mr-1" />}
@@ -3166,20 +3165,20 @@ export function Write() {
                                 {agentActions.length > 0 && (
                                     <div className="space-y-2 pt-4 border-t border-border/50">
                                         <h4 className="font-bold text-foreground flex items-center text-xs">
-                                            <Sparkles className="w-3 h-3 mr-1 text-primary animate-pulse" />
-                                            Agent 自主思考日志
+                                            <Sparkles className="w-3 h-3 mr-1 text-primary" />
+                                            Agent 写作记录
                                         </h4>
                                         <div className="bg-muted border border-border/60 rounded-lg p-3 max-h-40 overflow-y-auto custom-scrollbar space-y-2">
                                             {agentActions.map((act, idx) => (
                                                 <div key={idx} className="text-xs text-muted-foreground font-mono flex items-start">
                                                     <span className="text-teal-500 mr-1.5 opacity-80">{`>`}</span>
-                                                    <span>{act}</span>
+                                                    <span className="min-w-0 break-all">{act}</span>
                                                 </div>
                                             ))}
                                             {isGenerating && (
                                                 <div className="text-xs text-primary font-mono animate-pulse flex items-center">
                                                     <span className="mr-1.5">{`-`}</span>
-                                                    思考中...
+                                                    生成中…
                                                 </div>
                                             )}
                                         </div>
@@ -3196,15 +3195,15 @@ export function Write() {
                                 <button
                                     className="w-full flex items-center justify-center py-3 bg-primary text-primary-foreground rounded-xl shadow-md shadow-primary/20 hover:bg-primary/90 transition-all font-bold text-sm disabled:opacity-50"
                                     onClick={handleGenerate}
-                                    disabled={isGenerating || isCheckingQuality || isLoadingContextPreview || isSaving}
+                                    disabled={generationBusy}
                                 >
                                     {isGenerating ? <RefreshCw className="w-4 h-4 mr-2 animate-spin" /> : <Sparkles className="w-4 h-4 mr-2" />}
                                     {isGenerating
-                                        ? generationMode === 'quality-repair' ? 'AI 正在修复本章...' : 'AI 正在疯狂码字...'
+                                        ? generationMode === 'quality-repair' ? 'AI 正在修复本章...' : 'AI 正在撰写本章...'
                                         : 'AI 一键生成本章'}
                                 </button>
                                 <p className="text-center text-[10px] text-muted-foreground mt-2 opacity-60">
-                                    警告：生成将会覆盖当前编辑框内的文本
+                                    收到完整正文后替换编辑稿，停止或失败将保留原稿。
                                 </p>
                             </div>
                         </div>
