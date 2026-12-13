@@ -76,7 +76,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          args: ${{ matrix.args }}
+          args: ${{ matrix.args }} --no-bundle
 
       - name: Upload build artifacts (manual)
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -84,12 +84,8 @@ jobs:
         with:
           name: build-${{ matrix.platform }}${{ matrix.args && '-' || '' }}${{ matrix.args && 'aarch64' || '' }}
           path: |
-            src-tauri/target/**/release/bundle/**/*.dmg
-            src-tauri/target/**/release/bundle/**/*.app
-            src-tauri/target/**/release/bundle/**/*.deb
-            src-tauri/target/**/release/bundle/**/*.AppImage
-            src-tauri/target/**/release/bundle/**/*.msi
-            src-tauri/target/**/release/bundle/**/*.exe
+            src-tauri/target/**/release/tauri-app
+            src-tauri/target/**/release/tauri-app.exe
 
   build-android:
     runs-on: ubuntu-22.04
