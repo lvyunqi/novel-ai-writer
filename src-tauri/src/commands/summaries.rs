@@ -551,10 +551,7 @@ mod tests {
     use super::*;
 
     fn temp_summary_project() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "novel-ai-writer-summary-{}",
-            stable_summary_hash(&format!("{:?}", std::time::SystemTime::now()))
-        ))
+        std::env::temp_dir().join(format!("novel-ai-writer-summary-{}", uuid::Uuid::new_v4()))
     }
 
     #[test]

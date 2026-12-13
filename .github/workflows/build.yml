@@ -81,7 +81,7 @@ jobs:
           args: ${{ matrix.args }} --no-bundle
 
       - name: Run Rust unit tests
-        if: matrix.platform == 'ubuntu-22.04'
+        if: matrix.platform == 'ubuntu-22.04' || matrix.platform == 'windows-latest'
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release --lib
 
       - name: Upload desktop executable
@@ -158,6 +158,11 @@ jobs:
 
       - name: Build Android APK and AAB
         run: npx tauri android build --ci --apk --aab --split-per-abi
+
+      - name: Free Android release build intermediates
+        run: |
+          rm -rf src-tauri/target/*linux-android/release
+          df -h
 
       - name: Build signed Android debug APK for direct install
         run: npx tauri android build --ci --debug --apk --target aarch64
