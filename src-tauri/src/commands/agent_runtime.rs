@@ -42,9 +42,16 @@ pub struct AgentRunEvent {
 
 #[derive(Clone)]
 pub struct AgentRunEmitter {
-    app: tauri::AppHandle,
+    sink: AgentEventSink,
     sequencer: AgentRunEventSequencer,
     emit_lock: Arc<Mutex<()>>,
+}
+
+#[derive(Clone)]
+enum AgentEventSink {
+    App(tauri::AppHandle),
+    #[cfg(test)]
+    Memory(Arc<Mutex<Vec<AgentRunEvent>>>),
 }
 
 #[derive(Clone)]
@@ -64,9 +71,30 @@ impl AgentManager {
         app: tauri::AppHandle,
         generation_id: String,
     ) -> Result<(AgentCancellation, AgentRunEmitter, AgentRunGuard), String> {
+        self.start_with_sink(AgentEventSink::App(app), generation_id)
+    }
+
+    #[cfg(test)]
+    pub fn start_headless_run(
+        &self,
+        generation_id: String,
+        events: Arc<Mutex<Vec<AgentRunEvent>>>,
+    ) -> Result<(AgentCancellation, AgentRunEmitter, AgentRunGuard), String> {
+        self.start_with_sink(AgentEventSink::Memory(events), generation_id)
+    }
+
+    fn start_with_sink(
+        &self,
+        sink: AgentEventSink,
+        generation_id: String,
+    ) -> Result<(AgentCancellation, AgentRunEmitter, AgentRunGuard), String> {
         let mut guard = self.register_run(generation_id)?;
         let cancellation = guard.cancellation();
-        let emitter = AgentRunEmitter::new(app, guard.generation_id.clone());
+        let emitter = AgentRunEmitter {
+            sink,
+            sequencer: AgentRunEventSequencer::new(guard.generation_id.clone()),
+            emit_lock: Arc::new(Mutex::new(())),
+        };
         guard.emitter = Some(emitter.clone());
 
         Ok((cancellation, emitter, guard))
@@ -187,14 +215,6 @@ impl Drop for AgentRunGuard {
 }
 
 impl AgentRunEmitter {
-    pub fn new(app: tauri::AppHandle, generation_id: impl Into<String>) -> Self {
-        Self {
-            app,
-            sequencer: AgentRunEventSequencer::new(generation_id),
-            emit_lock: Arc::new(Mutex::new(())),
-        }
-    }
-
     pub fn emit(&self, event_type: &str, payload: Value) -> Result<u64, String> {
         let _emit_guard = self
             .emit_lock
@@ -202,9 +222,16 @@ impl AgentRunEmitter {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let event = self.sequencer.next_event(event_type, payload)?;
         let sequence = event.sequence;
-        self.app
-            .emit(AGENT_RUN_EVENT_NAME, event)
-            .map_err(|error| format!("发送 Agent 运行事件失败: {error}"))?;
+        match &self.sink {
+            AgentEventSink::App(app) => app
+                .emit(AGENT_RUN_EVENT_NAME, event)
+                .map_err(|error| format!("发送 Agent 运行事件失败: {error}"))?,
+            #[cfg(test)]
+            AgentEventSink::Memory(events) => events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(event),
+        }
         Ok(sequence)
     }
 }
@@ -308,6 +335,28 @@ mod tests {
         assert_eq!(second.sequence, 2);
         assert_eq!(second.event_type, "token");
         assert_eq!(second.payload, Value::String("hello".to_string()));
+    }
+
+    #[test]
+    fn headless_run_retains_event_order_and_cancellation() {
+        let manager = AgentManager::default();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (cancel, emitter, guard) = manager
+            .start_headless_run("test".into(), events.clone())
+            .unwrap();
+        emitter.emit("started", Value::Null).unwrap();
+        emitter.clone().emit("token", Value::from("雾")).unwrap();
+        assert!(manager.cancel_run("test"));
+        assert!(cancel.is_cancelled());
+        drop(guard);
+        assert_eq!(manager.active_run_count(), 0);
+        let captured = events.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        assert_eq!(captured[0].sequence, 1);
+        assert_eq!(captured[1].payload, "雾");
+        assert_eq!(captured[2].event_type, "done");
+        assert_eq!(captured[2].sequence, 3);
+        assert_eq!(captured[2].payload["status"], "cancelled");
     }
 
     #[test]

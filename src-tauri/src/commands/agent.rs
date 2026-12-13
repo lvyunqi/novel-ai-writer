@@ -13,8 +13,8 @@ use super::llm_shared::{
     build_chat_completion_body_with_capabilities, build_function_tool, build_http_client,
     build_standard_tools, build_streaming_client, build_tool_result_message, emit_llm_error,
     filter_tools_by_names, normalize_chat_url, object_schema, parse_token_usage_from_response,
-    send_streaming_request_with_options, LlmDebugConfig, LlmProviderCapabilities, LlmProxyConfig,
-    StreamEmitOptions, DEFAULT_LLM_MAX_TOKENS,
+    send_agent_stream, LlmDebugConfig, LlmProviderCapabilities, LlmProxyConfig, StreamEmitOptions,
+    DEFAULT_LLM_MAX_TOKENS,
 };
 use super::skill::{get_writing_style_guide_internal, query_writing_skill_internal};
 use super::stats::record_llm_token_usage;
@@ -800,10 +800,99 @@ pub async fn agent_write(
     llm_debug_enabled: Option<bool>,
     llm_long_context_enabled: Option<bool>,
 ) -> Result<GenericResult, String> {
+    let control = manager.start_run(app.clone(), generation_id)?;
+    run_writing(
+        Some(&app),
+        control,
+        WritingRequest {
+            project_path,
+            endpoint,
+            api_key,
+            model,
+            system_prompt,
+            user_prompt,
+            temperature,
+            max_tokens,
+            _max_tool_rounds,
+            skill_ids,
+            volume_title,
+            volume_folder,
+            chapter_title,
+            chapter_id,
+            chapter_filename,
+            chapter_index,
+            involved_characters,
+            confirmed_context_pack,
+            proxy_enabled,
+            proxy_url,
+            llm_debug_enabled,
+            llm_long_context_enabled,
+        },
+    )
+    .await
+}
+
+pub(super) struct WritingRequest {
+    pub project_path: String,
+    pub endpoint: String,
+    pub api_key: String,
+    pub model: String,
+    pub system_prompt: String,
+    pub user_prompt: String,
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<u32>,
+    pub _max_tool_rounds: Option<u32>,
+    pub skill_ids: Option<Vec<String>>,
+    pub volume_title: Option<String>,
+    pub volume_folder: Option<String>,
+    pub chapter_title: Option<String>,
+    pub chapter_id: Option<String>,
+    pub chapter_filename: Option<String>,
+    pub chapter_index: Option<usize>,
+    pub involved_characters: Option<Vec<String>>,
+    pub confirmed_context_pack: Option<String>,
+    pub proxy_enabled: Option<bool>,
+    pub proxy_url: Option<String>,
+    pub llm_debug_enabled: Option<bool>,
+    pub llm_long_context_enabled: Option<bool>,
+}
+
+pub(super) async fn run_writing(
+    app: Option<&tauri::AppHandle>,
+    control: (
+        super::agent_runtime::AgentCancellation,
+        AgentRunEmitter,
+        super::agent_runtime::AgentRunGuard,
+    ),
+    input: WritingRequest,
+) -> Result<GenericResult, String> {
+    let WritingRequest {
+        project_path,
+        endpoint,
+        api_key,
+        model,
+        system_prompt,
+        user_prompt,
+        temperature,
+        max_tokens,
+        _max_tool_rounds,
+        skill_ids,
+        volume_title,
+        volume_folder,
+        chapter_title,
+        chapter_id,
+        chapter_filename,
+        chapter_index,
+        involved_characters,
+        confirmed_context_pack,
+        proxy_enabled,
+        proxy_url,
+        llm_debug_enabled,
+        llm_long_context_enabled,
+    } = input;
+    let (cancellation, run_emitter, mut run_guard) = control;
     let started = std::time::Instant::now();
     let mut total_tokens = Some(0_u64);
-    let (cancellation, run_emitter, mut run_guard) =
-        manager.start_run(app.clone(), generation_id)?;
     let _ = run_emitter.emit("started", serde_json::json!({ "status": "running" }));
     let _generation_lock = match acquire_chapter_generation_lock(
         &project_path,
@@ -848,7 +937,7 @@ pub async fn agent_write(
         serde_json::json!({"role": "system", "content": system_prompt}),
         serde_json::json!({"role": "user", "content": user_prompt}),
     ];
-    let active_skill_ids = skill_ids.unwrap_or_default();
+    let active_skill_ids = skill_ids.filter(|_| app.is_some()).unwrap_or_default();
     let has_skills = !active_skill_ids.is_empty();
     let context_defaults = ChapterContextRequest {
         volume_title,
@@ -885,7 +974,7 @@ pub async fn agent_write(
     };
     let pack = tokio::select! {
         _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
-        pack = run.pack(&project_path, &context_defaults, Some(&app), confirmed_context_pack.as_ref(), false) => pack,
+        pack = run.pack(&project_path, &context_defaults, app, confirmed_context_pack.as_ref(), false) => pack,
     };
     let reader = WritingTools {
         project_path: &project_path,
@@ -905,10 +994,6 @@ pub async fn agent_write(
     let mut remaining_tool_chars = if long_context { 96_000 } else { 24_000 };
 
     let api_url = normalize_chat_url(&endpoint);
-    eprintln!(
-        "[agent_write] 开始，URL={}, model={}, provider={:?}, supports_tools={}, strict_tools={}",
-        api_url, model, capabilities.flavor, capabilities.supports_tools, capabilities.strict_tools
-    );
     let client = build_streaming_client(&proxy_config)?;
     let mut final_content = String::new();
 
@@ -974,9 +1059,9 @@ pub async fn agent_write(
 
             let mut last_err = String::new();
             let mut result_opt: Option<super::llm_shared::StreamRoundResult> = None;
-            for attempt in 1..=3u32 {
-                match send_streaming_request_with_options(
-                    &app,
+            for attempt in 1..=if app.is_some() { 3u32 } else { 1 } {
+                match send_agent_stream(
+                    app,
                     &client,
                     &api_url,
                     &api_key,
@@ -1010,7 +1095,7 @@ pub async fn agent_write(
                     }
                     Err(e) => {
                         last_err = e;
-                        if attempt < 3 {
+                        if attempt < 3 && app.is_some() {
                             let wait_secs = attempt * 3;
                             emit_agent_action(
                                 &run_emitter,
@@ -1149,7 +1234,7 @@ pub async fn agent_write(
                                     .map(|s| s.trim())
                                     .filter(|s| !s.is_empty());
                                 match query_writing_skill_internal(
-                                    &app,
+                                    app.expect("skills require desktop or mobile host"),
                                     &active_skill_ids,
                                     &query,
                                     category,
@@ -1179,7 +1264,10 @@ pub async fn agent_write(
                             if selected_id.is_empty() {
                                 "错误：没有激活的写作技能。".to_string()
                             } else {
-                                match get_writing_style_guide_internal(&app, selected_id) {
+                                match get_writing_style_guide_internal(
+                                    app.expect("skills require host"),
+                                    selected_id,
+                                ) {
                                     Ok(guide) => guide,
                                     Err(e) => {
                                         let hint = active_skill_ids
@@ -1266,12 +1354,12 @@ pub async fn agent_write(
 
     let mut final_success = false;
     let mut final_last_err = String::new();
-    for attempt in 1..=3u32 {
+    for attempt in 1..=if app.is_some() { 3u32 } else { 1 } {
         if cancellation.is_cancelled() {
             return Ok(cancelled_generation_result());
         }
-        match send_streaming_request_with_options(
-            &app,
+        match send_agent_stream(
+            app,
             &client,
             &api_url,
             &api_key,
@@ -1303,12 +1391,11 @@ pub async fn agent_write(
                 break;
             }
             Err(e) => {
-                eprintln!("[agent_write] 最终请求第{}次失败: {}", attempt, e);
                 final_last_err = e;
                 if cancellation.is_cancelled() {
                     return Ok(cancelled_generation_result());
                 }
-                if attempt < 3 {
+                if attempt < 3 && app.is_some() {
                     let wait_secs = attempt * 3;
                     emit_agent_action(
                         &run_emitter,

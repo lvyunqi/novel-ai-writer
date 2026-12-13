@@ -820,7 +820,7 @@ impl Default for StreamEmitOptions {
 }
 
 fn emit_stream_event(
-    app: &tauri::AppHandle,
+    app: Option<&tauri::AppHandle>,
     emit_options: &StreamEmitOptions,
     event_type: &str,
     legacy_event_name: &str,
@@ -828,7 +828,7 @@ fn emit_stream_event(
 ) {
     if let Some(emitter) = &emit_options.run_emitter {
         let _ = emitter.emit(event_type, serde_json::json!(payload));
-    } else {
+    } else if let Some(app) = app {
         let _ = app.emit(legacy_event_name, payload);
     }
 }
@@ -836,6 +836,20 @@ fn emit_stream_event(
 /// 发送流式请求并解析 SSE 响应；工具规划阶段可关闭正文 token 转发，避免污染编辑器。
 pub async fn send_streaming_request_with_options(
     app: &tauri::AppHandle,
+    client: &reqwest::Client,
+    api_url: &str,
+    api_key: &str,
+    body: &serde_json::Value,
+    emit_options: StreamEmitOptions,
+) -> Result<StreamRoundResult, String> {
+    send_agent_stream(Some(app), client, api_url, api_key, body, emit_options).await
+}
+
+/// The headless evaluation runner uses the same parser and cancellation
+/// path as the editor. It never forwards request metadata or response bodies
+/// to diagnostics. Errors crossing that boundary carry only stable categories.
+pub async fn send_agent_stream(
+    app: Option<&tauri::AppHandle>,
     client: &reqwest::Client,
     api_url: &str,
     api_key: &str,
@@ -864,20 +878,22 @@ pub async fn send_streaming_request_with_options(
             {
                 retried_without_usage = true;
                 remove_stream_usage_request(&mut effective_body);
-                emit_llm_debug_log(
-                    app,
-                    &emit_options.debug,
-                    "compat_fallback",
-                    "POST",
-                    api_url,
-                    Some(&effective_body),
-                    None,
-                    None,
-                    Some(serde_json::json!({
-                        "reason": "stream_options.include_usage is not accepted by this endpoint; retried without usage telemetry",
-                        "original_error": err,
-                    })),
-                );
+                if let Some(app) = app {
+                    emit_llm_debug_log(
+                        app,
+                        &emit_options.debug,
+                        "compat_fallback",
+                        "POST",
+                        api_url,
+                        Some(&effective_body),
+                        None,
+                        None,
+                        Some(serde_json::json!({
+                            "reason": "stream_options.include_usage is not accepted by this endpoint; retried without usage telemetry",
+                            "original_error": err,
+                        })),
+                    );
+                }
                 continue;
             }
             Err(err) => return Err(err),
@@ -886,26 +902,27 @@ pub async fn send_streaming_request_with_options(
 }
 
 async fn send_streaming_request_once(
-    app: &tauri::AppHandle,
+    app: Option<&tauri::AppHandle>,
     client: &reqwest::Client,
     api_url: &str,
     api_key: &str,
     body: &serde_json::Value,
     emit_options: StreamEmitOptions,
 ) -> Result<StreamRoundResult, String> {
-    eprintln!("[llm_shared] send_streaming_request -> POST {}", api_url);
     let started_at = Instant::now();
-    emit_llm_debug_log(
-        app,
-        &emit_options.debug,
-        "request",
-        "POST",
-        api_url,
-        Some(body),
-        None,
-        None,
-        None,
-    );
+    if let Some(app) = app {
+        emit_llm_debug_log(
+            app,
+            &emit_options.debug,
+            "request",
+            "POST",
+            api_url,
+            Some(body),
+            None,
+            None,
+            None,
+        );
+    }
 
     let response_future = client
         .post(api_url)
@@ -922,54 +939,92 @@ async fn send_streaming_request_once(
         response_future.await
     };
     let response = response_result.map_err(|e| {
-        eprintln!("[llm_shared] 连接失败: {}", e);
+        if app.is_none() {
+            return if e.is_timeout() {
+                "请求超时"
+            } else if e.is_connect() {
+                "无法连接模型服务"
+            } else {
+                "请求失败"
+            }
+            .to_owned();
+        }
         let msg = format!("请求失败: {}", e);
-        emit_llm_debug_log(
-            app,
-            &emit_options.debug,
-            "error",
-            "POST",
-            api_url,
-            Some(body),
-            None,
-            Some(started_at.elapsed().as_millis()),
-            Some(serde_json::json!({ "error": msg })),
-        );
-        emit_llm_error(app, &msg);
+        if let Some(app) = app {
+            emit_llm_debug_log(
+                app,
+                &emit_options.debug,
+                "error",
+                "POST",
+                api_url,
+                Some(body),
+                None,
+                Some(started_at.elapsed().as_millis()),
+                Some(serde_json::json!({ "error": msg })),
+            );
+        }
+        if let Some(app) = app {
+            emit_llm_error(app, &msg);
+        }
         msg
     })?;
 
-    eprintln!("[llm_shared] HTTP 状态: {}", response.status());
-    emit_llm_debug_log(
-        app,
-        &emit_options.debug,
-        "response",
-        "POST",
-        api_url,
-        Some(body),
-        Some(response.status().as_u16()),
-        Some(started_at.elapsed().as_millis()),
-        None,
-    );
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let body_text = response.text().await.unwrap_or_default();
-        let err = format!("API 错误 HTTP {}: {}", status, body_text);
-        eprintln!("[llm_shared] API 报错: {} - {}", status, body_text);
+    if let Some(app) = app {
         emit_llm_debug_log(
             app,
             &emit_options.debug,
-            "error",
+            "response",
             "POST",
             api_url,
             Some(body),
-            Some(status.as_u16()),
+            Some(response.status().as_u16()),
             Some(started_at.elapsed().as_millis()),
-            Some(serde_json::json!({ "error": err, "response_body": body_text })),
+            None,
         );
+    }
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let read = tokio::time::timeout(std::time::Duration::from_secs(30), response.text());
+        let body_text = if let Some(cancel) = &emit_options.cancellation {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err("生成已取消".to_owned()),
+                result = read => result,
+            }
+        } else {
+            read.await
+        }
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+        if app.is_none() {
+            let detail =
+                if has_stream_usage_request(body) && is_stream_usage_compat_error(&body_text) {
+                    " unsupported stream_options"
+                } else {
+                    ""
+                };
+            return Err(format!("API 错误 HTTP {}{detail}", status.as_u16()));
+        }
+        let err = format!("API 错误 HTTP {}: {}", status, body_text);
+
+        if let Some(app) = app {
+            emit_llm_debug_log(
+                app,
+                &emit_options.debug,
+                "error",
+                "POST",
+                api_url,
+                Some(body),
+                Some(status.as_u16()),
+                Some(started_at.elapsed().as_millis()),
+                Some(serde_json::json!({ "error": err, "response_body": body_text })),
+            );
+        }
         if !(has_stream_usage_request(body) && is_stream_usage_compat_error(&body_text)) {
-            emit_llm_error(app, &body_text);
+            if let Some(app) = app {
+                emit_llm_error(app, &body_text);
+            }
         }
         return Err(err);
     }
@@ -988,6 +1043,80 @@ async fn send_streaming_request_once(
         .to_string();
     let mut token_usage: Option<LlmTokenUsage> = None;
 
+    let mut consume = |json: &serde_json::Value| -> Result<(), String> {
+        if !json["error"].is_null() {
+            return Err("模型服务返回错误事件".to_owned());
+        }
+        if let Some(usage) = parse_token_usage_from_response(
+            json,
+            api_url,
+            &request_model,
+            &emit_options.debug.label,
+        ) {
+            token_usage = Some(usage);
+        }
+        if let Some(reason) = json
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("finish_reason"))
+            .and_then(|r| r.as_str())
+        {
+            finish_reason = Some(reason.to_string());
+        }
+        if let Some(delta) = json
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("delta").or_else(|| c.get("message")))
+        {
+            if let Some(r) = delta.get("reasoning_content").and_then(|r| r.as_str()) {
+                reasoning_content.push_str(r);
+                // 思维链 token 单独事件，不混入 chat-token 以免污染 <story> 标签检测
+                if emit_options.emit_reasoning {
+                    emit_stream_event(
+                        app,
+                        &emit_options,
+                        "reasoning",
+                        "chat-reasoning",
+                        r.to_string(),
+                    );
+                }
+            }
+            if let Some(c) = delta.get("content").and_then(|c| c.as_str()) {
+                content.push_str(c);
+                if emit_options.emit_content {
+                    emit_stream_event(app, &emit_options, "token", "chat-token", c.to_string());
+                }
+            }
+            if let Some(tcs) = delta.get("tool_calls").and_then(|t| t.as_array()) {
+                for (offset, tc) in tcs.iter().enumerate() {
+                    let index = tc
+                        .get("index")
+                        .and_then(|i| i.as_u64())
+                        .unwrap_or(offset as u64) as usize;
+                    let entry = tool_calls_map
+                        .entry(index)
+                        .or_insert_with(ToolCallTracker::default);
+                    if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
+                        if entry.id.is_empty() {
+                            entry.id = id.to_string();
+                        }
+                    }
+                    if let Some(func) = tc.get("function") {
+                        if let Some(name) = func.get("name").and_then(|n| n.as_str()) {
+                            if entry.name.is_empty() {
+                                entry.name = name.to_string();
+                            }
+                        }
+                        if let Some(args) = func.get("arguments").and_then(|a| a.as_str()) {
+                            entry.arguments.push_str(args);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
     let read_timeout = std::time::Duration::from_secs(120); // 单个 chunk 读取超时
     let mut is_done = false;
     loop {
@@ -1005,125 +1134,55 @@ async fn send_streaming_request_once(
         };
         let chunk_result = match chunk_result {
             Ok(Some(result)) => result,
-            Ok(None) => break, // 流正常结束
+            Ok(None) => {
+                // Some relays omit the final line break on their last SSE frame.
+                if !buffer.trim().is_empty() {
+                    let data = buffer.trim().trim_start_matches("data:").trim();
+                    if data != "[DONE]" {
+                        let json = serde_json::from_str::<serde_json::Value>(data)
+                            .map_err(|_| "模型响应不是有效的 JSON 或 SSE".to_owned())?;
+                        consume(&json)?;
+                    }
+                }
+                break;
+            }
             Err(_) => {
                 // 超时：超过 120 秒未收到任何数据
-                let has_data = !content.is_empty()
-                    || !reasoning_content.is_empty()
-                    || !tool_calls_map.is_empty();
-                if has_data {
-                    // 已有部分数据，视为流意外中断但保留已有内容
-                    eprintln!("[llm_shared] 读取超时但已有部分数据，视为完成");
-                    break;
-                } else {
-                    return Err("STALL: 服务端超过120秒无响应数据".to_string());
-                }
+                return Err("STALL: 服务端超过120秒无响应数据".to_string());
             }
         };
         match chunk_result {
             Ok(chunk) => {
                 let text = decoder
                     .push(&chunk)
-                    .map_err(|e| format!("stream UTF-8 decode failed: {}", e))?;
+                    .map_err(|_| "模型响应包含无效 UTF-8".to_owned())?;
                 buffer.push_str(&text);
 
+                // Gateways may return one JSON object even for stream=true.
+                // Preserve pretty-printed JSON across chunks, including newlines.
+                if buffer.trim_start().starts_with('{') {
+                    continue;
+                }
                 while let Some(pos) = buffer.find('\n') {
-                    let line = buffer[..pos].trim().to_string();
-                    buffer = buffer[pos + 1..].to_string();
-
-                    if line.starts_with("data: ") {
-                        let data = &line[6..];
+                    let line = buffer[..pos].trim();
+                    if let Some(data) = line.strip_prefix("data:").map(str::trim) {
                         if data == "[DONE]" {
                             is_done = true;
                             break;
                         }
-
-                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
-                            if let Some(usage) = parse_token_usage_from_response(
-                                &json,
-                                api_url,
-                                &request_model,
-                                &emit_options.debug.label,
-                            ) {
-                                token_usage = Some(usage);
-                            }
-                            if let Some(reason) = json
-                                .get("choices")
-                                .and_then(|c| c.get(0))
-                                .and_then(|c| c.get("finish_reason"))
-                                .and_then(|r| r.as_str())
-                            {
-                                finish_reason = Some(reason.to_string());
-                            }
-                            if let Some(delta) = json
-                                .get("choices")
-                                .and_then(|c| c.get(0))
-                                .and_then(|c| c.get("delta"))
-                            {
-                                if let Some(r) =
-                                    delta.get("reasoning_content").and_then(|r| r.as_str())
-                                {
-                                    reasoning_content.push_str(r);
-                                    // 思维链 token 单独事件，不混入 chat-token 以免污染 <story> 标签检测
-                                    if emit_options.emit_reasoning {
-                                        emit_stream_event(
-                                            app,
-                                            &emit_options,
-                                            "reasoning",
-                                            "chat-reasoning",
-                                            r.to_string(),
-                                        );
-                                    }
-                                }
-                                if let Some(c) = delta.get("content").and_then(|c| c.as_str()) {
-                                    content.push_str(c);
-                                    if emit_options.emit_content {
-                                        emit_stream_event(
-                                            app,
-                                            &emit_options,
-                                            "token",
-                                            "chat-token",
-                                            c.to_string(),
-                                        );
-                                    }
-                                }
-                                if let Some(tcs) =
-                                    delta.get("tool_calls").and_then(|t| t.as_array())
-                                {
-                                    for tc in tcs {
-                                        let index =
-                                            tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0)
-                                                as usize;
-                                        let entry = tool_calls_map
-                                            .entry(index)
-                                            .or_insert_with(ToolCallTracker::default);
-                                        if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
-                                            if entry.id.is_empty() {
-                                                entry.id = id.to_string();
-                                            }
-                                        }
-                                        if let Some(func) = tc.get("function") {
-                                            if let Some(name) =
-                                                func.get("name").and_then(|n| n.as_str())
-                                            {
-                                                if entry.name.is_empty() {
-                                                    entry.name = name.to_string();
-                                                }
-                                            }
-                                            if let Some(args) =
-                                                func.get("arguments").and_then(|a| a.as_str())
-                                            {
-                                                entry.arguments.push_str(args);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        if !data.is_empty() {
+                            let json = serde_json::from_str::<serde_json::Value>(data)
+                                .map_err(|_| "模型响应包含无效 SSE 数据".to_owned())?;
+                            consume(&json)?;
                         }
                     }
+                    buffer.drain(..=pos);
                 }
             }
             Err(e) => {
+                if app.is_none() {
+                    return Err("模型响应流中断".to_owned());
+                }
                 return Err(format!("流中断: {}", e));
             }
         }
@@ -1132,8 +1191,15 @@ async fn send_streaming_request_once(
     // 将 tool_calls_map 按索引排序转为 Vec
     decoder
         .finish()
-        .map_err(|e| format!("stream UTF-8 decode failed: {}", e))?;
+        .map_err(|_| "模型响应包含无效 UTF-8".to_owned())?;
 
+    if app.is_none()
+        && content.trim().is_empty()
+        && tool_calls_map.is_empty()
+        && finish_reason.is_none()
+    {
+        return Err("模型响应没有可用正文或工具调用".to_owned());
+    }
     let mut keys: Vec<usize> = tool_calls_map.keys().cloned().collect();
     keys.sort();
     let tool_calls: Vec<ToolCallTracker> = keys
@@ -1147,29 +1213,31 @@ async fn send_streaming_request_once(
         })
         .collect();
 
-    emit_llm_debug_log(
-        app,
-        &emit_options.debug,
-        "stream_complete",
-        "POST",
-        api_url,
-        Some(body),
-        Some(200),
-        Some(started_at.elapsed().as_millis()),
-        Some(serde_json::json!({
-            "content_chars": content.chars().count(),
-            "reasoning_chars": reasoning_content.chars().count(),
-            "finish_reason": finish_reason,
-            "token_usage": token_usage.as_ref(),
-            "tool_calls": tool_calls.iter().map(|call| {
-                serde_json::json!({
-                    "id": call.id,
-                    "name": call.name,
-                    "arguments_chars": call.arguments.chars().count(),
-                })
-            }).collect::<Vec<_>>()
-        })),
-    );
+    if let Some(app) = app {
+        emit_llm_debug_log(
+            app,
+            &emit_options.debug,
+            "stream_complete",
+            "POST",
+            api_url,
+            Some(body),
+            Some(200),
+            Some(started_at.elapsed().as_millis()),
+            Some(serde_json::json!({
+                "content_chars": content.chars().count(),
+                "reasoning_chars": reasoning_content.chars().count(),
+                "finish_reason": finish_reason,
+                "token_usage": token_usage.as_ref(),
+                "tool_calls": tool_calls.iter().map(|call| {
+                    serde_json::json!({
+                        "id": call.id,
+                        "name": call.name,
+                        "arguments_chars": call.arguments.chars().count(),
+                    })
+                }).collect::<Vec<_>>()
+            })),
+        );
+    }
 
     Ok(StreamRoundResult {
         content,
@@ -1445,7 +1513,7 @@ pub async fn send_responses_streaming_request_with_options(
                 }
                 content.push_str(&delta);
                 if emit_options.emit_content {
-                    emit_stream_event(app, &emit_options, "token", "chat-token", delta);
+                    emit_stream_event(Some(app), &emit_options, "token", "chat-token", delta);
                 }
             }
 
@@ -2118,6 +2186,173 @@ pub async fn execute_tool(name: &str, args: &serde_json::Value, project_path: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise the real HTTP parser without credentials, an app handle,
+    // external network access, or the configured live evaluation relay.
+    async fn mock_relay(replies: Vec<(u16, &'static str)>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0; 1024];
+                loop {
+                    let count = stream.read(&mut buf).await.unwrap();
+                    if count == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buf[..count]);
+                    if let Some(pos) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&request[..pos]).to_ascii_lowercase();
+                        let len: usize = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        if request.len() >= pos + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let response = format!("HTTP/1.1 {status} Mock\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        format!("http://{addr}/private/chat/completions")
+    }
+
+    async fn headless_request(
+        url: &str,
+        options: StreamEmitOptions,
+    ) -> Result<StreamRoundResult, String> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(4))
+            .build()
+            .unwrap();
+        send_agent_stream(
+            None,
+            &client,
+            url,
+            "mock-credential",
+            &serde_json::json!({"stream":true, "stream_options":{"include_usage":true}}),
+            options,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn headless_json_tools_keep_distinct_indices_and_optional_usage() {
+        let url = mock_relay(vec![(
+            200,
+            r#"{
+            "choices":[{"message":{"tool_calls":[
+                {"id":"a","function":{"name":"list_chapters","arguments":"{}"}},
+                {"id":"b","function":{"name":"get_outline","arguments":"{}"}}
+            ]}}]
+        }"#,
+        )])
+        .await;
+        let result = headless_request(&url, StreamEmitOptions::default())
+            .await
+            .unwrap();
+        assert!(result.usage.is_none());
+        assert_eq!(result.tool_calls.len(), 2);
+        assert_eq!(result.tool_calls[0].name, "list_chapters");
+        assert_eq!(result.tool_calls[1].id, "b");
+    }
+
+    #[tokio::test]
+    async fn headless_usage_fallback_parses_sse_and_routes_tokens_to_matching_run() {
+        use crate::commands::agent_runtime::AgentManager;
+        use std::sync::{Arc, Mutex};
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let manager = AgentManager::default();
+        let (cancel, emitter, mut guard) = manager
+            .start_headless_run("story".into(), events.clone())
+            .unwrap();
+        let url = mock_relay(vec![
+            (400, "unsupported stream_options"),
+            (
+                200,
+                concat!(
+                    "data:{\"choices\":[{\"delta\":{\"content\":\"雾\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"港\"}}]}\n\n",
+                    "data: {\"usage\":{\"total_tokens\":17}}"
+                ),
+            ),
+        ])
+        .await;
+        let result = headless_request(
+            &url,
+            StreamEmitOptions {
+                cancellation: Some(cancel),
+                run_emitter: Some(emitter),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.content, "雾港");
+        assert_eq!(result.usage.unwrap().total_tokens, 17);
+        guard.finish(serde_json::json!({"status":"completed"}));
+        drop(guard);
+        let captured = events.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        assert_eq!(captured[0].generation_id, "story");
+        assert_eq!(captured[1].payload, "港");
+        assert_eq!(captured[2].payload["status"], "completed");
+    }
+
+    #[tokio::test]
+    async fn headless_errors_exclude_service_details_and_manuscript() {
+        for (status, body) in [
+            (400, "mock-credential manuscript"),
+            (200, "data: {\"error\":\"manuscript\"}\n"),
+            (200, "data: manuscript\n"),
+        ] {
+            let url = mock_relay(vec![(status, body)]).await;
+            let error = headless_request(&url, StreamEmitOptions::default())
+                .await
+                .err()
+                .unwrap();
+            for sensitive in ["private", "127.0.0.1", "mock-credential", "manuscript"] {
+                assert!(!error.contains(sensitive));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn headless_cancellation_interrupts_pending_request() {
+        use crate::commands::agent_runtime::AgentManager;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/pending", listener.local_addr().unwrap());
+        let manager = AgentManager::default();
+        let (cancel, _, _guard) = manager
+            .start_headless_run("cancel".into(), Default::default())
+            .unwrap();
+        let task = tokio::spawn(async move {
+            headless_request(
+                &url,
+                StreamEmitOptions {
+                    cancellation: Some(cancel),
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+        let timeout = std::time::Duration::from_secs(2);
+        let _pending = tokio::time::timeout(timeout, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        manager.cancel_run("cancel");
+        let result = tokio::time::timeout(timeout, task).await.unwrap().unwrap();
+        assert_eq!(result.err().as_deref(), Some("生成已取消"));
+    }
 
     #[test]
     fn detects_deepseek_reasoner_as_no_tool_model() {
