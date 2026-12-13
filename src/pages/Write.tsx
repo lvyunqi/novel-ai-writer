@@ -14,7 +14,7 @@ import { appAlert, appConfirm } from '../components/ui/AppDialog';
 import { aiReviewWriteQuality, appendProjectStyleSample, applyStateDelta, cancelAgentWrite, checkStateDeltaSync, checkWriteQuality, ensureProjectStyleSkill, listSkills, previewChapterContext, previewStateDelta, readChapterVersioned, rollbackStateDeltaForChapter, saveChapterVersioned, type AgentRunEvent, type GenericResult, type AiQualityReviewReport, type ChapterContextPreview, type QualityContext, type QualityReport, type QualityStatus, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 import { buildChapterConfirmation, buildQualityRevisionUserPrompt, buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION, type AiQualityReviewHistoryItem } from '../lib/writingPrompt';
-import { useCompactLayout } from '../lib/platform';
+import { useCompactLayout, useSingleWritingPanel } from '../lib/platform';
 import { cn } from '../lib/utils';
 
 // 借用大纲页面的类型定义，也可将其抽取为公共类型
@@ -503,12 +503,13 @@ export function Write() {
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const isMobile = useCompactLayout();
+    const singlePanel = useSingleWritingPanel();
 
     // 状态管理
     const [content, setContent] = useState('');
     const [outline, setOutline] = useState<OutlineNode[]>([]);
     const [selectedChapter, setSelectedChapter] = useState<{ volId: string, chapId: string, node: OutlineNode, volTitle: string } | null>(null);
-    const [isSidebarOpen, setIsSidebarOpen] = useState(!isMobile);     // 右侧边栏 AI
+    const [isSidebarOpen, setIsSidebarOpen] = useState(!singlePanel);     // 右侧边栏 AI
     const [isLeftSidebarOpen, setIsLeftSidebarOpen] = useState(!isMobile); // 左侧边栏 目录
     const run = useAppStore(state => chapterRun(state.agentRuns, projectPath, selectedChapter?.chapId));
     const isGenerating = run?.status === 'running';
@@ -607,9 +608,9 @@ export function Write() {
     }, [selectedDraftKey]);
 
     useEffect(() => {
-        setIsSidebarOpen(!isMobile);
+        setIsSidebarOpen(!singlePanel);
         setIsLeftSidebarOpen(!isMobile);
-    }, [isMobile]);
+    }, [isMobile, singlePanel]);
 
     useEffect(() => {
         if (!isMobile || !(isSidebarOpen || isLeftSidebarOpen)) return;
@@ -2165,30 +2166,19 @@ export function Write() {
                 {/* 工具栏 */}
                 <div className={cn(
                     "flex items-center justify-between gap-3 glass-panel rounded-2xl shrink-0",
-                    isMobile ? "min-h-11 px-1 mb-1 gap-1" : "h-14 px-4 mb-4"
+                    isMobile ? "min-h-11 px-1 mb-1 gap-1" : "h-14 px-4 mb-2"
                 )}>
                     <div className="flex min-w-0 flex-1 items-center space-x-2 text-muted-foreground">
-                        <button onClick={() => { if (isMobile) setIsSidebarOpen(false); setIsLeftSidebarOpen(!isLeftSidebarOpen); }} className="min-h-11 min-w-11 grid place-items-center p-2 hover:bg-muted/50 rounded-lg transition-colors shrink-0" title="切换左边栏">
+                        <button onClick={() => { if (singlePanel) setIsSidebarOpen(false); setIsLeftSidebarOpen(!isLeftSidebarOpen); }} className="min-h-11 min-w-11 grid place-items-center p-2 hover:bg-muted/50 rounded-lg transition-colors shrink-0" aria-expanded={isLeftSidebarOpen} title="切换左边栏">
                             <AlignLeft className="w-4 h-4" />
                         </button>
                         <div className="w-px h-4 bg-border mx-1 sm:mx-2 shrink-0" />
                         <span className="min-w-0 truncate text-sm font-medium text-foreground">
                             {selectedChapter ? `${selectedChapter.volTitle} / ${selectedChapter.node.title}` : '当前未选择章节'}
                         </span>
-                        <span className={cn("text-xs opacity-60 shrink-0", isMobile ? "hidden" : "ml-4")}>
-                            本章: {content.replace(/\s/g, '').length} 字
-                        </span>
-                        {isDirty && <span className={cn("text-xs text-amber-500 font-medium shrink-0", isMobile ? "hidden" : "ml-2")}>未保存</span>}
-                        {autoSaveStatus === 'saved' && <span className={cn("text-xs text-green-500 font-medium shrink-0", isMobile ? "hidden" : "ml-2")}>已自动保存（手动保存以更新知识库）</span>}
-                        {autoSaveStatus === 'saving' && <span className={cn("text-xs text-primary font-medium animate-pulse shrink-0", isMobile ? "hidden" : "ml-2")}>自动保存中...</span>}
-                        {qualityReport && !isMobile && (
-                            <span className={`text-xs ml-2 px-2 py-0.5 rounded-md border font-medium ${qualityStatusClass}`}>
-                                {qualityStatusText}{isQualityStale ? ' · 已过期' : ''}
-                            </span>
-                        )}
                     </div>
                     <div className="flex items-center space-x-2 shrink-0">
-                        <button disabled={!selectedChapter} onClick={() => { if (isMobile) setIsLeftSidebarOpen(false); setIsSidebarOpen(!isSidebarOpen); }} className="min-h-11 min-w-11 grid place-items-center p-2 hover:bg-muted/50 rounded-lg transition-colors text-muted-foreground" title="切换右侧 AI 助手面板">
+                        <button disabled={!selectedChapter} onClick={() => { if (singlePanel) setIsLeftSidebarOpen(false); setIsSidebarOpen(!isSidebarOpen); }} className="min-h-11 min-w-11 grid place-items-center p-2 hover:bg-muted/50 rounded-lg transition-colors text-muted-foreground" aria-expanded={isSidebarOpen} title="切换右侧 AI 助手面板">
                             {isSidebarOpen ? <PanelRightClose className="w-5 h-5" /> : <PanelRightOpen className="w-5 h-5" />}
                         </button>
                         <button
@@ -2202,8 +2192,8 @@ export function Write() {
                     </div>
                 </div>
 
-                {isMobile && (
-                    <div className="writing-meta mb-1 flex shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap text-xs text-muted-foreground">
+                {selectedChapter && (
+                    <div className={cn("writing-meta flex shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap text-xs text-muted-foreground", isMobile ? "mb-1" : "mb-2")}>
                         <span className="rounded-full border border-border/50 bg-muted/30 px-2.5 py-1">
                             {content.replace(/\s/g, '').length} 字
                         </span>
@@ -2248,7 +2238,7 @@ export function Write() {
                             onTouchMove={handleEditorTouchMove}
                             className={cn(
                                 "w-full h-full resize-none bg-transparent focus:outline-none leading-loose font-serif text-foreground/90 custom-scrollbar overscroll-contain touch-pan-y",
-                                isMobile ? "overflow-y-auto p-4 text-base" : "overflow-y-auto p-8 md:px-12 text-lg"
+                                isMobile ? "overflow-y-auto p-4 text-base" : "overflow-y-auto p-6 2xl:px-12 text-lg"
                             )}
                             placeholder="在此输入您的故事..."
                             spellCheck={false}

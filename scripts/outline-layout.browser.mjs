@@ -89,6 +89,16 @@ async function run() {
   root.render(createElement(AppLayout, null, createElement(OutlineEditor)));
   await waitFor(() => title() === '序卷', '大纲加载失败');
   check(innerWidth === 360 && !button('第3章') && button('大纲目录')?.ariaExpanded === 'false', '窄屏目录未收起');
+  for (const width of [320, 360, 390, 430]) {
+    window.frameElement.width = String(width);
+    await waitFor(() => innerWidth === width, '大纲窗口没有完成缩放');
+    const add = button('添加章节');
+    const range = document.createRange();
+    range.selectNodeContents(add.lastChild);
+    check(range.getClientRects().length === 1 && add.scrollWidth <= add.clientWidth + 1, width + ' 像素的添加章节按钮出现挤压');
+  }
+  window.frameElement.width = '360';
+  await waitFor(() => innerWidth === 360, '未恢复大纲窗口宽度');
   click('大纲目录');
   await waitFor(() => button('第3章 海/图') && button('收起目录')?.ariaExpanded === 'true', '目录展开失败');
   click('第3章 海/图');

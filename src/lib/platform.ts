@@ -1,15 +1,19 @@
 import { useLayoutEffect, useSyncExternalStore, type RefObject } from 'react';
 
-const compactQuery = '(max-width: 1099px)';
-function observeWidth(callback: () => void) {
-    const match = window.matchMedia(compactQuery);
-    match.addEventListener('change', callback);
-    return () => match.removeEventListener('change', callback);
+function mediaHook(query: string) {
+    function observe(callback: () => void) {
+        const match = window.matchMedia(query);
+        match.addEventListener('change', callback);
+        return () => match.removeEventListener('change', callback);
+    }
+    return function useMediaMatch() {
+        return useSyncExternalStore(observe, () => window.matchMedia(query).matches, () => false);
+    };
 }
 
-export function useCompactLayout() {
-    return useSyncExternalStore(observeWidth, () => window.matchMedia(compactQuery).matches, () => false);
-}
+export const useCompactLayout = mediaHook('(max-width: 1099px)');
+// The desktop navigation, directory and assistant together occupy about 980px.
+export const useSingleWritingPanel = mediaHook('(max-width: 1399px)');
 
 // Some WebViews resize the layout viewport, others only the visual viewport.
 // Use the visible rectangle once. Ignore pinch zoom so native panning still works.

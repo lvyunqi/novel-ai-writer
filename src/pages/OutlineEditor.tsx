@@ -1399,7 +1399,7 @@ ${chapterList}
                                             disabled={busy}
                                             className={cn(
                                                 "h-9 flex items-center justify-center px-4 bg-purple-500/10 text-purple-500 border border-purple-500/20 rounded-xl hover:bg-purple-500/20 transition-all text-xs font-bold disabled:opacity-50 group shrink-0",
-                                                isMobile && "min-w-0 px-1 min-h-11 text-xs"
+                                                isMobile && "min-w-0 px-1 h-auto min-h-11 text-xs"
                                             )}
                                             title="AI 深化卷剧情，并自动提取名词入知识库"
                                         >
@@ -1415,7 +1415,7 @@ ${chapterList}
                                             disabled={busy}
                                             className={cn(
                                                 "relative overflow-hidden h-9 flex items-center justify-center px-4 bg-indigo-500/10 text-indigo-500 border border-indigo-500/20 rounded-xl hover:bg-indigo-500/20 transition-all text-xs font-bold disabled:opacity-50 group shrink-0",
-                                                isMobile && "min-w-0 px-1 min-h-11 text-xs"
+                                                isMobile && "min-w-0 px-1 h-auto min-h-11 text-xs"
                                             )}
                                             title="分批生成本卷下所有章节的简要大纲"
                                         >
@@ -1435,7 +1435,7 @@ ${chapterList}
                                             disabled={busy}
                                             className={cn(
                                                 "relative overflow-hidden h-9 flex items-center justify-center px-4 bg-teal-500/10 text-teal-500 border border-teal-500/20 rounded-xl hover:bg-teal-500/20 transition-all text-xs font-bold disabled:opacity-50 group shrink-0",
-                                                isMobile && "min-w-0 px-1 min-h-11 text-xs"
+                                                isMobile && "min-w-0 px-1 h-auto min-h-11 text-xs"
                                             )}
                                             title="根据章纲摘要批量生成富有悬念感的章节名"
                                         >
@@ -1476,7 +1476,7 @@ ${chapterList}
                                         onClick={() => { setPendingChapterId(selectedNode.id); setActivePanel('write'); }}
                                         className={cn(
                                             "h-9 flex items-center justify-center px-4 bg-muted hover:bg-muted/80 text-foreground/80 border border-border/50 rounded-xl transition-all text-xs font-bold shrink-0",
-                                            isMobile && "flex-1 min-w-[7rem] min-h-11"
+                                            isMobile && "flex-1 min-w-[6rem] min-h-11 px-2 whitespace-nowrap"
                                         )}
                                     >
                                         <FileEdit className="w-3.5 h-3.5 mr-2" />
@@ -1490,11 +1490,11 @@ ${chapterList}
                                         disabled={busy}
                                         className={cn(
                                             "h-9 flex items-center justify-center px-4 bg-muted hover:bg-muted/80 text-foreground/80 border border-border/50 rounded-xl transition-all text-xs font-bold shrink-0 disabled:opacity-50",
-                                            isMobile && "flex-1 min-w-[7rem] min-h-11"
+                                            isMobile && "flex-1 min-w-[6rem] min-h-11 px-2 whitespace-nowrap"
                                         )}
                                     >
                                         {saving ? <Loader2 className="w-3.5 h-3.5 mr-2 animate-spin" /> : <Plus className="w-3.5 h-3.5 mr-2" />}
-                                        {saving ? '保存中...' : '添加子节点'}
+                                        {saving ? '保存中...' : selectedNode.level === 1 ? '添加章节' : '添加小节'}
                                     </button>
                                 )}
 
@@ -1503,7 +1503,7 @@ ${chapterList}
                                     disabled={busy}
                                     className={cn(
                                         "h-9 flex items-center justify-center px-4 text-red-500/70 hover:text-red-500 hover:bg-red-500/5 rounded-xl transition-all text-xs font-bold disabled:opacity-50",
-                                        isMobile && "flex-1 min-w-[5rem] min-h-11"
+                                        isMobile && "flex-1 min-w-[4rem] min-h-11 px-2"
                                     )}
                                 >
                                     {saving ? '处理中...' : '删除'}
@@ -1514,7 +1514,7 @@ ${chapterList}
                                     disabled={busy}
                                     className={cn(
                                         "h-9 flex items-center justify-center px-6 bg-primary text-primary-foreground rounded-xl hover:shadow-lg hover:shadow-primary/20 transition-all text-sm font-bold disabled:opacity-50 active:scale-95",
-                                        isMobile && "flex-1 min-w-[6rem] min-h-11"
+                                        isMobile && "flex-1 min-w-[6rem] min-h-11 px-2 whitespace-nowrap"
                                     )}
                                 >
                                     {saving ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Save className="w-4 h-4 mr-2" />}

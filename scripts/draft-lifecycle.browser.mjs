@@ -228,8 +228,25 @@ async function run() {
   await waitFor(() => innerWidth === 320 && editorFits(), '文本放大后无法使用编辑器');
   check(save().getBoundingClientRect().right <= innerWidth && save().getBoundingClientRect().left >= 0, '文本放大后无法保存');
   document.documentElement.style.removeProperty('font-size');
-  window.frameElement.width = '1366';
-  await waitFor(() => !nav() && editor()?.clientWidth > 250, '宽屏没有切回桌面布局');
+  const directory = () => document.querySelector('.writing-page button[title="切换左边栏"]');
+  const assistant = () => document.querySelector('.writing-page button[title="切换右侧 AI 助手面板"]');
+  const panelState = (left, right) => directory()?.ariaExpanded === String(left) && assistant()?.ariaExpanded === String(right);
+  const checkToolbar = () => {
+    const box = save().getBoundingClientRect();
+    return box.right <= editor().getBoundingClientRect().right + 1 && box.left > directory().getBoundingClientRect().right;
+  };
+  for (const width of [1100, 1280, 1366]) {
+    window.frameElement.width = String(width);
+    await waitFor(() => innerWidth === width && !nav() && panelState(true, false), '中等宽度未保留单侧栏');
+    assistant().click();
+    await waitFor(() => panelState(false, true) && document.body.innerText.includes('写作准备'), '打开助手未收起目录');
+    // Wait for the outgoing drawer to unmount before measuring settled widths.
+    await waitFor(() => !document.body.innerText.includes('章节目录') && editor().clientWidth >= 360 && checkToolbar(), '助手挤压正文或遮住保存');
+    directory().click();
+    await waitFor(() => panelState(true, false) && !document.body.innerText.includes('写作准备') && checkToolbar(), '打开目录未收起助手');
+  }
+  window.frameElement.width = '1440';
+  await waitFor(() => !nav() && panelState(true, true) && editor()?.clientWidth >= 400 && checkToolbar(), '宽屏没有切回三栏布局');
   window.frameElement.width = '360';
   await waitFor(() => nav() && editorFits(), '窄屏分屏恢复失败');
   type('作者初稿');
