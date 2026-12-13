@@ -22,7 +22,7 @@ function click(label) {
   el.scrollIntoView({ block: 'nearest' });
   const rect = el.getBoundingClientRect();
   const nav = document.querySelector('.mobile-nav').getBoundingClientRect();
-  check(rect.height >= 44 && rect.width >= 44, label + '触控区域过小');
+  check(rect.height >= 44 && rect.width >= 44, label + '触控区域过小 ' + rect.width + '×' + rect.height);
   check(rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= nav.top + 1, label + '超出可用视口');
   el.click();
 }
@@ -128,6 +128,8 @@ async function run() {
   await waitFor(() => !button('第2章'), '目录未按操作收起');
   click('批量命名');
   await waitFor(() => pendingRequest && button('暂停'), '没有暂停入口');
+  // A narrow fallback font on Linux can make two characters too small to tap.
+  button('暂停').style.fontSize = '8px';
   click('暂停');
   await waitFor(() => button('继续生成') && cancelled, '暂停后未保留目标');
   check(cancelled === requests[2].requestId && commits.length === 2, '错误取消了其他任务或写入取消结果');

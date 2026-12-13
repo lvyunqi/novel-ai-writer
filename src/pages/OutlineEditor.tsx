@@ -1270,7 +1270,7 @@ ${chapterList}
                     </div>
                     {task.running ? (
                         <button onClick={() => activeJob.current?.abort()}
-                            className="min-h-11 px-3 text-sm text-primary">暂停</button>
+                            className="min-h-[44px] min-w-[44px] shrink-0 px-3 text-sm text-primary">暂停</button>
                     ) : (
                         <div className="flex items-center gap-1">
                             <button disabled={busy} onClick={() => handleBatch(task.kind, task)}
