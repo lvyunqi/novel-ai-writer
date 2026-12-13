@@ -372,6 +372,10 @@ async fn rewrite_checks(book: &Book) -> Value {
     let unaware = tools
         .dispatch("get_character_knowledge", &json!({"name":"沈青"}), "")
         .await;
+    let lookup = json!({"category":"plot_thread","name":"海图暗码","query":"nova","last_n":1});
+    let state = tools.dispatch("get_story_state", &lookup, "").await;
+    let history: Value = serde_json::from_str(&state.text).unwrap();
+    let latest = &history["latest"][0];
     let before = &run.memory;
     let disclosed = before.character_knowledge("沈清");
     let unknown = before.character_knowledge("沈青");
@@ -387,8 +391,28 @@ async fn rewrite_checks(book: &Book) -> Value {
     let edited = retrieve(book, &request, "ROOK").await;
     let old = retrieve(book, &request, "NOVA").await;
     let after = StoryMemory::load(book.path(), &scope);
-    let pack = build_chapter_context_pack(book.path(), request.clone()).await;
+    let rewritten = WritingContext::load(book.path(), &request);
+    let pack = rewritten
+        .pack(book.path(), &request, None, None, false)
+        .await;
+    let refreshed = WritingTools {
+        project_path: book.path(),
+        run: &rewritten,
+        pack: &pack,
+    }
+    .dispatch("get_story_state", &lookup, "")
+    .await;
+    let cleared: Value = serde_json::from_str(&refreshed.text).unwrap();
     json!({
+        "dynamic_tool": state.success && history["returned"] == 1
+            && latest["name"] == "海图暗码" && latest["source_ref"] == "雾港/019.md"
+            && latest["line_start"] == 3 && latest["line_end"] == 3
+            && latest["known_by"] == json!(["沈清"])
+            && latest["evidence"] == "The code printed on the chart was Nova."
+            && history["transitions"][0] == *latest,
+        "invalidate_dynamic_tool": refreshed.success && cleared["returned"] == 0
+            && cleared["latest"] == json!([]) && cleared["transitions"] == json!([])
+            && !pack["dynamic_story_state"].to_string().contains("Nova"),
         "replaced_same_length": !first.is_empty() && old.is_empty()
             && edited.first().is_some_and(|hit| hit["filename"] == "019.md"),
         "no_evidence": retrieve(book, &request, "quasar").await.is_empty(),

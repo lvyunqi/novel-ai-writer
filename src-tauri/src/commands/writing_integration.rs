@@ -200,12 +200,21 @@ async fn independent_semantic_review_repairs_negation_and_verified_fact_conflict
     );
     let server = async {
         relay.research().await;
-        relay.reply(json!({"content":bad_draft})).await;
+        let writing = relay.reply(json!({"content":bad_draft})).await;
         let first = relay
             .reply(json!({"content":semantic_judgment(false,true).to_string()}))
             .await;
         assert_independent_semantic_request(&first);
         let repair = relay.reply(json!({"content":STORY})).await;
+        for outgoing in [&writing, &repair] {
+            let instruction = outgoing["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap();
+            let checklist = instruction.split_once("【本章交稿核对】").unwrap().1;
+            assert!(checklist.contains(r#""逐字保留":["三短一长"]"#));
+            assert!(checklist.contains(SEMANTIC_BEAT_LAMP));
+            assert!(checklist.contains(SEMANTIC_BEAT_DOOR));
+        }
         assert!(repair["messages"]
             .to_string()
             .contains("semantic_missing_beats"));

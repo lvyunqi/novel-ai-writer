@@ -432,8 +432,9 @@ fn generation_request(
         chapter_filename:Some(format!("{:03}.md",task.n)), chapter_index:Some(task.n),
         involved_characters:Some(vec![task.giver.into(),task.recipient.into()]),
         confirmed_context_pack:Some(json!({"chapter_contract":{
-            "target_words":180,"scene_function":format!("回应前章线索并完成{}的保管交接。",task.night()),
-            "required_beats":task.required_beats(),"forbidden_moves":["不得让乌木匣凭空出现或易主。"]
+            "target_words":180,"scene_function":format!("{}，在{}完成保管交接并当场核查纹章。",task.night(),task.place),
+            "ending_hook":format!("结尾现场响起「{}」，留下待回应的线索。",task.signal),
+            "required_beats":task.required_beats(),"forbidden_moves":["不得省略本章规定的当面交接，不得让乌木匣在交接之外再次易主。"]
         }}).to_string()),
         proxy_enabled:None, proxy_url:None, llm_debug_enabled:Some(false), llm_long_context_enabled:Some(true),
     }
