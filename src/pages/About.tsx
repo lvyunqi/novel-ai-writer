@@ -53,7 +53,7 @@ const text = {
   hour: '\u5c0f\u65f6',
   minute: '\u5206\u949f',
   second: '\u79d2',
-  expiresAt: '\u5230\u671f\u65f6\u95f4: 2026\u5e7410\u670831\u65e5 23:00:00 (UTC)',
+  expiresAt: '\u5230\u671f\u65f6\u95f4: 2027\u5e745\u670831\u65e5 23:00:00 (\u5317\u4eac\u65f6\u95f4)',
 }
 
 function formatBytes(size: number): string {
@@ -81,7 +81,7 @@ export function About() {
   }, [])
 
   useEffect(() => {
-    const expirationDate = new Date('2026-10-31T23:00:00Z').getTime()
+    const expirationDate = new Date('2027-05-31T23:00:00+08:00').getTime()
 
     const calculateTimeLeft = () => {
       const difference = expirationDate - Date.now()

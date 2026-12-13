@@ -1,5 +1,21 @@
 import { invoke } from '@tauri-apps/api/core';
 
+export interface AgentRunEvent {
+    generation_id: string;
+    sequence: number;
+    event_type: 'started' | 'action' | 'token' | 'reasoning' | 'done';
+    payload: string | { status: string; error?: string };
+}
+
+export async function cancelAgentWrite(generationId: string): Promise<boolean> {
+    try {
+        return await invoke<boolean>('cancel_agent_write', { generationId });
+    } catch (error) {
+        console.error('Cancel agent generation error:', error);
+        return false;
+    }
+}
+
 export interface FetchModelsResult {
     success: boolean;
     models: string[];

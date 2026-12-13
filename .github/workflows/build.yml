@@ -1,6 +1,9 @@
 name: Build & Release
 
 on:
+  pull_request:
+    branches:
+      - main
   push:
     tags:
       - 'v*'
@@ -149,6 +152,7 @@ jobs:
         run: npx tauri android build --ci --debug --apk --target aarch64
 
       - name: Self-sign Android release APKs
+        if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -253,7 +257,6 @@ jobs:
 
   build-ios:
     runs-on: macos-15
-    continue-on-error: true
 
     steps:
       - name: Checkout repository
