@@ -5,9 +5,11 @@ use std::time::Instant;
 use tauri::Emitter;
 
 use super::agent_context::{prepare_chapter_context, ChapterContextRequest};
+use super::agent_runtime::{AgentCancellation, AgentRunEmitter};
 use super::chapter::{list_chapters, read_chapter};
 use super::character_state::{get_latest_character_state, read_all_character_states};
 use super::knowledge::{read_all_knowledge_entries, search_knowledge};
+use super::novel_search::search_novel_text;
 use super::outline::load_outline;
 use super::summaries::{list_summaries, read_summary};
 
@@ -796,11 +798,13 @@ fn is_stream_usage_compat_error(message: &str) -> bool {
 }
 
 /// 控制流式解析时是否把模型输出转发给前端。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StreamEmitOptions {
     pub emit_content: bool,
     pub emit_reasoning: bool,
     pub debug: LlmDebugConfig,
+    pub run_emitter: Option<AgentRunEmitter>,
+    pub cancellation: Option<AgentCancellation>,
 }
 
 impl Default for StreamEmitOptions {
@@ -809,7 +813,23 @@ impl Default for StreamEmitOptions {
             emit_content: true,
             emit_reasoning: true,
             debug: LlmDebugConfig::disabled(),
+            run_emitter: None,
+            cancellation: None,
         }
+    }
+}
+
+fn emit_stream_event(
+    app: &tauri::AppHandle,
+    emit_options: &StreamEmitOptions,
+    event_type: &str,
+    legacy_event_name: &str,
+    payload: String,
+) {
+    if let Some(emitter) = &emit_options.run_emitter {
+        let _ = emitter.emit(event_type, serde_json::json!(payload));
+    } else {
+        let _ = app.emit(legacy_event_name, payload);
     }
 }
 
@@ -887,30 +907,37 @@ async fn send_streaming_request_once(
         None,
     );
 
-    let response = client
+    let response_future = client
         .post(api_url)
         .header("Authorization", format!("Bearer {}", api_key))
         .header("Content-Type", "application/json")
         .json(body)
-        .send()
-        .await
-        .map_err(|e| {
-            eprintln!("[llm_shared] 连接失败: {}", e);
-            let msg = format!("请求失败: {}", e);
-            emit_llm_debug_log(
-                app,
-                &emit_options.debug,
-                "error",
-                "POST",
-                api_url,
-                Some(body),
-                None,
-                Some(started_at.elapsed().as_millis()),
-                Some(serde_json::json!({ "error": msg })),
-            );
-            emit_llm_error(app, &msg);
-            msg
-        })?;
+        .send();
+    let response_result = if let Some(cancellation) = &emit_options.cancellation {
+        tokio::select! {
+            result = response_future => result,
+            _ = cancellation.cancelled() => return Err("生成已取消".to_string()),
+        }
+    } else {
+        response_future.await
+    };
+    let response = response_result.map_err(|e| {
+        eprintln!("[llm_shared] 连接失败: {}", e);
+        let msg = format!("请求失败: {}", e);
+        emit_llm_debug_log(
+            app,
+            &emit_options.debug,
+            "error",
+            "POST",
+            api_url,
+            Some(body),
+            None,
+            Some(started_at.elapsed().as_millis()),
+            Some(serde_json::json!({ "error": msg })),
+        );
+        emit_llm_error(app, &msg);
+        msg
+    })?;
 
     eprintln!("[llm_shared] HTTP 状态: {}", response.status());
     emit_llm_debug_log(
@@ -967,8 +994,16 @@ async fn send_streaming_request_once(
         if is_done {
             break;
         }
-        let chunk_future = stream.next();
-        let chunk_result = match tokio::time::timeout(read_timeout, chunk_future).await {
+        let chunk_future = tokio::time::timeout(read_timeout, stream.next());
+        let chunk_result = if let Some(cancellation) = &emit_options.cancellation {
+            tokio::select! {
+                result = chunk_future => result,
+                _ = cancellation.cancelled() => return Err("生成已取消".to_string()),
+            }
+        } else {
+            chunk_future.await
+        };
+        let chunk_result = match chunk_result {
             Ok(Some(result)) => result,
             Ok(None) => break, // 流正常结束
             Err(_) => {
@@ -1031,13 +1066,25 @@ async fn send_streaming_request_once(
                                     reasoning_content.push_str(r);
                                     // 思维链 token 单独事件，不混入 chat-token 以免污染 <story> 标签检测
                                     if emit_options.emit_reasoning {
-                                        let _ = app.emit("chat-reasoning", r.to_string());
+                                        emit_stream_event(
+                                            app,
+                                            &emit_options,
+                                            "reasoning",
+                                            "chat-reasoning",
+                                            r.to_string(),
+                                        );
                                     }
                                 }
                                 if let Some(c) = delta.get("content").and_then(|c| c.as_str()) {
                                     content.push_str(c);
                                     if emit_options.emit_content {
-                                        let _ = app.emit("chat-token", c.to_string());
+                                        emit_stream_event(
+                                            app,
+                                            &emit_options,
+                                            "token",
+                                            "chat-token",
+                                            c.to_string(),
+                                        );
                                     }
                                 }
                                 if let Some(tcs) =
@@ -1243,29 +1290,36 @@ pub async fn send_responses_streaming_request_with_options(
         None,
     );
 
-    let response = client
+    let response_future = client
         .post(api_url)
         .header("Authorization", format!("Bearer {}", api_key))
         .header("Content-Type", "application/json")
         .json(body)
-        .send()
-        .await
-        .map_err(|e| {
-            let msg = format!("请求失败: {}", e);
-            emit_llm_debug_log(
-                app,
-                &emit_options.debug,
-                "error",
-                "POST",
-                api_url,
-                Some(body),
-                None,
-                Some(started_at.elapsed().as_millis()),
-                Some(serde_json::json!({ "error": msg })),
-            );
-            emit_llm_error(app, &msg);
-            msg
-        })?;
+        .send();
+    let response_result = if let Some(cancellation) = &emit_options.cancellation {
+        tokio::select! {
+            result = response_future => result,
+            _ = cancellation.cancelled() => return Err("生成已取消".to_string()),
+        }
+    } else {
+        response_future.await
+    };
+    let response = response_result.map_err(|e| {
+        let msg = format!("请求失败: {}", e);
+        emit_llm_debug_log(
+            app,
+            &emit_options.debug,
+            "error",
+            "POST",
+            api_url,
+            Some(body),
+            None,
+            Some(started_at.elapsed().as_millis()),
+            Some(serde_json::json!({ "error": msg })),
+        );
+        emit_llm_error(app, &msg);
+        msg
+    })?;
 
     let status = response.status();
     emit_llm_debug_log(
@@ -1315,7 +1369,16 @@ pub async fn send_responses_streaming_request_with_options(
     let mut is_done = false;
 
     while !is_done {
-        let chunk_result = match tokio::time::timeout(read_timeout, stream.next()).await {
+        let chunk_future = tokio::time::timeout(read_timeout, stream.next());
+        let chunk_result = if let Some(cancellation) = &emit_options.cancellation {
+            tokio::select! {
+                result = chunk_future => result,
+                _ = cancellation.cancelled() => return Err("生成已取消".to_string()),
+            }
+        } else {
+            chunk_future.await
+        };
+        let chunk_result = match chunk_result {
             Ok(Some(result)) => result,
             Ok(None) => break,
             Err(_) => {
@@ -1382,7 +1445,7 @@ pub async fn send_responses_streaming_request_with_options(
                 }
                 content.push_str(&delta);
                 if emit_options.emit_content {
-                    let _ = app.emit("chat-token", delta);
+                    emit_stream_event(app, &emit_options, "token", "chat-token", delta);
                 }
             }
 
@@ -1623,6 +1686,19 @@ pub fn build_standard_tools(
             strict,
         ),
         build_function_tool(
+            "search_novel_text",
+            "在本项目已写章节中按内容相关性检索情节、人物行为和设定线索。需要回忆非相邻章节的具体事件、证据或伏笔时必须先检索，再根据返回的卷、文件、行号和原文片段写作。检索无结果时不要虚构前文事实。",
+            object_schema(
+                serde_json::json!({
+                    "query": { "type": "string", "description": "具体检索问题或短语，优先包含人物名、关键事件和需要核实的事实" },
+                    "limit": optional_integer("返回结果数，建议 3-8，最大 12"),
+                }),
+                required_fields(strict, vec!["query"], vec!["limit"]),
+                strict,
+            ),
+            strict,
+        ),
+        build_function_tool(
             "get_outline",
             "获取当前项目的整体卷章大纲（非正文，仅大纲和简介），用于掌握全局情节走向。",
             no_args_schema(strict),
@@ -1809,6 +1885,22 @@ pub async fn execute_tool(name: &str, args: &serde_json::Value, project_path: &s
             match search_knowledge(project_path.to_string(), query, category).await {
                 Ok(res) => serde_json::to_string(&res).unwrap_or_else(|_| "[]".to_string()),
                 Err(e) => format!("Error: {}", e),
+            }
+        }
+        "search_novel_text" => {
+            let query = args
+                .get("query")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            let limit = args
+                .get("limit")
+                .and_then(|value| value.as_u64())
+                .map(|value| value as usize);
+            match search_novel_text(project_path.to_string(), query.to_string(), limit).await {
+                Ok(results) => {
+                    serde_json::to_string_pretty(&results).unwrap_or_else(|_| "[]".to_string())
+                }
+                Err(error) => format!("Error: {error}"),
             }
         }
         "get_outline" => match load_outline(project_path.to_string()).await {

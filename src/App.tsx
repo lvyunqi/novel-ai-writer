@@ -22,13 +22,13 @@ import { showToast } from './components/ui/ToastContainer'
 import { appAlert, appUpdateDialog } from './components/ui/AppDialog'
 import type { LlmDebugLog } from './store'
 
-const EXPIRATION_DATE = new Date('2026-10-31T23:00:00Z').getTime()
+const EXPIRATION_DATE = new Date('2027-05-31T23:00:00+08:00').getTime()
 
 const uiText = {
   dismissedPrefix: '\u5df2\u6682\u65f6\u5ffd\u7565',
   dismissedSuffix: '\u66f4\u65b0\u63d0\u9192',
   expiredTitle: '\u6388\u6743\u8fc7\u671f',
-  expiredMessage: '\u5f53\u524d\u6d4b\u8bd5\u7248\u5df2\u8d85\u8fc7\u4f7f\u7528\u671f\u9650 (2026\u5e7410\u670831\u65e5 23:00)\u3002\n\u7a0b\u5e8f\u5c06\u9000\u51fa\uff0c\u8bf7\u83b7\u53d6\u6700\u65b0\u7248\u672c\u3002',
+  expiredMessage: '\u5f53\u524d\u6d4b\u8bd5\u7248\u5df2\u8d85\u8fc7\u4f7f\u7528\u671f\u9650 (2027\u5e745\u670831\u65e5 23:00 \u5317\u4eac\u65f6\u95f4)\u3002\n\u7a0b\u5e8f\u5c06\u9000\u51fa\uff0c\u8bf7\u83b7\u53d6\u6700\u65b0\u7248\u672c\u3002',
 }
 
 function App() {

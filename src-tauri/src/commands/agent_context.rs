@@ -573,6 +573,14 @@ fn stable_hash_hex(input: &str) -> String {
     format!("{:016x}", hash)
 }
 
+fn context_pack_metrics(context: &serde_json::Value) -> (usize, usize, String) {
+    let serialized = serde_json::to_string(context).unwrap_or_default();
+    let estimated_chars = serialized.chars().count();
+    let estimated_tokens = estimate_tokens_from_chars(estimated_chars);
+    let context_hash = stable_hash_hex(&serialized);
+    (estimated_chars, estimated_tokens, context_hash)
+}
+
 fn normalize_match_text(value: &str) -> String {
     sanitize_fs_name(value)
         .trim_end_matches(".md")
@@ -2401,8 +2409,6 @@ pub async fn build_chapter_context_pack(
     });
     let style_directives =
         build_style_directives(None, &request.active_skill_ids, &chapter_contract);
-    let estimated_chars = legacy_text.chars().count();
-    let estimated_tokens = estimate_tokens_from_chars(estimated_chars);
     let previous_source_chars = previous
         .iter()
         .filter_map(|item| item.get("content_chars").and_then(|value| value.as_u64()))
@@ -2418,12 +2424,6 @@ pub async fn build_chapter_context_pack(
         .filter_map(|item| item.get("included_chars").and_then(|value| value.as_u64()))
         .map(|value| value as usize)
         .sum::<usize>();
-    let context_hash = stable_hash_hex(&format!(
-        "{}\n{}",
-        legacy_text,
-        serde_json::to_string(&project_bible).unwrap_or_default()
-    ));
-
     let mut context = legacy.as_object().cloned().unwrap_or_default();
     context.insert("context_pack_version".to_string(), json!(2));
     context.insert(
@@ -2442,6 +2442,14 @@ pub async fn build_chapter_context_pack(
     );
     context.insert("style_directives".to_string(), style_directives);
     context.insert("source_refs".to_string(), source_refs);
+    context.insert("legacy".to_string(), legacy);
+    context.insert(
+        "usage_instruction".to_string(),
+        json!("写作前请优先读取 project_bible、chapter_contract、previous_chapters、opening_bridge 与 arc_continuity；previous_chapters 若提供 full_content，应作为连续正文阅读；opening_bridge 用于接缝策略和防复述约束，不是复刻上一章尾段关键词；arc_continuity 来自新结构化弧摘要，用于承接剧情进展、人物状态、未闭合伏笔、时间地点、风格语气和后续约束；project_bible 来自初始化时确认的全书方向；continuity_facts 是不可违背事实源；knowledge_conflicts 与 context_gaps 中标记 must_not_invent 的信息不得自行补设定。旧字段保留在 legacy 和同名顶层字段中用于兼容。"),
+    );
+    let context_without_budget = serde_json::Value::Object(context.clone());
+    let (estimated_chars, estimated_tokens, context_hash) =
+        context_pack_metrics(&context_without_budget);
     context.insert(
         "budget".to_string(),
         json!({
@@ -2465,11 +2473,6 @@ pub async fn build_chapter_context_pack(
             "long_context": request.long_context,
             "hash": context_hash,
         }),
-    );
-    context.insert("legacy".to_string(), legacy);
-    context.insert(
-        "usage_instruction".to_string(),
-        json!("写作前请优先读取 project_bible、chapter_contract、previous_chapters、opening_bridge 与 arc_continuity；previous_chapters 若提供 full_content，应作为连续正文阅读；opening_bridge 用于接缝策略和防复述约束，不是复刻上一章尾段关键词；arc_continuity 来自新结构化弧摘要，用于承接剧情进展、人物状态、未闭合伏笔、时间地点、风格语气和后续约束；project_bible 来自初始化时确认的全书方向；continuity_facts 是不可违背事实源；knowledge_conflicts 与 context_gaps 中标记 must_not_invent 的信息不得自行补设定。旧字段保留在 legacy 和同名顶层字段中用于兼容。"),
     );
 
     serde_json::Value::Object(context)
@@ -2586,6 +2589,28 @@ mod tests {
 
         assert_eq!(first, second);
         assert_ne!(first, different);
+    }
+
+    #[test]
+    fn context_pack_hash_and_estimate_include_v2_fields() {
+        let original = json!({
+            "legacy": {"previous_chapters": []},
+            "chapter_contract": {"required_beats": ["约定的相遇"]},
+            "continuity_facts": ["主角左臂受伤"],
+            "usage_instruction": "遵守章节契约和连续性事实"
+        });
+        let changed = json!({
+            "legacy": {"previous_chapters": []},
+            "chapter_contract": {"required_beats": ["约定的相遇"]},
+            "continuity_facts": ["主角左臂已痊愈，不能沿用旧伤"],
+            "usage_instruction": "遵守章节契约和连续性事实"
+        });
+
+        let (original_chars, _, original_hash) = context_pack_metrics(&original);
+        let (changed_chars, _, changed_hash) = context_pack_metrics(&changed);
+
+        assert_ne!(original_hash, changed_hash);
+        assert!(changed_chars > original_chars);
     }
 
     #[test]

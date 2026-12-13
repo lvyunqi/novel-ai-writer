@@ -6,7 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
 import { showToast } from '../components/ui/ToastContainer';
 import { appAlert, appConfirm } from '../components/ui/AppDialog';
-import { aiReviewWriteQuality, appendProjectStyleSample, applyStateDelta, checkStateDeltaSync, checkWriteQuality, ensureProjectStyleSkill, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, type AiQualityReviewReport, type ChapterContextPreview, type QualityContext, type QualityReport, type QualityStatus, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
+import { aiReviewWriteQuality, appendProjectStyleSample, applyStateDelta, cancelAgentWrite, checkStateDeltaSync, checkWriteQuality, ensureProjectStyleSkill, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, type AgentRunEvent, type AiQualityReviewReport, type ChapterContextPreview, type QualityContext, type QualityReport, type QualityStatus, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
 import { buildQualityRevisionUserPrompt, buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION, type AiQualityReviewHistoryItem } from '../lib/writingPrompt';
 import { isMobilePlatform } from '../lib/platform';
@@ -396,6 +396,11 @@ const getRepairAiQualityHistory = (
 
 const chapterFilename = (title: string) => `${title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
 
+const createAgentGenerationId = () => {
+    const randomBytes = crypto.getRandomValues(new Uint8Array(16));
+    return Array.from(randomBytes, byte => byte.toString(16).padStart(2, '0')).join('');
+};
+
 const splitConfigLines = (text: string) => text
     .split(/[\n,，]/)
     .map(term => term.trim())
@@ -414,6 +419,8 @@ export function Write() {
     const [isSidebarOpen, setIsSidebarOpen] = useState(!isMobile);     // 右侧边栏 AI
     const [isLeftSidebarOpen, setIsLeftSidebarOpen] = useState(!isMobile); // 左侧边栏 目录
     const [isGenerating, setIsGenerating] = useState(false);
+    const [isCancellingGeneration, setIsCancellingGeneration] = useState(false);
+    const [isAgentRunStarted, setIsAgentRunStarted] = useState(false);
     const [generationMode, setGenerationMode] = useState<'write' | 'quality-repair'>('write');
     const [isSaving, setIsSaving] = useState(false);
     // Agent 模式：AI 通过工具自主查阅知识库/前文，不再预塞上下文
@@ -482,6 +489,7 @@ export function Write() {
     const editorRef = useRef<HTMLTextAreaElement | null>(null);
     const editorScrollFrameRef = useRef<number | null>(null);
     const shouldFollowGenerationRef = useRef(true);
+    const activeGenerationIdRef = useRef<string | null>(null);
     const editorTouchYRef = useRef<number | null>(null);
     const activeSkillIdsRef = useRef<string[]>(activeSkillIds);
 
@@ -1604,7 +1612,6 @@ export function Write() {
         if (!selectedChapter || !projectPath) return;
 
         shouldFollowGenerationRef.current = true;
-        setIsGenerating(true);
         setGenerationMode(options.mode);
         if (options.clearEditorBeforeStart) {
             setContent(''); // 普通生成会覆盖旧稿；质检修复保留旧稿直到新正文流入。
@@ -1622,6 +1629,11 @@ export function Write() {
 
         // 更新大纲中章节状态为"进行中"
         await updateChapterStatus(selectedChapter.node, 'in_progress');
+        const generationId = createAgentGenerationId();
+        activeGenerationIdRef.current = generationId;
+        setIsGenerating(true);
+        setIsCancellingGeneration(false);
+        setIsAgentRunStarted(false);
 
         const unlisteners: Array<() => void> = [];
         const cleanupListeners = () => {
@@ -1636,12 +1648,13 @@ export function Write() {
         };
 
         try {
-            // 注册监听器
+            // 注册运行级事件监听器，避免同一应用内其他生成任务串流到当前章节。
             let isInStory = false;
             let fullText = ''; // 缓存完整原始文本用于解析标签
+            let lastEventSequence = 0;
+            let reasoningChunkCount = 0;
 
-            const unlistenToken = await listen<string>('chat-token', (event) => {
-                const token = event.payload;
+            const appendGenerationToken = (token: string) => {
                 fullText += token;
 
                 // 简单的流式标签检测
@@ -1672,37 +1685,52 @@ export function Write() {
                         setContent(prev => prev + token);
                     }
                 }
-            });
-            unlisteners.push(unlistenToken);
+            };
 
-            const unlistenAction = await listen<string>('agent-action', (event) => {
-                setAgentActions(prev => [...prev, event.payload]);
-            });
-            unlisteners.push(unlistenAction);
+            const unlistenRun = await listen<AgentRunEvent>('agent-run-event', (event) => {
+                const runEvent = event.payload;
+                if (runEvent.generation_id !== generationId || runEvent.sequence <= lastEventSequence) return;
+                lastEventSequence = runEvent.sequence;
 
-            // 思维链 token（reasoning_content）— 显示为"模型正在深度思考"
-            let reasoningChunkCount = 0;
-            const unlistenReasoning = await listen<string>('chat-reasoning', () => {
-                reasoningChunkCount++;
-                // 每收到首个和每 80 个 chunk 更新一次提示，避免刷屏
-                if (reasoningChunkCount === 1 || reasoningChunkCount % 80 === 0) {
-                    setAgentActions(prev => {
-                        const tag = '💭 模型深度思考中';
-                        const filtered = prev.filter(a => !a.startsWith(tag));
-                        return [...filtered, `${tag}（已接收 ${reasoningChunkCount} 个思维片段...）`];
-                    });
+                if (runEvent.event_type === 'started') {
+                    setIsAgentRunStarted(true);
+                    return;
+                }
+                if (runEvent.event_type === 'action' && typeof runEvent.payload === 'string') {
+                    setAgentActions(prev => [...prev, runEvent.payload as string]);
+                    return;
+                }
+                if (runEvent.event_type === 'token' && typeof runEvent.payload === 'string') {
+                    appendGenerationToken(runEvent.payload);
+                    return;
+                }
+                if (runEvent.event_type === 'reasoning') {
+                    reasoningChunkCount++;
+                    // 每收到首个和每 80 个 chunk 更新一次提示，避免刷屏
+                    if (reasoningChunkCount === 1 || reasoningChunkCount % 80 === 0) {
+                        setAgentActions(prev => {
+                            const tag = '💭 模型深度思考中';
+                            const filtered = prev.filter(a => !a.startsWith(tag));
+                            return [...filtered, `${tag}（已接收 ${reasoningChunkCount} 个思维片段...）`];
+                        });
+                    }
+                    return;
+                }
+                if (runEvent.event_type === 'done') {
+                    const status = typeof runEvent.payload === 'object' ? runEvent.payload.status : 'completed';
+                    if (status === 'cancelled') setQualityError('生成已取消');
+                    activeGenerationIdRef.current = null;
+                    setIsAgentRunStarted(false);
+                    setIsCancellingGeneration(false);
+                    setIsGenerating(false);
+                    cleanupListeners();
                 }
             });
-            unlisteners.push(unlistenReasoning);
-
-            const unlistenDone = await listen<string>('chat-done', () => {
-                setIsGenerating(false);
-                cleanupListeners();
-            });
-            unlisteners.push(unlistenDone);
+            unlisteners.push(unlistenRun);
 
             // 触发 AI Agent 带有自主思考和查阅能力的流式生成
             const result = await invoke<any>('agent_write', {
+                generationId,
                 projectPath,
                 endpoint: fallbackEndpoint,
                 apiKey: llmApiKey || '',
@@ -1744,7 +1772,21 @@ export function Write() {
             setContent(prev => prev + '\n\n[AI 生成发生错误: ' + err + ']');
         } finally {
             cleanupListeners();
+            activeGenerationIdRef.current = null;
+            setIsAgentRunStarted(false);
+            setIsCancellingGeneration(false);
             setIsGenerating(false);
+        }
+    };
+
+    const cancelCurrentGeneration = async () => {
+        const generationId = activeGenerationIdRef.current;
+        if (!generationId || !isAgentRunStarted || isCancellingGeneration) return;
+        setIsCancellingGeneration(true);
+        const cancelled = await cancelAgentWrite(generationId);
+        if (!cancelled && activeGenerationIdRef.current === generationId) {
+            setIsCancellingGeneration(false);
+            showToast('当前生成已结束或无法取消', 'warning');
         }
     };
 
@@ -2128,11 +2170,12 @@ export function Write() {
                                             </p>
                                         </div>
                                         <button
-                                            onClick={() => setIsGenerating(false)}
-                                            className="flex shrink-0 items-center rounded-xl border border-destructive/20 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive transition-all hover:bg-destructive/20"
+                                            onClick={() => void cancelCurrentGeneration()}
+                                            disabled={!isAgentRunStarted || isCancellingGeneration}
+                                            className="flex shrink-0 items-center rounded-xl border border-destructive/20 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive transition-all hover:bg-destructive/20 disabled:cursor-not-allowed disabled:opacity-60"
                                         >
-                                            <StopCircle className="mr-1.5 h-3.5 w-3.5" />
-                                            停止
+                                            <StopCircle className={cn("mr-1.5 h-3.5 w-3.5", isCancellingGeneration && "animate-pulse")} />
+                                            {isCancellingGeneration ? '正在停止...' : isAgentRunStarted ? '停止' : '准备中...'}
                                         </button>
                                     </div>
 

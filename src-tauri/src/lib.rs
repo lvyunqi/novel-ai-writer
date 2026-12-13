@@ -1,3 +1,7 @@
+#[cfg(all(test, target_os = "windows", target_env = "msvc"))]
+#[link(name = "resource", kind = "static")]
+extern "C" {}
+
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
 fn greet(name: &str) -> String {
@@ -9,6 +13,7 @@ mod commands;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(commands::agent_runtime::AgentManager::default())
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
@@ -57,6 +62,7 @@ pub fn run() {
             commands::ai_project::create_ai_project_in_default_dir,
             commands::ai_project::load_project_theme,
             commands::agent::agent_write,
+            commands::agent::cancel_agent_write,
             commands::agent::generate_tiered_summary,
             commands::inspiration::agent_chat,
             commands::inspiration::load_inspiration_sessions,

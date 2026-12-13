@@ -180,6 +180,8 @@ pub async fn chat_stream(
         emit_content: true,
         emit_reasoning: true,
         debug: LlmDebugConfig::new(llm_debug_enabled, "chat_stream"),
+        run_emitter: None,
+        cancellation: None,
     };
     let stream_result = if use_responses_api {
         send_responses_streaming_request_with_options(

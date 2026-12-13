@@ -7,6 +7,7 @@ use uuid::Uuid;
 use super::agent_context::{
     prepare_chapter_context, preview_chapter_context, ChapterContextRequest,
 };
+use super::agent_runtime::{AgentManager, AgentRunEmitter};
 use super::common::GenericResult;
 use super::knowledge::search_knowledge;
 use super::llm_shared::{
@@ -17,6 +18,7 @@ use super::llm_shared::{
     parse_token_usage_from_response, send_streaming_request_with_options, LlmDebugConfig,
     LlmProviderCapabilities, LlmProxyConfig, StreamEmitOptions, DEFAULT_LLM_MAX_TOKENS,
 };
+use super::novel_search::search_novel_text;
 use super::skill::{get_writing_style_guide_internal, query_writing_skill_internal};
 use super::stats::record_llm_token_usage;
 use super::summaries::{
@@ -25,8 +27,25 @@ use super::summaries::{
     structured_arc_summary_to_markdown, upsert_tiered_summary, write_summary_store, TieredSummary,
 };
 
+fn emit_agent_action(emitter: &AgentRunEmitter, message: impl Into<String>) {
+    let _ = emitter.emit("action", serde_json::json!(message.into()));
+}
+
+fn cancelled_generation_result() -> GenericResult {
+    GenericResult {
+        success: false,
+        data: None,
+        error: Some("生成已取消".to_string()),
+    }
+}
+
+#[tauri::command]
+pub fn cancel_agent_write(manager: tauri::State<'_, AgentManager>, generation_id: String) -> bool {
+    manager.cancel_run(&generation_id)
+}
+
 static CHAPTER_GENERATION_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-const WRITING_PROMPT_VERSION: &str = "novel_ai_writer.write.v2.2";
+const WRITING_PROMPT_VERSION: &str = "novel_ai_writer.write.v2.4";
 
 struct ChapterGenerationLockGuard {
     key: String,
@@ -290,7 +309,7 @@ pub async fn generate_tiered_summary(
 
     let mut messages = vec![
         serde_json::json!({"role": "system", "content": system_prompt}),
-        serde_json::json!({"role": "user", "content": user_prompt}),
+        serde_json::json!({"role": "user", "content": user_prompt.clone()}),
     ];
 
     let mut final_content = String::new();
@@ -465,6 +484,7 @@ pub async fn generate_tiered_summary(
 struct AgentToolState {
     thought_count: u32,
     context_pack_ready: bool,
+    novel_search_ready: bool,
     style_guide_ready: bool,
     optional_rounds: u32,
 }
@@ -474,6 +494,7 @@ impl AgentToolState {
         match name {
             "think_out_loud" => self.thought_count += 1,
             "prepare_chapter_context" => self.context_pack_ready = true,
+            "search_novel_text" => self.novel_search_ready = true,
             "get_writing_style_guide" => self.style_guide_ready = true,
             _ => {}
         }
@@ -485,6 +506,9 @@ impl AgentToolState {
         }
         if !self.context_pack_ready {
             return Some("prepare_chapter_context");
+        }
+        if !self.novel_search_ready {
+            return Some("search_novel_text");
         }
         if has_skills && !self.style_guide_ready {
             return Some("get_writing_style_guide");
@@ -561,6 +585,15 @@ fn forced_tool_hint(tool_name: &str, defaults: &ChapterContextRequest) -> String
         "get_writing_style_guide" => {
             "现在必须调用 get_writing_style_guide，获取已激活技能的整体风格基调。skill_id 不确定时传空字符串。".to_string()
         }
+        "search_novel_text" => format!(
+            "现在必须调用 search_novel_text。先从章节契约中选择最需要核实的事件或人物连续性，使用具体人物名与情节词组合 query，并设置 limit=4。当前章节：{}；涉及人物：{}。不要输出正文。",
+            defaults.chapter_title.as_deref().unwrap_or("未知"),
+            if defaults.involved_characters.is_empty() {
+                "按章节契约中的人物选择".to_string()
+            } else {
+                defaults.involved_characters.join("、")
+            }
+        ),
         "query_writing_skill" => {
             "现在必须调用 query_writing_skill，查询本章最相关的写作技巧或范文。".to_string()
         }
@@ -628,10 +661,56 @@ async fn prepare_effective_context_pack(
     }
 }
 
+async fn search_novel_text_for_chapter(
+    project_path: &str,
+    defaults: &ChapterContextRequest,
+    user_prompt: &str,
+) -> String {
+    let mut query_parts = Vec::new();
+    if let Some(title) = defaults.chapter_title.as_deref().map(str::trim) {
+        if !title.is_empty() {
+            query_parts.push(title.to_string());
+        }
+    }
+    query_parts.extend(
+        defaults
+            .involved_characters
+            .iter()
+            .map(|character| character.trim())
+            .filter(|character| !character.is_empty())
+            .map(str::to_string),
+    );
+    for label in ["章节核心概要：", "关键事件："] {
+        if let Some(value) = user_prompt
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(label))
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && *value != "无特定限制")
+        {
+            query_parts.push(value.chars().take(120).collect());
+        }
+    }
+    let query = query_parts.join(" ");
+    if query.is_empty() {
+        return "后端连续性检索没有可用的人物名或章节标题作为查询词。".to_string();
+    }
+
+    match search_novel_text(project_path.to_string(), query, Some(4)).await {
+        Ok(results) if results.is_empty() => {
+            "后端连续性检索未找到匹配章节。不要把模型记忆当作正文事实。".to_string()
+        }
+        Ok(results) => serde_json::to_string_pretty(&results)
+            .unwrap_or_else(|_| "后端连续性检索结果无法序列化。".to_string()),
+        Err(error) => format!("后端连续性检索失败：{}", error),
+    }
+}
+
 /// AI 写作 Agent — 支持工具调用的流式写作
 #[tauri::command]
 pub async fn agent_write(
     app: tauri::AppHandle,
+    manager: tauri::State<'_, AgentManager>,
+    generation_id: String,
     project_path: String,
     endpoint: String,
     api_key: String,
@@ -655,6 +734,9 @@ pub async fn agent_write(
     llm_debug_enabled: Option<bool>,
     llm_long_context_enabled: Option<bool>,
 ) -> Result<GenericResult, String> {
+    let (cancellation, run_emitter, mut run_guard) =
+        manager.start_run(app.clone(), generation_id)?;
+    let _ = run_emitter.emit("started", serde_json::json!({ "status": "running" }));
     let _generation_lock = match acquire_chapter_generation_lock(
         &project_path,
         volume_title.as_deref(),
@@ -663,7 +745,7 @@ pub async fn agent_write(
     ) {
         Ok(guard) => guard,
         Err(err) => {
-            let _ = app.emit("chat-done", err.clone());
+            run_guard.finish(serde_json::json!({ "status": "failed", "error": err }));
             return Ok(GenericResult {
                 success: false,
                 data: None,
@@ -677,6 +759,10 @@ pub async fn agent_write(
     let confirmed_context_pack = match confirmed_context_pack {
         Some(raw) if !raw.trim().is_empty() => {
             if let Err(e) = serde_json::from_str::<serde_json::Value>(&raw) {
+                run_guard.finish(serde_json::json!({
+                    "status": "failed",
+                    "error": format!("确认上下文包 JSON 无效: {}", e),
+                }));
                 return Ok(GenericResult {
                     success: false,
                     data: None,
@@ -721,7 +807,7 @@ pub async fn agent_write(
     };
 
     let mut tools = build_standard_tools(
-        "【写作前必用】在动笔写小说正文之前，请务必先调用此工具进行深度思考。内容应包括：1. 对章节定位和后端上下文包的查阅计划；2. 本章要解决的伏笔或新引入冲突的分析；3. 详细写作大纲规划。严禁在最终小说正文中混入这些推演文字。",
+        "【写作前必用】在动笔前先核对章节定位、上下文包和必写情节点。若本章依赖非相邻章节的人物行为、事件或伏笔，先调用 search_novel_text 检索正文并核实返回的来源片段；专有设定再用 search_knowledge 核实。查无证据时不要补造前文事实。严禁在最终小说正文中混入推演文字。",
         capabilities.strict_tools,
         true,
     );
@@ -741,21 +827,30 @@ pub async fn agent_write(
 
     // deepseek-reasoner 等不支持 Function Calling 的模型走确定性上下文包降级路径。
     if !capabilities.supports_tools {
-        let _ = app.emit(
-            "agent-action",
-            "ℹ️ 当前模型不支持工具调用，已切换为后端上下文包模式。".to_string(),
+        emit_agent_action(
+            &run_emitter,
+            "ℹ️ 当前模型不支持工具调用，已切换为后端上下文包模式。",
         );
-        let context_pack = prepare_effective_context_pack(
+        let context_pack_future = prepare_effective_context_pack(
             Some(&app),
             &project_path,
             &context_defaults,
             confirmed_context_pack.as_ref(),
-        )
-        .await;
+        );
+        let context_pack = tokio::select! {
+            _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
+            result = context_pack_future => result,
+        };
         final_context_pack = Some(context_pack.clone());
+        let retrieval_future =
+            search_novel_text_for_chapter(&project_path, &context_defaults, &user_prompt);
+        let retrieval = tokio::select! {
+            _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
+            result = retrieval_future => result,
+        };
         messages.push(serde_json::json!({
             "role": "user",
-            "content": build_final_writing_prompt(&context_pack)
+            "content": format!("本章连续性检索结果：\n{}", retrieval),
         }));
     } else {
         let mut state = AgentToolState::default();
@@ -765,6 +860,7 @@ pub async fn agent_write(
         let optional_tools = if has_skills {
             vec![
                 "search_knowledge",
+                "search_novel_text",
                 "get_outline",
                 "list_chapters",
                 "read_chapter",
@@ -781,6 +877,7 @@ pub async fn agent_write(
         } else {
             vec![
                 "search_knowledge",
+                "search_novel_text",
                 "get_outline",
                 "list_chapters",
                 "read_chapter",
@@ -795,6 +892,9 @@ pub async fn agent_write(
         };
 
         for round in 1..=max_tool_rounds {
+            if cancellation.is_cancelled() {
+                return Ok(cancelled_generation_result());
+            }
             let required_tool = state.next_required_tool(has_skills);
             if required_tool.is_none() && state.optional_rounds >= 2 {
                 break;
@@ -814,8 +914,8 @@ pub async fn agent_write(
                 }));
             }
 
-            let _ = app.emit(
-                "agent-action",
+            emit_agent_action(
+                &run_emitter,
                 format!(
                     "⏳ 第{}轮工具阶段：{}",
                     round,
@@ -847,6 +947,8 @@ pub async fn agent_write(
                         emit_content: false,
                         emit_reasoning: true,
                         debug: debug.clone(),
+                        run_emitter: Some(run_emitter.clone()),
+                        cancellation: Some(cancellation.clone()),
                     },
                 )
                 .await
@@ -869,8 +971,8 @@ pub async fn agent_write(
                         last_err = e;
                         if attempt < 3 {
                             let wait_secs = attempt * 3;
-                            let _ = app.emit(
-                                "agent-action",
+                            emit_agent_action(
+                                &run_emitter,
                                 format!(
                                     "⚠️ 第{}轮工具请求失败，{}秒后重试（{}/3）...",
                                     round,
@@ -878,8 +980,10 @@ pub async fn agent_write(
                                     attempt + 1
                                 ),
                             );
-                            tokio::time::sleep(std::time::Duration::from_secs(wait_secs as u64))
-                                .await;
+                            tokio::select! {
+                                _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(wait_secs as u64)) => {}
+                            }
                         }
                     }
                 }
@@ -888,25 +992,24 @@ pub async fn agent_write(
             let result = match result_opt {
                 Some(r) => r,
                 None => {
-                    let _ = app.emit(
-                        "agent-action",
+                    emit_agent_action(
+                        &run_emitter,
                         format!(
                             "⚠️ 工具阶段请求失败，已切换为后端上下文包降级模式：{}",
                             last_err
                         ),
                     );
-                    let context_pack = prepare_effective_context_pack(
+                    let context_pack_future = prepare_effective_context_pack(
                         Some(&app),
                         &project_path,
                         &context_defaults,
                         confirmed_context_pack.as_ref(),
-                    )
-                    .await;
+                    );
+                    let context_pack = tokio::select! {
+                        _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
+                        result = context_pack_future => result,
+                    };
                     final_context_pack = Some(context_pack.clone());
-                    messages.push(serde_json::json!({
-                        "role": "user",
-                        "content": build_final_writing_prompt(&context_pack),
-                    }));
                     state.context_pack_ready = true;
                     break;
                 }
@@ -931,6 +1034,9 @@ pub async fn agent_write(
             ));
 
             for t in &result.tool_calls {
+                if cancellation.is_cancelled() {
+                    return Ok(cancelled_generation_result());
+                }
                 let args: serde_json::Value = match serde_json::from_str(&t.arguments) {
                     Ok(v) => v,
                     Err(e) => {
@@ -938,8 +1044,8 @@ pub async fn agent_write(
                             "工具参数 JSON 格式错误：{}。你传入的参数为：{}。请修正后重新调用 {}。",
                             e, t.arguments, t.name
                         );
-                        let _ = app.emit(
-                            "agent-action",
+                        emit_agent_action(
+                            &run_emitter,
                             format!("⚠️ [第{}轮] {} 参数格式错误，已提示模型修正", round, t.name),
                         );
                         messages.push(build_tool_result_message(&t.id, err_msg));
@@ -990,77 +1096,87 @@ pub async fn agent_write(
                     "get_writing_style_guide" => format!("🎨 [第{}轮] 获取风格概述", round),
                     other => format!("[第{}轮] 执行工具：{}", round, other),
                 };
-                let _ = app.emit("agent-action", friendly_msg);
+                emit_agent_action(&run_emitter, friendly_msg);
 
-                let tool_result = match t.name.as_str() {
-                    "query_writing_skill" => {
-                        let query = effective_args
-                            .get("query")
-                            .and_then(|q| q.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if query.trim().is_empty() {
-                            "错误：缺少 query 参数。请提供具体查询关键词，如 {\"query\": \"战斗场景描写\"}。".to_string()
-                        } else {
-                            let category = effective_args
-                                .get("category")
-                                .and_then(|c| c.as_str())
-                                .map(|s| s.trim())
-                                .filter(|s| !s.is_empty());
-                            match query_writing_skill_internal(
-                                &app,
-                                &active_skill_ids,
-                                &query,
-                                category,
-                            ) {
-                                Ok(entries) if entries.is_empty() => {
-                                    format!("未找到与「{}」相关的写作技巧。请换用更短关键词，或传 category=null 搜索全部维度。", query)
-                                }
-                                Ok(entries) => serde_json::to_string_pretty(&entries)
-                                    .unwrap_or_else(|_| "[]".to_string()),
-                                Err(e) => format!("错误：{}。请检查参数后重试。", e),
-                            }
-                        }
-                    }
-                    "get_writing_style_guide" => {
-                        let sid = effective_args
-                            .get("skill_id")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("");
-                        let selected_id = if sid.is_empty() {
-                            active_skill_ids.first().map(|s| s.as_str()).unwrap_or("")
-                        } else {
-                            sid
-                        };
-                        if selected_id.is_empty() {
-                            "错误：没有激活的写作技能。".to_string()
-                        } else {
-                            match get_writing_style_guide_internal(&app, selected_id) {
-                                Ok(guide) => guide,
-                                Err(e) => {
-                                    let hint = active_skill_ids
-                                        .iter()
-                                        .map(|id| id.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    format!("错误：{}。当前激活的技能ID为: [{}]。", e, hint)
+                let tool_result_future = async {
+                    match t.name.as_str() {
+                        "query_writing_skill" => {
+                            let query = effective_args
+                                .get("query")
+                                .and_then(|q| q.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if query.trim().is_empty() {
+                                "错误：缺少 query 参数。请提供具体查询关键词，如 {\"query\": \"战斗场景描写\"}。".to_string()
+                            } else {
+                                let category = effective_args
+                                    .get("category")
+                                    .and_then(|c| c.as_str())
+                                    .map(|s| s.trim())
+                                    .filter(|s| !s.is_empty());
+                                match query_writing_skill_internal(
+                                    &app,
+                                    &active_skill_ids,
+                                    &query,
+                                    category,
+                                ) {
+                                    Ok(entries) if entries.is_empty() => {
+                                        format!("未找到与「{}」相关的写作技巧。请换用更短关键词，或传 category=null 搜索全部维度。", query)
+                                    }
+                                    Ok(entries) => serde_json::to_string_pretty(&entries)
+                                        .unwrap_or_else(|_| "[]".to_string()),
+                                    Err(e) => format!("错误：{}。请检查参数后重试。", e),
                                 }
                             }
                         }
+                        "get_writing_style_guide" => {
+                            let sid = effective_args
+                                .get("skill_id")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("");
+                            let selected_id = if sid.is_empty() {
+                                active_skill_ids.first().map(|s| s.as_str()).unwrap_or("")
+                            } else {
+                                sid
+                            };
+                            if selected_id.is_empty() {
+                                "错误：没有激活的写作技能。".to_string()
+                            } else {
+                                match get_writing_style_guide_internal(&app, selected_id) {
+                                    Ok(guide) => guide,
+                                    Err(e) => {
+                                        let hint = active_skill_ids
+                                            .iter()
+                                            .map(|id| id.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(", ");
+                                        format!("错误：{}。当前激活的技能ID为: [{}]。", e, hint)
+                                    }
+                                }
+                            }
+                        }
+                        "prepare_chapter_context" => {
+                            prepare_effective_context_pack(
+                                Some(&app),
+                                &project_path,
+                                &context_defaults,
+                                confirmed_context_pack.as_ref(),
+                            )
+                            .await
+                        }
+                        _ => execute_tool(&t.name, &effective_args, &project_path).await,
                     }
-                    "prepare_chapter_context" => {
-                        prepare_effective_context_pack(
-                            Some(&app),
-                            &project_path,
-                            &context_defaults,
-                            confirmed_context_pack.as_ref(),
-                        )
-                        .await
-                    }
-                    _ => execute_tool(&t.name, &effective_args, &project_path).await,
+                };
+                let tool_result = tokio::select! {
+                    _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
+                    result = tool_result_future => result,
                 };
 
-                state.record_tool(&t.name);
+                if !cancellation.is_cancelled() {
+                    state.record_tool(&t.name);
+                } else {
+                    return Ok(cancelled_generation_result());
+                }
                 messages.push(build_tool_result_message(&t.id, tool_result));
             }
 
@@ -1070,31 +1186,53 @@ pub async fn agent_write(
         }
 
         if !state.context_pack_ready {
-            let context_pack = prepare_effective_context_pack(
+            let context_pack_future = prepare_effective_context_pack(
                 Some(&app),
                 &project_path,
                 &context_defaults,
                 confirmed_context_pack.as_ref(),
-            )
-            .await;
+            );
+            let context_pack = tokio::select! {
+                _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
+                result = context_pack_future => result,
+            };
             final_context_pack = Some(context_pack.clone());
             messages.push(serde_json::json!({
                 "role": "user",
                 "content": format!("工具阶段没有成功生成上下文包，后端已补充确定性上下文包：\n\n```json\n{}\n```", context_pack),
             }));
         }
+
+        if !state.novel_search_ready {
+            let retrieval_future =
+                search_novel_text_for_chapter(&project_path, &context_defaults, &user_prompt);
+            let retrieval = tokio::select! {
+                _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
+                result = retrieval_future => result,
+            };
+            messages.push(serde_json::json!({
+                "role": "user",
+                "content": format!("模型工具阶段未完成正文检索，后端已执行连续性检索：\n{}", retrieval),
+            }));
+        }
     }
 
+    if cancellation.is_cancelled() {
+        return Ok(cancelled_generation_result());
+    }
     let final_context_pack = match final_context_pack {
         Some(pack) => pack,
         None => {
-            prepare_effective_context_pack(
+            let context_pack_future = prepare_effective_context_pack(
                 Some(&app),
                 &project_path,
                 &context_defaults,
                 confirmed_context_pack.as_ref(),
-            )
-            .await
+            );
+            tokio::select! {
+                _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
+                result = context_pack_future => result,
+            }
         }
     };
     messages.push(serde_json::json!({
@@ -1116,6 +1254,9 @@ pub async fn agent_write(
     let mut final_success = false;
     let mut final_last_err = String::new();
     for attempt in 1..=3u32 {
+        if cancellation.is_cancelled() {
+            return Ok(cancelled_generation_result());
+        }
         match send_streaming_request_with_options(
             &app,
             &client,
@@ -1126,6 +1267,8 @@ pub async fn agent_write(
                 emit_content: true,
                 emit_reasoning: true,
                 debug: debug.clone(),
+                run_emitter: Some(run_emitter.clone()),
+                cancellation: Some(cancellation.clone()),
             },
         )
         .await
@@ -1146,24 +1289,33 @@ pub async fn agent_write(
             Err(e) => {
                 eprintln!("[agent_write] 最终请求第{}次失败: {}", attempt, e);
                 final_last_err = e;
+                if cancellation.is_cancelled() {
+                    return Ok(cancelled_generation_result());
+                }
                 if attempt < 3 {
                     let wait_secs = attempt * 3;
-                    let _ = app.emit(
-                        "agent-action",
+                    emit_agent_action(
+                        &run_emitter,
                         format!(
                             "⚠️ 最终生成请求失败，{}秒后重试（{}/3）...",
                             wait_secs,
                             attempt + 1
                         ),
                     );
-                    tokio::time::sleep(std::time::Duration::from_secs(wait_secs as u64)).await;
+                    tokio::select! {
+                        _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(wait_secs as u64)) => {}
+                    }
                 }
             }
         }
     }
 
     if !final_success {
-        let _ = app.emit("chat-done", final_last_err.clone());
+        run_guard.finish(serde_json::json!({
+            "status": "failed",
+            "error": final_last_err,
+        }));
         return Ok(GenericResult {
             success: false,
             data: None,
@@ -1171,7 +1323,11 @@ pub async fn agent_write(
         });
     }
 
-    let _ = app.emit("chat-done", "ok");
+    if cancellation.is_cancelled() {
+        return Ok(cancelled_generation_result());
+    }
+
+    run_guard.finish(serde_json::json!({ "status": "completed" }));
     Ok(GenericResult {
         success: true,
         data: Some(final_content),
@@ -1182,6 +1338,22 @@ pub async fn agent_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_requires_novel_search_after_loading_chapter_context() {
+        let mut state = AgentToolState::default();
+
+        assert_eq!(state.next_required_tool(false), Some("think_out_loud"));
+        state.record_tool("think_out_loud");
+        assert_eq!(
+            state.next_required_tool(false),
+            Some("prepare_chapter_context")
+        );
+        state.record_tool("prepare_chapter_context");
+        assert_eq!(state.next_required_tool(false), Some("search_novel_text"));
+        state.record_tool("search_novel_text");
+        assert_eq!(state.next_required_tool(false), Some("think_out_loud"));
+    }
 
     #[test]
     fn chapter_generation_lock_blocks_same_chapter_until_guard_drops() {

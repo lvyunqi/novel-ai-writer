@@ -1,6 +1,9 @@
 name: Build & Release
 
 on:
+  pull_request:
+    branches:
+      - main
   push:
     tags:
       - 'v*'
@@ -17,8 +20,10 @@ jobs:
         include:
           - platform: macos-latest
             args: '--target aarch64-apple-darwin'
+            artifact: build-macos-latest-aarch64
           - platform: macos-latest
             args: '--target x86_64-apple-darwin'
+            artifact: build-macos-latest-x86_64
           - platform: ubuntu-22.04
             args: ''
           - platform: windows-latest
@@ -67,26 +72,27 @@ jobs:
           prerelease: false
           args: ${{ matrix.args }}
 
-      - name: Build (manual)
+      - name: Build desktop executable
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          args: ${{ matrix.args }}
+          args: ${{ matrix.args }} --no-bundle
 
-      - name: Upload build artifacts (manual)
+      - name: Run Rust unit tests
+        if: matrix.platform == 'ubuntu-22.04' || matrix.platform == 'windows-latest'
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release --lib
+
+      - name: Upload desktop executable
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/upload-artifact@v4
         with:
-          name: build-${{ matrix.platform }}${{ matrix.args && '-' || '' }}${{ matrix.args && 'aarch64' || '' }}
+          name: ${{ matrix.artifact || format('build-{0}', matrix.platform) }}
+          if-no-files-found: error
           path: |
-            src-tauri/target/**/release/bundle/**/*.dmg
-            src-tauri/target/**/release/bundle/**/*.app
-            src-tauri/target/**/release/bundle/**/*.deb
-            src-tauri/target/**/release/bundle/**/*.AppImage
-            src-tauri/target/**/release/bundle/**/*.msi
-            src-tauri/target/**/release/bundle/**/*.exe
+            src-tauri/target/**/release/tauri-app
+            src-tauri/target/**/release/tauri-app.exe
 
   build-android:
     runs-on: ubuntu-22.04
@@ -107,8 +113,16 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Free Android build disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          docker image prune --all --force || true
+          df -h
+
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: Install Android SDK packages
         run: |
@@ -145,10 +159,16 @@ jobs:
       - name: Build Android APK and AAB
         run: npx tauri android build --ci --apk --aab --split-per-abi
 
+      - name: Free Android release build intermediates
+        run: |
+          rm -rf src-tauri/target/*linux-android/release
+          df -h
+
       - name: Build signed Android debug APK for direct install
         run: npx tauri android build --ci --debug --apk --target aarch64
 
       - name: Self-sign Android release APKs
+        if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -253,7 +273,6 @@ jobs:
 
   build-ios:
     runs-on: macos-15
-    continue-on-error: true
 
     steps:
       - name: Checkout repository
