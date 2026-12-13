@@ -106,6 +106,12 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Free Android build disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          docker image prune --all --force || true
+          df -h
+
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
