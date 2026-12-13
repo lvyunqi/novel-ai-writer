@@ -66,7 +66,7 @@ async fn evaluate(case: &Case, endpoint: &str, key: &str, model: &str) -> Value 
         project_path:book.path().into(), endpoint:endpoint.into(), api_key:key.into(),model:model.into(),
         system_prompt:"你是长篇小说作者。先通过工具核对前文证据。查证期间只调用工具，待收到最终正文指令才写作。".into(),
         user_prompt:format!("重写第60章，写约300个汉字。先查证原文再写。要保留以下任务中的物件、动作和称谓原词，无法核实时不可猜。不要输出章名。章节核心概要：\n关键事件：{}",case.task),
-        temperature:Some(0.2), max_tokens:Some(2048), auto_revise:Some(true),resume_research:Some(true),max_tool_rounds:Some(5), skill_ids:None,
+        temperature:Some(0.2), max_tokens:Some(2048), auto_revise:Some(true),semantic_review:Some(false),resume_research:Some(true),max_tool_rounds:Some(5), skill_ids:None,
         volume_title:Some(VOLUME.into()), volume_folder:Some(VOLUME.into()),chapter_title:Some("第60章".into()),chapter_id:None,
         chapter_filename:Some("060.md".into()),chapter_index:Some(60),involved_characters:Some(vec!["沈青".into()]),
         confirmed_context_pack:Some(json!({"chapter_contract":{"target_words":300,"scene_function":case.task,"required_beats":[case.task]}}).to_string()),
@@ -137,8 +137,16 @@ async fn live_story_agent() {
         .expect("invalid LLM_API_URL");
     assert!(
         parsed.scheme() == "https"
-            || matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+            || (parsed.scheme() == "http"
+                && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))),
         "use HTTPS outside loopback"
+    );
+    assert!(
+        parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "use a base URL without credentials, query or fragment"
     );
     if parsed.path() == "/" {
         endpoint = format!("{}/v1", endpoint.trim_end_matches('/'));

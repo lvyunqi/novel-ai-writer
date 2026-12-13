@@ -2255,6 +2255,7 @@ impl WritingContext {
             );
         }
         let opening_bridge = build_opening_bridge(&previous);
+        let dynamic_story_state = self.memory.dynamic_state(None, None, None, 40);
         let continuity_facts = build_continuity_facts(
             &characters,
             &relationships,
@@ -2312,6 +2313,7 @@ impl WritingContext {
         context.insert("chapter_contract".to_string(), chapter_contract);
         context.insert("opening_bridge".to_string(), opening_bridge);
         context.insert("continuity_facts".to_string(), json!(continuity_facts));
+        context.insert("dynamic_story_state".to_string(), dynamic_story_state);
         context.insert("project_bible".to_string(), project_bible);
         context.insert("context_gaps".to_string(), json!(gaps));
         context.insert("arc_continuity".to_string(), json!(arc_continuity));
@@ -2324,7 +2326,7 @@ impl WritingContext {
 
         context.insert(
         "usage_instruction".to_string(),
-        json!("写作前请优先读取 project_bible、chapter_contract、previous_chapters、opening_bridge 与 arc_continuity；previous_chapters 若提供 full_content，应作为连续正文阅读；opening_bridge 用于接缝策略和防复述约束，不是复刻上一章尾段关键词；arc_continuity 来自新结构化弧摘要，用于承接剧情进展、人物状态、未闭合伏笔、时间地点、风格语气和后续约束；project_bible 来自初始化时确认的全书方向；continuity_facts 是不可违背事实源；knowledge_conflicts 与 context_gaps 中标记 must_not_invent 的信息不得自行补设定。"),
+        json!("写作前优先读取 dynamic_story_state。latest 是当前写作章之前人物、物件、位置、关系和事件的最近已确认状态，transitions 按章节顺序记录变更并带来源。它只含当前 reading_scope 中可唯一定位且仍有效的记录，不能把未确认候选当作事实。known_by 有值时只表示对应人物明确知道该项，其他人物不能因此获知；应与 character_knowledge 交叉核对。与人物快照或连续性事实冲突时应查证并保留未知。也请读取 project_bible、chapter_contract、previous_chapters、opening_bridge 与 arc_continuity；previous_chapters 若提供 full_content，应作为连续正文阅读；opening_bridge 用于接缝策略和防复述约束，不是复刻上一章尾段关键词；arc_continuity 来自新结构化弧摘要，用于承接剧情进展、人物状态、未闭合伏笔、时间地点、风格语气和后续约束；project_bible 来自初始化时确认的全书方向；continuity_facts 是不可违背事实源；knowledge_conflicts 与 context_gaps 中标记 must_not_invent 的信息不得自行补设定。"),
     );
         let context_without_budget = serde_json::Value::Object(context.clone());
         let (estimated_chars, estimated_tokens, context_hash) =
@@ -2889,6 +2891,8 @@ mod tests {
         };
 
         let context = build_chapter_context_pack(dir.to_str().unwrap(), request).await;
+        assert!(context["dynamic_story_state"].is_object());
+        assert_eq!(context["dynamic_story_state"]["version"], 1);
         let gaps = context["context_gaps"].as_array().unwrap();
 
         assert_eq!(context["context_pack_version"], json!(2));

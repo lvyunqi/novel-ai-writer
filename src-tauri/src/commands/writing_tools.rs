@@ -221,6 +221,7 @@ pub(super) const READING_TOOLS: &[&str] = &[
     "get_character_knowledge",
     "get_active_plot_threads",
     "get_timeline",
+    "get_story_state",
 ];
 
 /// The caller controls which tools are offered during each round. This
@@ -314,6 +315,17 @@ impl WritingTools<'_> {
                     let last = args["last_n"].as_u64().filter(|n| *n>0).unwrap_or(events.len() as u64);
                     json!(&events[events.len().saturating_sub(last as usize)..])
                 } else { json!(entry) }
+            },
+            "get_story_state" => {
+                let category = arg("category");
+                let entity = arg("name");
+                let query = arg("query");
+                memory.dynamic_state(
+                    (!category.is_empty()).then_some(category),
+                    (!entity.is_empty()).then_some(entity),
+                    (!query.is_empty()).then_some(query),
+                    args["last_n"].as_u64().unwrap_or(20).clamp(1, 40) as usize,
+                )
             },
             _ => return ToolReply::error("写作工具不可用或缺少必要参数。"),
         };

@@ -15,6 +15,11 @@ const DEFAULT_RESULT_LIMIT: usize = 8;
 const MAX_RESULT_LIMIT: usize = 12;
 const MAX_CACHED_PROJECTS: usize = if cfg!(mobile) { 1 } else { 2 };
 const MAX_RESULTS_PER_CHAPTER: usize = 2;
+const MAX_CACHED_INDEX_BYTES: usize = if cfg!(mobile) {
+    32 * 1024 * 1024
+} else {
+    128 * 1024 * 1024
+};
 
 // Only the LRU lookup holds the global lock. Refreshes of different books and
 // scoring of already captured snapshots can run concurrently.
@@ -179,11 +184,92 @@ impl NovelIndex {
             self.chapters.insert(path, chapter.clone());
             visible.push(chapter);
         }
+        // A scoped search still reads and indexes every permitted chapter for
+        // accurate ranking. Keep only a recent, byte-bounded process cache so
+        // mobile does not retain the whole lifetime of a large novel forever.
+        // Eviction changes performance only. A later search reconstructs the
+        // exact postings from the current chapter files.
+        let newest_first = if let Some(scope) = scope {
+            scope
+                .chapters
+                .iter()
+                .rev()
+                .map(|chapter| {
+                    root.join("chapters")
+                        .join(&chapter.volume)
+                        .join(&chapter.filename)
+                })
+                .collect::<Vec<_>>()
+        } else {
+            let mut paths = self.chapters.keys().cloned().collect::<Vec<_>>();
+            paths.sort();
+            paths.reverse();
+            paths
+        };
+        self.retain_recent(&newest_first, MAX_CACHED_INDEX_BYTES);
         Ok(visible)
+    }
+
+    fn retain_recent(&mut self, newest_first: &[PathBuf], budget_bytes: usize) {
+        let mut remaining = budget_bytes;
+        let mut keep = HashSet::new();
+        for path in newest_first {
+            let Some(chapter) = self.chapters.get(path) else {
+                continue;
+            };
+            let size = chapter.estimated_bytes();
+            if size <= remaining {
+                remaining -= size;
+                keep.insert(path.clone());
+            }
+        }
+        self.chapters.retain(|path, _| keep.contains(path));
+    }
+
+    #[cfg(test)]
+    fn estimated_bytes(&self) -> usize {
+        self.chapters.values().fold(0usize, |total, chapter| {
+            total.saturating_add(chapter.estimated_bytes())
+        })
     }
 }
 
 impl IndexedChapter {
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.volume.capacity())
+            .saturating_add(self.filename.capacity())
+            .saturating_add(self.title.capacity())
+            .saturating_add(
+                self.title_terms
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>()),
+            )
+            .saturating_add(self.title_terms.iter().map(String::capacity).sum::<usize>())
+            .saturating_add(
+                self.documents
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<SearchDocument>()),
+            )
+            .saturating_add(self.documents.iter().fold(0usize, |total, document| {
+                total
+                    .saturating_add(document.excerpt.capacity())
+                    .saturating_add(document.terms.capacity())
+                    .saturating_add(
+                        document
+                            .postings
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<Posting>()),
+                    )
+                    .saturating_add(
+                        document
+                            .embedding
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<f32>()),
+                    )
+            }))
+    }
+
     fn build(
         volume: String,
         filename: String,
@@ -296,7 +382,11 @@ fn search_novel_text_sync(
     // with the inscription. Surface script matches as candidates only.
     let latin_requested = scope.is_some() && requests_latin_text(&query);
     let mut scored = Vec::new();
+    // Result diversity is enforced per chapter. Select the same two greedy
+    // non-overlapping hits before global ranking, rather than sorting every
+    // matching chunk from a large manuscript together.
     for chapter in &chapters {
+        let mut chapter_hits = Vec::new();
         for (index, document) in chapter.documents.iter().enumerate() {
             let mut score = bm25_score(document, &weighted_terms, average_length);
             if index == 0 {
@@ -338,7 +428,7 @@ fn search_novel_text_sync(
                 score += 3.0;
                 channels.push("event");
             }
-            scored.push(NovelSearchHit {
+            chapter_hits.push(NovelSearchHit {
                 volume: &chapter.volume,
                 filename: &chapter.filename,
                 title: &chapter.title,
@@ -350,28 +440,10 @@ fn search_novel_text_sync(
                 excerpt: &document.excerpt,
             });
         }
-    }
-
-    scored.sort_by(|left, right| {
-        right
-            .score
-            .total_cmp(&left.score)
-            .then_with(|| left.volume.cmp(right.volume))
-            .then_with(|| left.filename.cmp(right.filename))
-            .then_with(|| left.line_start.cmp(&right.line_start))
-    });
-
-    let result_limit = requested_limit
-        .unwrap_or(DEFAULT_RESULT_LIMIT)
-        .clamp(1, MAX_RESULT_LIMIT);
-    let mut results = Vec::new();
-    let mut selected_ranges: HashMap<(&str, &str), Vec<(usize, usize)>> = HashMap::new();
-    for hit in scored {
-        let ranges = selected_ranges
-            .entry((hit.volume, hit.filename))
-            .or_default();
-        if ranges.len() >= MAX_RESULTS_PER_CHAPTER
-            || ranges.iter().any(|(start, end)| {
+        chapter_hits.sort_by(compare_hits);
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(MAX_RESULTS_PER_CHAPTER);
+        for hit in chapter_hits {
+            if ranges.iter().any(|(start, end)| {
                 let overlap_start = (*start).max(hit.line_start);
                 let overlap_end = (*end).min(hit.line_end);
                 if overlap_start > overlap_end {
@@ -380,11 +452,24 @@ fn search_novel_text_sync(
                 let overlap = overlap_end - overlap_start + 1;
                 let shorter_range = (end - start + 1).min(hit.line_end - hit.line_start + 1);
                 overlap * 2 >= shorter_range
-            })
-        {
-            continue;
+            }) {
+                continue;
+            }
+            ranges.push((hit.line_start, hit.line_end));
+            scored.push(hit);
+            if ranges.len() == MAX_RESULTS_PER_CHAPTER {
+                break;
+            }
         }
-        ranges.push((hit.line_start, hit.line_end));
+    }
+
+    scored.sort_by(compare_hits);
+
+    let result_limit = requested_limit
+        .unwrap_or(DEFAULT_RESULT_LIMIT)
+        .clamp(1, MAX_RESULT_LIMIT);
+    let mut results = Vec::new();
+    for hit in scored {
         results.push(
             serde_json::to_value(hit)
                 .map_err(|error| format!("序列化章节检索结果失败: {error}"))?,
@@ -394,6 +479,15 @@ fn search_novel_text_sync(
         }
     }
     Ok(results)
+}
+
+fn compare_hits(left: &NovelSearchHit<'_>, right: &NovelSearchHit<'_>) -> std::cmp::Ordering {
+    right
+        .score
+        .total_cmp(&left.score)
+        .then_with(|| left.volume.cmp(right.volume))
+        .then_with(|| left.filename.cmp(right.filename))
+        .then_with(|| left.line_start.cmp(&right.line_start))
 }
 
 pub(super) fn requests_latin_text(text: &str) -> bool {
@@ -681,6 +775,111 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn thousand_chapter_search_keeps_top_k_scoped_and_detects_same_size_edit() {
+        use super::super::agent_context::ChapterContextRequest;
+        use super::super::story_scope::writing_scope;
+
+        let book = TestBook::new();
+        let filler = "雾港的渡口旁，船夫在清晨修补渔网，远处的风灯被海雾遮住。".repeat(105);
+        for number in 1..=1000 {
+            let text = if number == 500 {
+                format!("{filler}\n\n藏宝图暗语是青铜钥匙，检索代号 bronzekey。")
+            } else {
+                filler.clone()
+            };
+            book.write(&format!("{number:03}.md"), &text);
+        }
+        book.write(
+            "1002.md",
+            &format!("{filler}\n\n藏宝图暗语是青铜钥匙，检索代号 bronzekey。"),
+        );
+        let scope = writing_scope(
+            &book.path(),
+            &ChapterContextRequest {
+                volume_folder: Some("卷一".into()),
+                chapter_filename: Some("1001.md".into()),
+                chapter_index: Some(1001),
+                ..Default::default()
+            },
+        );
+        assert_eq!(scope.chapters.len(), 1000);
+        let retained_chars: usize = filler.chars().count() * 1000 + 64;
+        let started = std::time::Instant::now();
+        let top = search_scoped(book.path(), "雾港 渡口 船夫".into(), Some(8), scope.clone())
+            .await
+            .unwrap();
+        let cold = started.elapsed();
+        assert_eq!(top.len(), 8);
+        assert_eq!(
+            top.iter()
+                .map(|hit| hit["filename"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>(),
+            (1..=8).map(|n| format!("{n:03}.md")).collect::<Vec<_>>()
+        );
+        let started = std::time::Instant::now();
+        let target = search_scoped(book.path(), "bronzekey".into(), Some(8), scope.clone())
+            .await
+            .unwrap();
+        let warm = started.elapsed();
+        assert_eq!(target.len(), 1);
+        assert_eq!(target[0]["filename"], "500.md");
+        let old_len = fs::metadata(book.volume.join("500.md")).unwrap().len();
+        let edited = fs::read_to_string(book.volume.join("500.md"))
+            .unwrap()
+            .replace("青铜钥匙", "白银钥匙")
+            .replace("bronzekey", "silverkey");
+        fs::write(book.volume.join("500.md"), edited).unwrap();
+        assert_eq!(
+            fs::metadata(book.volume.join("500.md")).unwrap().len(),
+            old_len
+        );
+        assert!(
+            search_scoped(book.path(), "bronzekey".into(), Some(8), scope.clone(),)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let rewritten = search_scoped(book.path(), "silverkey".into(), Some(8), scope)
+            .await
+            .unwrap();
+        assert_eq!(rewritten.len(), 1);
+        assert_eq!(rewritten[0]["filename"], "500.md");
+        let cached = project_index(Path::new(&book.path()));
+        assert!(cached.lock().unwrap().estimated_bytes() <= MAX_CACHED_INDEX_BYTES);
+        println!(
+            "long-novel search corpus: chapters=1000 source_chars≈{retained_chars} cold_ms={} warm_ms={} edited_same_size=true top_k=8 future_leak=0",
+            cold.as_millis(),
+            warm.as_millis()
+        );
+    }
+
+    #[test]
+    fn bounded_cache_keeps_recent_chapters_without_affecting_source_indexes() {
+        let book = TestBook::new();
+        let mut index = NovelIndex::default();
+        for number in 1..=3 {
+            let path = book.volume.join(format!("{number:03}.md"));
+            let chapter = Arc::new(IndexedChapter::build(
+                "卷一".into(),
+                format!("{number:03}.md"),
+                format!("hash-{number}"),
+                &format!("正文内容第{number}章"),
+                &WordVectors::default(),
+            ));
+            index.chapters.insert(path, chapter);
+        }
+        let one = book.volume.join("001.md");
+        let two = book.volume.join("002.md");
+        let three = book.volume.join("003.md");
+        let size = index.chapters[&two].estimated_bytes();
+        index.retain_recent(&[three.clone(), two.clone(), one.clone()], size * 2);
+        assert!(index.chapters.contains_key(&three));
+        assert!(index.chapters.contains_key(&two));
+        assert!(!index.chapters.contains_key(&one));
+        assert!(index.estimated_bytes() <= size * 2);
     }
 
     #[tokio::test]

@@ -80,9 +80,13 @@ const input = {
 const system = prompt.buildWritingSystemPrompt(input);
 assert.ok(!system.includes(hidden));
 assert.match(system, /get_character_knowledge/);
+assert.match(system, /get_story_state/);
 assert.match(system, /finish_research/);
 assert.match(system, /sources 是字符串数组/);
 assert.doesNotMatch(system, /think_out_loud|prepare_chapter_context/);
+assert.match(writePage, /semanticReview,\s*resumeResearch/);
+assert.match(writePage, /semantic_review_status === 'pass'/);
+assert.match(writePage, /语义审稿未完成，尚未确认通过/);
 const withSkills = prompt.buildWritingSystemPrompt({
   ...input, activeSkillIds: ['mystery'], availableSkills: [{id:'mystery', name:'悬疑', description:'伏笔'}],
 });

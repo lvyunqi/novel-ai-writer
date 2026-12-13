@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const usage = 'npm run test:agent:live -- [signal|pledge|chart|all] [--no-strict]';
+const usage = 'npm run test:agent:live -- [signal|pledge|chart|all|arc20] [--no-strict]';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const testName = 'commands::agent_evaluation::live::live_story_agent';
 
@@ -19,7 +19,7 @@ function run(args) {
     const strict = args.at(-1) !== '--no-strict';
     if (!strict) args.pop();
     const [suite = 'signal'] = args;
-    if (args.length > 1 || !['signal', 'pledge', 'chart', 'all'].includes(suite)) {
+    if (args.length > 1 || !['signal', 'pledge', 'chart', 'all', 'arc20'].includes(suite)) {
         console.error(usage);
         return 2;
     }
@@ -61,7 +61,9 @@ function run(args) {
     try {
         const report = join(temp, 'metrics.json');
         console.log('正在请求真实模型，测试组 ' + suite);
-        const result = spawnSync(binary, ['--ignored', '--exact', testName], {
+        const selectedTest = suite === 'arc20'
+            ? 'commands::longitudinal_evaluation::live_twenty_chapter_continuity' : testName;
+        const result = spawnSync(binary, ['--ignored', '--exact', selectedTest], {
             cwd: root, windowsHide: true, stdio: 'ignore',
             env: {
                 ...process.env, NOVEL_LIVE_SUITE: suite,
@@ -69,7 +71,7 @@ function run(args) {
             },
         });
         const metrics = JSON.parse(readFileSync(report, 'utf8'));
-        if (!metrics.cases?.length) return 1;
+        if (suite === 'arc20' ? !metrics.chapters?.length : !metrics.cases?.length) return 1;
         console.log(JSON.stringify(metrics, null, 2));
         if (process.env.NOVEL_LIVE_REPORT) {
             copyFileSync(report, resolve(root, process.env.NOVEL_LIVE_REPORT));

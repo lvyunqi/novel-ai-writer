@@ -436,6 +436,7 @@ export function Write() {
     const [generationMode, setGenerationMode] = useState<'write' | 'quality-repair'>('write');
     const [isSaving, setIsSaving] = useState(false);
     const [autoRevise, setAutoRevise] = useState(true);
+    const [semanticReview, setSemanticReview] = useState(true);
     const [resumeResearch, setResumeResearch] = useState(true);
     // 临时预览和编辑稿分开，任何草稿、截断或错误都不能触发正文自动保存。
     const [storyPreview, setStoryPreview] = useState('');
@@ -1774,8 +1775,20 @@ export function Write() {
                         const revisionStatus = metrics.revised ? '已采用修订稿'
                             : metrics.revision_attempted ? '已复核，保留初稿' : '未自动修订';
                         const researchStatus = metrics.resumed ? '已续用查证记录' : '本次查证';
+                        const semanticEnabled = metrics.semantic_review_enabled ?? semanticReview;
+                        const semanticStatus = !semanticEnabled ? '未启用语义审稿'
+                            : metrics.semantic_review_status === 'pass' ? '语义审稿通过'
+                                : metrics.semantic_review_status === 'warning' ? '语义审稿发现待改进项'
+                                    : metrics.semantic_review_status === 'blocked' ? '语义审稿发现严重问题'
+                                        : '语义审稿未完成，尚未确认通过';
+                        const semanticScore = semanticEnabled && typeof metrics.semantic_review_score === 'number'
+                            ? `，评分 ${metrics.semantic_review_score}/100` : '';
+                        const semanticCoverage = semanticEnabled && typeof metrics.semantic_beats_total === 'number'
+                            && typeof metrics.semantic_beats_covered === 'number' && metrics.semantic_beats_total > 0
+                            ? `，必写点 ${metrics.semantic_beats_covered}/${metrics.semantic_beats_total}` : '';
                         setAgentActions(prev => [...prev,
                             `${researchStatus} ${metrics.research_rounds} 轮，压缩上下文 ${metrics.compacted} 次，${revisionStatus}`,
+                            `${semanticStatus}${semanticScore}${semanticCoverage}`,
                             `用时 ${elapsed} 秒，工具成功 ${calls.filter(Boolean).length}/${calls.length}，Token 用量 ${tokens}`]);
                     }
                     stopped = status === 'cancelled' || status === 'failed';
@@ -1789,6 +1802,7 @@ export function Write() {
             if (activeGenerationIdRef.current !== generationId) return;
             const result = await invoke<GenericResult>('agent_write', {
                 autoRevise,
+                semanticReview,
                 resumeResearch,
                 generationId,
                 projectPath,
@@ -2387,6 +2401,12 @@ export function Write() {
                                     <h4 className="font-bold text-foreground">生成选项</h4>
                                     <fieldset disabled={isGenerating || isLoadingContextPreview} className="space-y-1 rounded-xl bg-muted/30 p-3 disabled:opacity-60">
                                         <legend className="sr-only">本次写作与修复选项</legend>
+                                        <label className="flex cursor-pointer items-start gap-2 py-1.5">
+                                            <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-primary" checked={semanticReview} onChange={e => setSemanticReview(e.target.checked)} />
+                                            <span className="text-xs font-medium">生成后语义审稿
+                                                <span className="mt-0.5 block text-[11px] font-normal leading-relaxed text-muted-foreground">额外请求模型检查事实连续性和必写点覆盖，可能增加用量。审稿失败会保留未确认状态。</span>
+                                            </span>
+                                        </label>
                                         <label className="flex cursor-pointer items-start gap-2 py-1.5">
                                             <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-primary" checked={autoRevise} onChange={e => setAutoRevise(e.target.checked)} />
                                             <span className="text-xs font-medium">质检后自动修订

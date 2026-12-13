@@ -356,6 +356,7 @@ context_pack_hash=${contextHash(contextPack)}
 • get_character_profile — 获取角色静态档案和非权威状态提示。
 • get_character_state — 获取角色在指定章节的权威状态快照。
 • get_character_knowledge — 按准确角色名核实已知事实和披露来源，不能用角色档案代替知情记录。
+• get_story_state — 读取本章之前已确认且原文版本仍有效的动态状态与变化记录，可按 category、name、query、last_n 筛选，按返回的 source_ref、行号和 evidence 回查来源。
 • get_character_relationships — 获取角色关系及关系动态。
 • get_active_plot_threads — 获取当前活跃的伏笔/剧情线。
 • get_timeline — 获取故事时间线事件。

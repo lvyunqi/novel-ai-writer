@@ -8,7 +8,7 @@ use super::agent_context::{ChapterContextRequest, WritingContext};
 use super::agent_runtime::{AgentManager, AgentRunEmitter};
 use super::common::GenericResult;
 use super::draft_review::{
-    complete, needs_revision, prefer_revision, revision_prompt, DraftReview,
+    complete, needs_revision, prefer_revision, revision_prompt, DraftReview, SemanticReview,
 };
 use super::knowledge::search_entries;
 use super::llm_shared::{
@@ -581,7 +581,7 @@ fn build_final_writing_prompt(context_pack: &str) -> String {
         "最终正文阶段开始。\n\
 写作提示词版本：{version}\n\n\
 【最高优先级事实源】\n\
-以下确定性上下文包是本章最高事实源。必须优先遵守 `project_bible`、`chapter_contract`、`opening_bridge`、`arc_continuity`、`continuity_facts`、`context_gaps`、`knowledge_conflicts`。\n\n\
+以下确定性上下文包是本章最高事实源。必须优先遵守 `project_bible`、`chapter_contract`、`opening_bridge`、`arc_continuity`、`dynamic_story_state`、`continuity_facts`、`context_gaps`、`knowledge_conflicts`。\n\n\
 {context_pack}\n\n\
 【硬性规则】\n\
 1. 必须兑现 `chapter_contract.required_beats`，不得遗漏或替换成无关事件。作者明确要求保留原词时，逐项检查物件、动作、称谓和外语拼写是否原样出现。\n\
@@ -592,9 +592,10 @@ fn build_final_writing_prompt(context_pack: &str) -> String {
 6. `project_bible` 是初始化时确认的全书方向，必须保持题材、核心冲突、主题表达、主角弧线、结局方向和本卷角色不漂移；它不替代当前章节契约，但限制临场乱改大方向。\n\
 7. `arc_continuity` 是阶段弧摘要提炼出的剧情进展、人物状态、未闭合伏笔、时间地点、语气和下一步重点；必须用于承接前方剧情，不得把已经解决的冲突重写成未发生。\n\
 8. 不得违背 `continuity_facts`；`context_gaps` 和 `knowledge_conflicts` 中的信息不得自行发明答案。\n\
-9. 只采用 reading_scope 内的原文证据。检索状态 empty、invalid_query、failed 或工具错误都代表证据缺口；备用词命中仅证明片段中的事实。不得引用后文，禁止将作者规划视作已发生事件。\n\
-10. 角色只能依据 character_knowledge 中的已知事实、亲历或本章明确获得的信息行动。未标注知情人不等于全员知晓。closed_plot_threads 中已回收或废弃的线索不得自动重启。\n\
-11. <story> 标签内只能写小说正文，不能写分析、提纲、读者说明、工具痕迹或 Markdown 报告。\n\n\
+9. `dynamic_story_state` 中的人物、物品、位置、关系与事件转移只显示作者已确认且来源位于当前阅读范围内的记录。涉及持有人变化或时间先后时，应读取该状态或调用 `get_story_state`，核对 `before`、`after` 与来源；有冲突时回读原文并保留未知。\n\
+10. 只采用 reading_scope 内的原文证据。检索状态 empty、invalid_query、failed 或工具错误都代表证据缺口；备用词命中仅证明片段中的事实。不得引用后文，禁止将作者规划视作已发生事件。\n\
+11. 角色只能依据 character_knowledge 中的已知事实、亲历或本章明确获得的信息行动。未标注知情人不等于全员知晓。closed_plot_threads 中已回收或废弃的线索不得自动重启。\n\
+12. <story> 标签内只能写小说正文，不能写分析、提纲、读者说明、工具痕迹或 Markdown 报告。\n\n\
 【风格建议】\n\
 风格建议服务于可读性，不能覆盖硬性事实规则。章节开头要像读者翻页后继续读：少解释、少回放、少远景，优先写新动作、新反应、新信息。\n\n\
 现在禁止继续请求工具，只输出最终小说正文。必须使用 <story> 和 </story> 包裹正文，标签外不要输出任何解释。",
@@ -647,6 +648,28 @@ fn writing_tool_args(
 
 fn build_writing_tools(strict: bool, has_skills: bool) -> serde_json::Value {
     let mut tools = filter_tools_by_names(&build_standard_tools("", strict, false), READING_TOOLS);
+    extend_tools(
+        &mut tools,
+        vec![build_function_tool(
+            "get_story_state",
+            "查询截至上一章作者确认的人物、物品持有、地点、关系、伏笔和事件状态。阅读状态转移时核对 before、after、来源和章节顺序，不要把后文或未确认候选当作已发生事实。",
+            object_schema(
+                json!({
+                    "category":{"type":"string","description":"character、relationship、item、location、plot_thread、timeline、faction；不筛选时传空字符串"},
+                    "name":{"type":"string","description":"精确实体名称；不筛选时传空字符串"},
+                    "query":{"type":"string","description":"在名称、事件、变更前后和证据中搜索；不筛选时传空字符串"},
+                    "last_n":{"type":"integer","description":"最近转移记录数量，1 至 40，默认 20"}
+                }),
+                if strict {
+                    vec!["category", "name", "query", "last_n"]
+                } else {
+                    vec![]
+                },
+                strict,
+            ),
+            strict,
+        )],
+    );
     let mut required = vec!["summary", "sources"];
     if strict {
         required.push("verbatim");
@@ -716,6 +739,7 @@ pub async fn agent_write(
     max_tokens: Option<u32>,
     max_tool_rounds: Option<u32>,
     auto_revise: Option<bool>,
+    semantic_review: Option<bool>,
     resume_research: Option<bool>,
     skill_ids: Option<Vec<String>>,
     volume_title: Option<String>,
@@ -746,6 +770,7 @@ pub async fn agent_write(
             max_tokens,
             max_tool_rounds,
             auto_revise,
+            semantic_review,
             resume_research,
             skill_ids,
             volume_title,
@@ -776,6 +801,7 @@ pub(super) struct WritingRequest {
     pub max_tokens: Option<u32>,
     pub max_tool_rounds: Option<u32>,
     pub auto_revise: Option<bool>,
+    pub semantic_review: Option<bool>,
     pub resume_research: Option<bool>,
     pub skill_ids: Option<Vec<String>>,
     pub volume_title: Option<String>,
@@ -790,6 +816,60 @@ pub(super) struct WritingRequest {
     pub proxy_url: Option<String>,
     pub llm_debug_enabled: Option<bool>,
     pub llm_long_context_enabled: Option<bool>,
+}
+
+async fn request_semantic_review(
+    app: Option<&tauri::AppHandle>,
+    client: &reqwest::Client,
+    api_url: &str,
+    api_key: &str,
+    model: &str,
+    temperature: f64,
+    max_tokens: Option<u32>,
+    capabilities: LlmProviderCapabilities,
+    debug: &LlmDebugConfig,
+    run_emitter: &AgentRunEmitter,
+    cancellation: &super::agent_runtime::AgentCancellation,
+    project_path: &str,
+    pack: &serde_json::Value,
+    evidence: Option<&serde_json::Value>,
+    draft: &str,
+    local: &super::write_quality::QualityReport,
+) -> Result<(Result<SemanticReview, &'static str>, Option<u64>), String> {
+    let messages = SemanticReview::request_messages(pack, evidence, draft, local);
+    let body = build_chat_completion_body_with_capabilities(
+        model.to_string(),
+        json!(messages),
+        temperature,
+        max_tokens.unwrap_or(4096).clamp(2048, 4096),
+        true,
+        None,
+        capabilities,
+    );
+    let response = tokio::select! {
+        _ = cancellation.cancelled() => return Err("cancelled".into()),
+        result = send_agent_stream(
+            app,
+            client,
+            api_url,
+            api_key,
+            &body,
+            StreamEmitOptions {
+                emit_content: false,
+                emit_reasoning: false,
+                debug: debug.clone(),
+                run_emitter: Some(run_emitter.clone()),
+                cancellation: Some(cancellation.clone()),
+            },
+        ) => result,
+    }
+    .map_err(|_| "semantic review request failed".to_string())?;
+    let usage = response.usage.as_ref().map(|value| value.total_tokens);
+    if let Some(usage) = &response.usage {
+        let _ = record_llm_token_usage(project_path, usage);
+    }
+    let review = SemanticReview::parse(&response.content, draft, pack, evidence);
+    Ok((review, usage))
 }
 
 pub(super) async fn run_writing(
@@ -812,6 +892,7 @@ pub(super) async fn run_writing(
         max_tokens,
         max_tool_rounds,
         auto_revise,
+        semantic_review,
         resume_research,
         skill_ids,
         volume_title,
@@ -1355,7 +1436,7 @@ pub(super) async fn run_writing(
     messages.push(json!({"role":"user","content":build_final_writing_prompt("使用上方已提供的本章上下文包。")}));
     emit_agent_action(&run_emitter, "正在生成本章草稿，完成核对后显示正文。");
     let mut final_body = build_chat_completion_body_with_capabilities(
-        model,
+        model.clone(),
         json!(messages),
         temperature.unwrap_or(0.7),
         max_tokens.unwrap_or(DEFAULT_LLM_MAX_TOKENS),
@@ -1442,15 +1523,79 @@ pub(super) async fn run_writing(
         return Ok(cancelled_generation_result());
     }
 
-    let first = review.inspect(&final_content);
-    let mut selected = &first;
+    let first_local = review.inspect(&final_content);
+    let semantic_enabled = semantic_review.unwrap_or(false);
+    let evidence = session.evidence_message();
+    let mut selected_semantic = None;
+    let mut semantic_error = None;
+    let mut revision_review_error = None;
+    if semantic_enabled {
+        emit_agent_action(&run_emitter, "正在独立核对必写事件、人物动机与前文事实。");
+        match request_semantic_review(
+            app,
+            &client,
+            &api_url,
+            &api_key,
+            &model,
+            0.1,
+            max_tokens,
+            capabilities,
+            &debug,
+            &run_emitter,
+            &cancellation,
+            &project_path,
+            &pack,
+            evidence.as_ref(),
+            &final_content,
+            &first_local,
+        )
+        .await
+        {
+            Ok((parsed, usage)) => {
+                total_tokens = total_tokens.zip(usage).map(|(n, u)| n.saturating_add(u));
+                match parsed {
+                    Ok(semantic) => selected_semantic = Some(semantic),
+                    Err(code) => {
+                        semantic_error = Some(code);
+                        emit_agent_action(
+                            &run_emitter,
+                            "语义审稿结果未通过证据与格式校验，保留初稿并标记未完成审稿。",
+                        );
+                    }
+                }
+            }
+            Err(_) => {
+                total_tokens = None;
+                semantic_error = Some("request_failed");
+                emit_agent_action(
+                    &run_emitter,
+                    "语义审稿请求失败，保留可用初稿并标记未完成审稿。",
+                );
+            }
+        }
+        if cancellation.is_cancelled() {
+            return Ok(cancelled_generation_result());
+        }
+    }
+    let first = selected_semantic
+        .as_ref()
+        .map(|semantic| semantic.merge_into(&first_local))
+        .unwrap_or_else(|| first_local.clone());
+    let mut selected = first.clone();
     let mut revised = false;
-    let next;
-    let revision_attempted = auto_revise.unwrap_or(true) && needs_revision(&final_content, &first);
+    let revision_attempted = auto_revise.unwrap_or(true)
+        && (!semantic_enabled || selected_semantic.is_some())
+        && (needs_revision(&final_content, &first)
+            || selected_semantic
+                .as_ref()
+                .is_some_and(SemanticReview::should_revise));
     if revision_attempted {
         emit_agent_action(&run_emitter, "初稿质检发现可修正的问题，正在进行一次修订。");
         // Reuse the bounded, verified writing context. Replace only the last instruction.
-        *messages.last_mut().unwrap() = revision_prompt(&final_content, &first);
+        *messages.last_mut().unwrap() = selected_semantic
+            .as_ref()
+            .map(|semantic| SemanticReview::revision_prompt(&final_content, &first_local, semantic))
+            .unwrap_or_else(|| revision_prompt(&final_content, &first));
         final_body["messages"] = json!(messages);
         let result = tokio::select! {
             _ = cancellation.cancelled()=>return Ok(cancelled_generation_result()),
@@ -1466,10 +1611,79 @@ pub(super) async fn run_writing(
                 if let Some(usage) = &r.usage {
                     let _ = record_llm_token_usage(&project_path, usage);
                 }
-                next = review.inspect(&r.content);
-                if prefer_revision(&final_content, &first, &r.content, &next) {
+                let next_local = review.inspect(&r.content);
+                let mut next_semantic = None;
+                if semantic_enabled {
+                    emit_agent_action(
+                        &run_emitter,
+                        "正在独立复核修订稿，确认事件完成且未新增事实冲突。",
+                    );
+                    match request_semantic_review(
+                        app,
+                        &client,
+                        &api_url,
+                        &api_key,
+                        &model,
+                        0.1,
+                        max_tokens,
+                        capabilities,
+                        &debug,
+                        &run_emitter,
+                        &cancellation,
+                        &project_path,
+                        &pack,
+                        evidence.as_ref(),
+                        &r.content,
+                        &next_local,
+                    )
+                    .await
+                    {
+                        Ok((parsed, usage)) => {
+                            total_tokens =
+                                total_tokens.zip(usage).map(|(n, u)| n.saturating_add(u));
+                            revision_review_error = parsed.as_ref().err().copied();
+                            if let Ok(semantic) = parsed {
+                                next_semantic = Some(semantic);
+                            } else {
+                                emit_agent_action(
+                                    &run_emitter,
+                                    "修订稿语义审稿未通过证据与格式校验，保留初稿。",
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            total_tokens = None;
+                            revision_review_error = Some("request_failed");
+                            emit_agent_action(&run_emitter, "修订稿语义审稿请求失败，保留初稿。");
+                        }
+                    }
+                    if cancellation.is_cancelled() {
+                        return Ok(cancelled_generation_result());
+                    }
+                }
+                let accept = if semantic_enabled {
+                    complete(&r.content)
+                        && selected_semantic
+                            .as_ref()
+                            .zip(next_semantic.as_ref())
+                            .is_some_and(|(first_semantic, next_semantic)| {
+                                SemanticReview::prefer_revision_after_semantic(
+                                    &first_local,
+                                    first_semantic,
+                                    &next_local,
+                                    next_semantic,
+                                )
+                            })
+                } else {
+                    prefer_revision(&final_content, &first_local, &r.content, &next_local)
+                };
+                if accept {
                     final_content = r.content;
-                    selected = &next;
+                    selected = next_semantic
+                        .as_ref()
+                        .map(|semantic| semantic.merge_into(&next_local))
+                        .unwrap_or(next_local);
+                    selected_semantic = next_semantic;
                     revised = true;
                 }
                 emit_agent_action(
@@ -1509,7 +1723,15 @@ pub(super) async fn run_writing(
         "tool_names":history.names,"tool_results":history.results,"search_status":session.search,
         "automatic_search":history.automatic_search,"revision_attempted":revision_attempted,"revised":revised,
         "initial_quality":first.status,"quality":selected.status,"missing_beats":selected.metrics.required_beats_missing,
-        "state_conflicts":selected.metrics.character_state_conflicts,"thread_regressions":selected.metrics.plot_thread_regressions
+        "state_conflicts":selected.metrics.character_state_conflicts,"thread_regressions":selected.metrics.plot_thread_regressions,
+        "semantic_review_enabled":semantic_enabled,
+        "semantic_review_error":semantic_error, "revision_review_error":revision_review_error,
+        "semantic_issue_codes":selected_semantic.as_ref().map(SemanticReview::issue_codes),
+        "semantic_review_status":selected_semantic.as_ref().map(SemanticReview::status),
+        "semantic_review_score":selected_semantic.as_ref().map(SemanticReview::score),
+        "semantic_issue_count":selected_semantic.as_ref().map(|semantic| semantic.findings.len()+semantic.beats.iter().filter(|beat|!beat.covered).count()),
+        "semantic_beats_total":selected_semantic.as_ref().map(|semantic|semantic.beats.len()),
+        "semantic_beats_covered":selected_semantic.as_ref().map(|semantic|semantic.beats.iter().filter(|beat|beat.covered).count())
     }).as_object().unwrap().clone());
     run_guard.finish(json!({"status":"completed","metrics":metrics}));
     Ok(GenericResult {

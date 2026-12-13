@@ -872,7 +872,7 @@ fn is_required_beat_metadata_label(label: &str) -> bool {
 }
 
 /// 质检只检查剧情事件级必写点；章节功能、钩子、禁写项属于契约元数据，不作为缺失事件判断。
-fn normalize_required_beats_for_quality(items: &[String]) -> Vec<String> {
+pub(super) fn normalize_required_beats_for_quality(items: &[String]) -> Vec<String> {
     let mut beats = Vec::new();
     for item in items {
         for line in item.lines().map(str::trim).filter(|line| !line.is_empty()) {

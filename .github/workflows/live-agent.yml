@@ -5,7 +5,7 @@ on:
       suite:
         description: 'Synthetic chapter cases'
         type: choice
-        options: [signal, pledge, chart, all]
+        options: [signal, pledge, chart, all, arc20]
         default: signal
       strict:
         description: 'Fail if any expected marker is missing'
@@ -22,7 +22,7 @@ jobs:
   live:
     if: github.repository == 'lvyunqi/novel-ai-writer' && (github.event_name == 'workflow_dispatch' || (github.actor == github.repository_owner && contains(github.event.head_commit.message, '[live-eval]')))
     runs-on: ubuntu-22.04
-    timeout-minutes: 35
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,15 +42,21 @@ jobs:
           test -x "$binary"
           echo "AGENT_BINARY=$binary" >> "$GITHUB_ENV"
       - name: Generate synthetic chapters
+        timeout-minutes: 32
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_API_URL: ${{ secrets.LLM_API_URL }}
           LLM_MODEL: ${{ secrets.LLM_MODEL }}
-          NOVEL_LIVE_SUITE: ${{ inputs.suite || (contains(github.event.head_commit.message, '[all]') && 'all') || 'signal' }}
-          NOVEL_LIVE_STRICT: ${{ inputs.strict && '1' || '0' }}
+          NOVEL_LIVE_SUITE: ${{ inputs.suite || (contains(github.event.head_commit.message, '[arc20]') && 'arc20') || (contains(github.event.head_commit.message, '[all]') && 'all') || 'signal' }}
+          NOVEL_LIVE_STRICT: ${{ (inputs.strict || contains(github.event.head_commit.message, '[arc20]')) && '1' || '0' }}
           NOVEL_LIVE_REPORT: ${{ runner.temp }}/live-evaluation.json
         run: |
-          "$AGENT_BINARY" --ignored --exact commands::agent_evaluation::live::live_story_agent
+          if [[ "$NOVEL_LIVE_SUITE" == "arc20" ]]; then
+            test_name=commands::longitudinal_evaluation::live_twenty_chapter_continuity
+          else
+            test_name=commands::agent_evaluation::live::live_story_agent
+          fi
+          "$AGENT_BINARY" --ignored --exact "$test_name"
           test -s "$NOVEL_LIVE_REPORT"
       - name: Publish aggregate metrics only
         if: always()
