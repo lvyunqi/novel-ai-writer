@@ -292,6 +292,9 @@ fn search_novel_text_sync(
     let entities = normalized_hints(scope.map(|scope| &scope.entities));
     let events = normalized_hints(scope.map(|scope| &scope.events));
     let phrase_query = query.chars().nth(1).is_some();
+    // A Chinese request for foreign lettering may share no lexical terms
+    // with the inscription. Surface script matches as candidates only.
+    let latin_requested = scope.is_some() && requests_latin_text(&query);
     let mut scored = Vec::new();
     for chapter in &chapters {
         for (index, document) in chapter.documents.iter().enumerate() {
@@ -313,6 +316,10 @@ fn search_novel_text_sync(
             if let Some(similarity) = vectors::similarity(&embedding, &document.embedding) {
                 score += 4.0 * similarity;
                 channels.push("vector");
+            }
+            if latin_requested && has_latin_word(&document.excerpt) {
+                score += 3.0;
+                channels.push("latin_script");
             }
             if score == 0.0 {
                 continue;
@@ -387,6 +394,17 @@ fn search_novel_text_sync(
         }
     }
     Ok(results)
+}
+
+pub(super) fn requests_latin_text(text: &str) -> bool {
+    ["英文", "英语", "拉丁字母", "西文字母"]
+        .iter()
+        .any(|term| text.contains(term))
+}
+
+pub(super) fn has_latin_word(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphabetic())
+        .any(|word| word.len() >= 2)
 }
 
 fn normalized_hints(hints: Option<&Vec<String>>) -> Vec<String> {
@@ -634,6 +652,35 @@ mod tests {
         fs::remove_file(book.volume.join("002.md")).unwrap();
         assert_eq!(index.refresh(&book.root, None).unwrap().len(), 2);
         assert_eq!(index.chapters.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn explicit_latin_script_hint_finds_prior_inscriptions_only() {
+        use super::super::agent_context::ChapterContextRequest;
+        use super::super::story_scope::writing_scope;
+        let book = TestBook::new();
+        book.write("001.md", "An inscription reads Per Aspera.");
+        book.write("002.md", "下一站在石桥边。");
+        book.write("003.md", "Later inscription in Latin.");
+        let scope = writing_scope(
+            &book.path(),
+            &ChapterContextRequest {
+                volume_folder: Some("卷一".into()),
+                chapter_filename: Some("002.md".into()),
+                chapter_index: Some(2),
+                ..Default::default()
+            },
+        );
+        let hits = search_scoped(book.path(), "英文铭文".into(), None, scope.clone())
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["filename"], "001.md");
+        assert_eq!(hits[0]["channels"], serde_json::json!(["latin_script"]));
+        assert!(search_scoped(book.path(), "石雕".into(), None, scope)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

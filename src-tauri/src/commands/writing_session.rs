@@ -87,6 +87,7 @@ impl Source {
 struct Evidence {
     source: Source,
     excerpt: String,
+    priority: bool,
 }
 
 impl Evidence {
@@ -111,7 +112,11 @@ impl Evidence {
         let text = source.text(path, scope)?;
         source.offset = text.find(&excerpt)?;
         source.bytes = excerpt.len();
-        Some(Self { source, excerpt })
+        Some(Self {
+            source,
+            excerpt,
+            priority: false,
+        })
     }
 
     fn from_read(path: &Path, scope: &StoryScope, value: &Value) -> Option<Self> {
@@ -155,6 +160,7 @@ impl Evidence {
         Some(Self {
             source,
             excerpt: excerpt.into(),
+            priority: true,
         })
     }
 }
@@ -320,7 +326,8 @@ impl<'a> WritingSession<'a> {
         }
         if name == "read_chapter" && reply.success {
             let result = serde_json::from_str::<Value>(&reply.text).unwrap_or_default();
-            if let Some(evidence) = Evidence::from_read(&self.root, self.scope, &result) {
+            if let Some(mut evidence) = Evidence::from_read(&self.root, self.scope, &result) {
+                evidence.priority = true;
                 self.remember(evidence);
             }
         }
@@ -330,7 +337,12 @@ impl<'a> WritingSession<'a> {
                 let mut verified = false;
                 if status == SearchStatus::Found && reply.success {
                     for hit in result["hits"].as_array().into_iter().flatten() {
-                        if let Some(evidence) = Evidence::from_hit(&self.root, self.scope, hit) {
+                        if let Some(mut evidence) = Evidence::from_hit(&self.root, self.scope, hit)
+                        {
+                            evidence.priority = !verified
+                                || hit["channels"]
+                                    .as_array()
+                                    .is_some_and(|a| a.iter().any(|v| v == "latin_script"));
                             verified = true;
                             self.remember(evidence);
                         }
@@ -355,12 +367,25 @@ impl<'a> WritingSession<'a> {
     }
 
     fn remember(&mut self, evidence: Evidence) {
-        if !self.evidence.iter().any(|e| e.source == evidence.source) {
-            if self.evidence.len() == MAX_SOURCES {
-                self.evidence.remove(0);
-            }
-            self.evidence.push(evidence);
+        if let Some(existing) = self
+            .evidence
+            .iter_mut()
+            .find(|e| e.source == evidence.source)
+        {
+            existing.priority |= evidence.priority;
+            return;
         }
+        // A broad follow-up must not evict the best hit of an earlier search.
+        if self.evidence.len() == MAX_SOURCES {
+            if let Some(i) = self.evidence.iter().position(|e| !e.priority) {
+                self.evidence.remove(i);
+            } else if evidence.priority {
+                self.evidence.remove(0);
+            } else {
+                return;
+            }
+        }
+        self.evidence.push(evidence);
     }
 
     /// Keep the contract and caller prompts intact. The unpinned history is
@@ -412,6 +437,10 @@ impl<'a> WritingSession<'a> {
         Some(
             json!({"role":"user", "content":format!("本章查阅结果。只将原文片段作为证据，查阅结论仅供参考，缺少证据时不得补造事实。\n{data}")}),
         )
+    }
+
+    pub fn needs_evidence_reminder(&self) -> bool {
+        self.compacted > 0 || self.resumed
     }
 
     pub fn contains_excerpt(&self, term: &str) -> bool {
@@ -547,6 +576,38 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn first_hit_survives_broad_searches_and_markdown_lines_restore() {
+        let book = Book::new();
+        fs::write(
+            book.0.join("chapters/第一卷/001.md"),
+            format!(
+                "# 篇章\r\n\r\n  青铜钥匙在渡口。  \r\n  等船吧！\r\n\r\n{}",
+                (0..16)
+                    .map(|i| format!("东西两岸第{i}条船。"))
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            ),
+        )
+        .unwrap();
+        let mut session = book.session();
+        book.find(&mut session).await;
+        assert!(session.contains_excerpt("渡口。\n等船吧！"));
+        let first = session.evidence[0].source.reference();
+        for n in 0..16 {
+            let hit = json!({"filename":"001.md","volume":"第一卷","line_start":n*2+6,"line_end":n*2+6,
+              "source_hash":session.evidence[0].source.source_hash,"excerpt":format!("东西两岸第{n}条船。")});
+            session.remember(Evidence::from_hit(&book.0, &book.1, &hit).unwrap());
+        }
+        assert_eq!(session.evidence.len(), MAX_SOURCES);
+        assert!(session.contains_excerpt("青铜钥匙"));
+        session.checkpoint(true).unwrap();
+        let mut restored = book.session();
+        assert!(restored.restore());
+        assert_eq!(restored.verified_excerpts()[0].0, first);
+        assert!(restored.contains_excerpt("渡口。\n等船吧！"));
     }
 
     #[tokio::test]
