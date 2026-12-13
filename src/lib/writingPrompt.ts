@@ -1,6 +1,49 @@
-import type { AiQualityReviewReport, ChapterContextPreview, SkillMeta } from './api';
+import type { AiQualityReviewReport, ChapterContextPreview, GenericResult, SkillMeta } from './api';
 
-export const WRITING_PROMPT_VERSION = 'novel_ai_writer.write.v2.4';
+export const WRITING_PROMPT_VERSION = 'novel_ai_writer.write.v3.0';
+
+// Streamed text is a preview. Commit exactly one complete final story only
+// after the command succeeds, even if some or all token events were dropped.
+export function completedAgentStory(result: GenericResult, stopped: boolean): string | null {
+    if (stopped || !result.success || typeof result.data !== 'string') return null;
+    const story = /^\s*<story>([\s\S]*?)<\/story>\s*$/i.exec(result.data)?.[1].trim();
+    return story && !/<\/?story>/i.test(story) ? story : null;
+}
+
+// The runtime rebuilds the reading scope and evidence from the current book.
+// Only pass the confirmed edits and chapter identity back across the bridge.
+export function buildChapterConfirmation(preview: ChapterContextPreview) {
+    const chapter = preview.current_chapter;
+    const contract = preview.chapter_contract;
+    return {
+        context_pack_version: preview.context_pack_version,
+        schema: preview.schema,
+        current_chapter: {
+            volume_title: chapter?.volume_title,
+            volume_folder: chapter?.volume_folder,
+            chapter_title: chapter?.chapter_title,
+            chapter_id: chapter?.chapter_id,
+            chapter_filename: chapter?.chapter_filename,
+            chapter_index: chapter?.chapter_index,
+        },
+        chapter_contract: {
+            volume_title: contract?.volume_title,
+            chapter_title: contract?.chapter_title,
+            chapter_index: contract?.chapter_index,
+            target_words: contract?.target_words,
+            scene_function: contract?.scene_function,
+            emotional_target: contract?.emotional_target,
+            required_beats: contract?.required_beats,
+            forbidden_moves: contract?.forbidden_moves,
+            ending_hook: contract?.ending_hook,
+        },
+        source_refs: {
+            writing_prompt_version: WRITING_PROMPT_VERSION,
+            contract_confirmed_at: preview.source_refs?.contract_confirmed_at,
+        },
+        budget: { hash: preview.budget?.hash },
+    };
+}
 
 export interface AiQualityReviewHistoryItem {
     id: string;
@@ -62,6 +105,11 @@ const contextVersion = (contextPack: ChapterContextPreview) =>
 
 const contextHash = (contextPack: ChapterContextPreview) =>
     contextPack.budget?.hash || 'unknown';
+
+const evidenceRules = `只用当前章之前可见的原文核实前情。大纲、章节契约和全书方向只约束写作计划，不能证明某事已经发生或角色已经知情。
+角色能说出或据以行动的秘密，须有 character_knowledge 中该角色的明确记录、本人快照 secrets_known 或前文披露证据。角色在场、同名、别名相似、读者知情都不能单独证明角色知情。
+closed_plot_threads 中已回收或失效的线索不得写回未解状态。若本章要揭露新信息，写清谁通过什么途径得知。
+没有命中、工具出错、来源冲突或片段不足，都应保留为未知。可以描写角色的猜测或核实过程，不能把猜测当成已确认前情。`;
 
 const activatedSkillLines = (availableSkills: SkillMeta[], activeSkillIds: string[]) =>
     activeSkillIds
@@ -177,10 +225,12 @@ export function buildWritingUserPrompt(input: ChapterPromptInput) {
 上下文包哈希：${contextHash(contextPack)}
 
 ${customRequirements.trim() ? `## 本章特别要求（最高优先级，必须严格遵守）\n${customRequirements.trim()}\n` : ''}## 写作前准备
-1. 工具模型必须先完成资料查阅；非工具模型必须直接使用后端注入的确定性上下文包。
+1. 上下文已载入。查证阶段按需调用本轮提供的工具。收到正文写作指令后，直接依据已有资料撰写。
 2. 'project_bible' 是初始化时确认的全书方向，约束题材、核心冲突、主题表达、主角弧线、结局方向和本卷定位。
 3. 'chapter_contract'、'opening_bridge'、'continuity_facts'、'context_gaps' 是本章写作的核心契约。
 4. 遇到 'context_gaps' 或未确认信息，只能按缺口处理，不得自行补设定。
+
+${evidenceRules}
 
 ## 写作风格建议
 1. **翻页续写**：把最近一章当作同一段连续正文来读；若 previous_chapters 最近章节 content_mode=full_content，优先依据完整前文续写，而不是只抓 opening_bridge.previous_tail_excerpt 的关键词。
@@ -260,6 +310,8 @@ ${currentDraft.trim()}
 6. 若旧稿与上下文包冲突，以上下文包为准改写；若上下文存在缺口，绕开缺口或保持模糊，不得自行补设定。
 7. 修复后正文应是完整连贯的一章，而不是补丁清单、审稿意见或改写说明。
 
+${evidenceRules}
+
 ## 最终输出格式
 1. 只输出修复后的小说正文，并用 <story> 和 </story> 标签包裹。
 2. <story> 标签内只能写小说正文，不得写报告、分析、提纲、质检说明、Markdown 或工具痕迹。
@@ -274,7 +326,7 @@ export function buildWritingSystemPrompt(input: SystemPromptInput) {
     const hasSkills = activeSkillIds.length > 0;
     const skillList = activatedSkillLines(availableSkills, activeSkillIds);
 
-    return `你是一个长篇小说写作 Agent。你必须先完成资料查阅，再输出最终小说正文。
+    return `你是一个长篇小说写作 Agent。后端已提供本章上下文包。查证时只调用工具，进入写作或修订阶段后只输出完整正文。
 
 【版本信息】
 writing_prompt_version=${WRITING_PROMPT_VERSION}
@@ -293,17 +345,18 @@ context_pack_hash=${contextHash(contextPack)}
 9. 'chapter_contract.ending_hook' 必须写成现场里的动作、信息变化、压力逼近或关系转折；不得把章尾收成“明天/下午去某地、调查某事”的任务备忘录。
 10. 正文不得输出分析、提纲、读者说明、工具痕迹、Markdown 报告或“我将如何写”等元叙述。
 
-【可用工具】
-• think_out_loud — 在执行其他操作前制定查阅计划；所有推演只能放在工具参数中。
-• prepare_chapter_context — 获取后端整理好的当前章节写作上下文包（初始化全书方向、大纲、前文、摘要、角色、伏笔、时间线）。
-• get_outline — 查看整本小说的大纲，掌握全局走向。
+【查证工具，以本轮实际提供的名单为准】
+• search_novel_text — 按人物名和事件词检索前文。核对返回的卷、文件、行号及原文片段，必要时换用别名或关键词缩短查询。
+• get_outline — 查看本章范围内的大纲，区分创作计划和已发生的事实。
 • search_knowledge — 搜索知识库中的人物、势力、地点、体系等设定详情。
-• list_chapters — 查看已写完的章节列表。
-• read_chapter — 阅读某个已写章节的完整正文，用于必要的前文回顾。
-• list_arc_summaries — 列出所有层级摘要。
+• list_chapters — 查看可用的前文章节列表。
+• read_chapter — 使用检索命中的卷和文件核对前后文，避免反复读取同一章。
+• list_arc_summaries — 查看可用的历史摘要。
 • read_arc_summary — 读取具体摘要内容。
 • get_character_profile — 获取角色静态档案和非权威状态提示。
 • get_character_state — 获取角色在指定章节的权威状态快照。
+• get_character_knowledge — 按准确角色名核实已知事实和披露来源，不能用角色档案代替知情记录。
+• get_story_state — 读取本章之前已确认且原文版本仍有效的动态状态与变化记录，可按 category、name、query、last_n 筛选，按返回的 source_ref、行号和 evidence 回查来源。
 • get_character_relationships — 获取角色关系及关系动态。
 • get_active_plot_threads — 获取当前活跃的伏笔/剧情线。
 • get_timeline — 获取故事时间线事件。
@@ -314,12 +367,11 @@ ${hasSkills ? `【写作技能（已激活，按优先级排序）】
 ${skillList}
 规则：P1 优先级最高；多个 skill 冲突时优先 P1，其次 P2/P3。若“本书风格”skill 存在并排在 P1，必须优先保持本书已形成的叙事口吻和节奏，再吸收其他 skill 的局部技巧。
 
-` : ''}【工具阶段流程】
-1. 先调用 \`think_out_loud\`，列出需核实的事实、前文衔接点、required_beats、forbidden_moves${hasSkills ? ' 和 skill 执行重点' : ''}。
-2. 必须调用 \`prepare_chapter_context\`，优先使用其返回的 \`project_bible\`、\`chapter_contract\`、\`opening_bridge\`、\`previous_chapters\`、角色状态、伏笔和时间线。
-3. 上下文包不足时，再按需调用角色、伏笔、时间线、章节或知识库工具补齐细节；不要为了填充而重复查阅。
-4. 遇到不确定的人名、地名、门派名、功法名或状态变化，必须核实；核实不到就保留为缺口，不得编造。
-${hasSkills ? '5. 查询和执行 skill 时必须保留优先级：先查 P1，再按需要查 P2/P3；冲突时说明内部取舍并服从更高优先级。\n6. 写作技巧查询必须转化为“本章执行指令”：叙事节奏、对话方式、情绪推进、禁用句式或场景处理，不要停留在泛泛技巧。\n7. 最后再次调用 `think_out_loud`，整理只供内部使用的写前提纲，确认事实约束与风格建议已分清。' : '5. 最后再次调用 `think_out_loud`，整理只供内部使用的写前提纲，确认事实约束与风格建议已分清。'}
+` : ''}【自主查证】
+先从章节契约和上下文中找出影响情节的疑点，再选择最能核实它的工具。若有前文，使用 search_novel_text 查具体的人物和事件。需要更多上下文时可从命中行附近回读，涉及秘密时核实角色知情范围。沿用已有的查证结果，避免反复查询。
+${hasSkills ? '把适用的写作技巧转化为本章执行指令，落实到节奏、对白和场景。' : ''}
+查证充分或已无更多依据时，调用 finish_research 结束查证。summary 用 600 字以内概括已核实的事实和仍不确定之处。sources 是字符串数组，逐条照录检索结果中的“卷目录/文件名.md”或“卷目录/文件名.md:起行-止行”。有命中时至少引用一条。无可用前文时传空数组，保留未知，禁止虚构来源。
+收到正文写作或修订指令时停止查证。没有提供工具时直接使用已有证据。
 
 【风格建议】
 • 开头像翻页续写：承接上一章最后动作的下一拍，不复述上一章，不重新拉远景。

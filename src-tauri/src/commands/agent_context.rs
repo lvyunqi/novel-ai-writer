@@ -3,18 +3,17 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::path::Path;
 
-use super::chapter::{list_chapters, read_chapter, ChapterEntry};
-use super::character_state::get_latest_character_state;
+use super::chapter::{chapter_entries, read_chapter, ChapterEntry};
 use super::common::GenericResult;
-use super::knowledge::{read_all_knowledge_entries, KnowledgeEntryData};
+use super::knowledge::KnowledgeEntryData;
 use super::outline::{OutlineData, OutlineNodeData};
 use super::skill::{
     get_writing_style_guide_internal, query_writing_skill_internal,
     top_writing_skill_entries_internal, SkillKBEntry,
 };
-use super::summaries::{
-    read_summary_store, refresh_summary_store_freshness, write_summary_store, TieredSummary,
-};
+use super::story_memory::{is_active_thread, StoryMemory};
+use super::story_scope::{scope_from_chapters, StoryScope};
+use super::summaries::TieredSummary;
 
 /// 写作上下文包请求。字段来自前端章节定位，也可以由模型工具调用时显式传入。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -89,78 +88,6 @@ impl ChapterContextRequest {
             active_skill_ids: Vec::new(),
         }
     }
-
-    /// 用后端已知的当前章节信息补齐模型工具参数，避免模型漏填导致上下文包失效。
-    pub fn merge_defaults(mut self, defaults: &ChapterContextRequest) -> Self {
-        if self.volume_title.as_deref().unwrap_or("").trim().is_empty() {
-            self.volume_title = defaults.volume_title.clone();
-        }
-        if self
-            .volume_folder
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .is_empty()
-        {
-            self.volume_folder = defaults.volume_folder.clone();
-        }
-        if self
-            .chapter_title
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .is_empty()
-        {
-            self.chapter_title = defaults.chapter_title.clone();
-        }
-        if self.chapter_id.as_deref().unwrap_or("").trim().is_empty() {
-            self.chapter_id = defaults.chapter_id.clone();
-        }
-        if self
-            .chapter_filename
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .is_empty()
-        {
-            self.chapter_filename = defaults.chapter_filename.clone();
-        }
-        if self.chapter_index.is_none() {
-            self.chapter_index = defaults.chapter_index;
-        }
-        if self.involved_characters.is_empty() {
-            self.involved_characters = defaults.involved_characters.clone();
-        }
-        if self.max_previous_chapters == 0 {
-            self.max_previous_chapters = defaults.max_previous_chapters.max(1);
-        }
-        self.long_context = self.long_context || defaults.long_context;
-        if self.max_output_tokens.is_none() {
-            self.max_output_tokens = defaults.max_output_tokens;
-        }
-        if self.active_skill_ids.is_empty() {
-            self.active_skill_ids = defaults.active_skill_ids.clone();
-        }
-        self
-    }
-
-    /// 转成工具调用参数 JSON，供后端降级模式或强制工具阶段复用。
-    pub fn to_tool_args(&self) -> serde_json::Value {
-        json!({
-            "volume_title": self.volume_title.clone().unwrap_or_default(),
-            "volume_folder": self.volume_folder.clone().unwrap_or_default(),
-            "chapter_title": self.chapter_title.clone().unwrap_or_default(),
-            "chapter_id": self.chapter_id.clone().unwrap_or_default(),
-            "chapter_filename": self.chapter_filename.clone().unwrap_or_default(),
-            "chapter_index": self.chapter_index.unwrap_or(0),
-            "involved_characters": self.involved_characters,
-            "max_previous_chapters": self.max_previous_chapters.max(1),
-            "include_summaries": self.include_summaries,
-            "long_context": self.long_context,
-            "max_output_tokens": self.max_output_tokens,
-            "active_skill_ids": self.active_skill_ids,
-        })
-    }
 }
 
 fn read_optional_string(args: &serde_json::Value, key: &str) -> Option<String> {
@@ -208,7 +135,7 @@ fn summary_status_rank(summary: &TieredSummary) -> i32 {
     }
 }
 
-fn summary_is_context_usable(summary: &TieredSummary) -> bool {
+pub(super) fn summary_is_context_usable(summary: &TieredSummary) -> bool {
     matches!(summary.status.as_str(), "fresh" | "unknown" | "")
 }
 
@@ -344,7 +271,7 @@ fn recent_text_blocks(text: &str, max_blocks: usize, max_chars_each: usize) -> V
     blocks
 }
 
-fn load_outline_data(project_path: &str) -> Option<OutlineData> {
+pub(super) fn load_outline_data(project_path: &str) -> Option<OutlineData> {
     let path = Path::new(project_path).join("outline.yaml");
     let content = std::fs::read_to_string(path).ok()?;
     serde_yaml::from_str::<OutlineData>(&content).ok()
@@ -545,10 +472,11 @@ fn context_budget_plan(long_context: bool, max_output_tokens: Option<u32>) -> Co
         .saturating_sub(safety_reserve_tokens)
         .max(8_000);
     let input_budget_chars = input_budget_tokens.saturating_mul(3) / 2;
-    let previous_ratio_num = if long_context { 72 } else { 58 };
+    // The compatibility copy is never sent to the model. Leave space for
+    // facts, summaries and follow-up tool calls outside the history budget.
+    let previous_ratio_num = if long_context { 58 } else { 50 };
     let previous_content_budget_chars = input_budget_chars.saturating_mul(previous_ratio_num) / 100;
-    let summary_budget_chars =
-        input_budget_chars.saturating_mul(if long_context { 18 } else { 14 }) / 100;
+    let summary_budget_chars = input_budget_chars.saturating_mul(8) / 100;
     let summary_item_chars = if long_context { 12_000 } else { 4_000 };
     let summary_limit = if long_context { 80 } else { 16 };
 
@@ -581,7 +509,7 @@ fn context_pack_metrics(context: &serde_json::Value) -> (usize, usize, String) {
     (estimated_chars, estimated_tokens, context_hash)
 }
 
-fn normalize_match_text(value: &str) -> String {
+pub(super) fn normalize_match_text(value: &str) -> String {
     sanitize_fs_name(value)
         .trim_end_matches(".md")
         .trim()
@@ -604,23 +532,30 @@ fn volume_label_matches(volume_title: &str, volume_folder: &str, candidate: &str
         || normalized_candidate == normalized_title
         || normalized_candidate == normalized_folder
         || (!volume_title.is_empty()
-            && (candidate.contains(volume_title) || volume_title.contains(candidate)))
-        || (!volume_folder.is_empty()
-            && (candidate.contains(volume_folder) || volume_folder.contains(candidate)))
+            && candidate
+                .strip_prefix(volume_title)
+                .is_some_and(|suffix| suffix.starts_with([' ', '_', '：', ':'])))
 }
 
-fn find_volume<'a>(
+pub(super) fn find_volume<'a>(
     outline: &'a OutlineData,
     volume_title: &str,
     volume_folder: &str,
 ) -> Option<&'a OutlineNodeData> {
-    outline
+    let mut matches = outline
         .volumes
         .iter()
-        .find(|volume| volume_label_matches(volume_title, volume_folder, &volume.title))
+        .filter(|volume| volume_label_matches(volume_title, volume_folder, &volume.title));
+    let first = matches.next()?;
+    if matches.next().is_none() {
+        return Some(first);
+    }
+    outline.volumes.iter().find(|volume| {
+        volume.title == volume_title || sanitize_fs_name(&volume.title) == volume_folder
+    })
 }
 
-fn find_outline_chapter<'a>(
+pub(super) fn find_outline_chapter<'a>(
     volume: &'a OutlineNodeData,
     chapter_title: &str,
     chapter_id: Option<&str>,
@@ -655,12 +590,7 @@ fn find_outline_chapter<'a>(
         .children
         .iter()
         .enumerate()
-        .find(|(_, chapter)| {
-            chapter.title == chapter_title
-                || (!chapter_title.is_empty()
-                    && (chapter.title.contains(chapter_title)
-                        || chapter_title.contains(&chapter.title)))
-        })
+        .find(|(_, chapter)| !chapter_title.is_empty() && chapter.title == chapter_title)
         .map(|(idx, chapter)| (idx, chapter, "title"))
         .or_else(|| {
             chapter_index
@@ -685,7 +615,7 @@ fn build_chapter_contract(
     let mut required_beats = Vec::new();
     let mut scene_function = String::new();
     let mut emotional_target = "根据本章细纲自然推进人物情绪，不额外编造设定".to_string();
-    let mut ending_hook = String::new();
+    let ending_hook = "在合适的情节点自然收束，并保留下一章可承接的动作、问题或情绪余波。";
     let mut outline_status = serde_json::Value::Null;
 
     if let Some(outline) = outline {
@@ -710,9 +640,6 @@ fn build_chapter_contract(
                 if !custom_lines.is_empty() {
                     required_beats.extend(extract_custom_required_beats(&custom_lines));
                     emotional_target = custom_lines.join("；");
-                }
-                if let Some(next) = volume.children.get(idx + 1) {
-                    ending_hook = format!("自然推向下一章《{}》：{}", next.title, next.summary);
                 }
                 outline_status = json!({
                     "matched": true,
@@ -762,11 +689,6 @@ fn build_chapter_contract(
     if scene_function.trim().is_empty() {
         scene_function = "承接前文，完成当前章节的剧情推进。".to_string();
     }
-    if ending_hook.trim().is_empty() {
-        ending_hook =
-            "在合适的情节点自然收束，并保留下一章可承接的动作、问题或情绪余波。".to_string();
-    }
-
     json!({
         "volume_title": request.volume_title,
         "chapter_title": request.chapter_title,
@@ -793,12 +715,14 @@ fn nearby_outline_chapters(
     if volume.children.is_empty() {
         return Vec::new();
     }
-    let center = chapter_index
+    let Some(center) = chapter_index
         .and_then(|idx| idx.checked_sub(1))
         .filter(|idx| *idx < volume.children.len())
-        .unwrap_or(0);
+    else {
+        return Vec::new();
+    };
     let start = center.saturating_sub(radius);
-    let end = (center + radius + 1).min(volume.children.len());
+    let end = (center + 1).min(volume.children.len());
     volume.children[start..end]
         .iter()
         .enumerate()
@@ -1017,6 +941,8 @@ fn build_style_directives(
     app: Option<&tauri::AppHandle>,
     active_skill_ids: &[String],
     chapter_contract: &serde_json::Value,
+    project_path: &str,
+    scope: &StoryScope,
 ) -> serde_json::Value {
     let mut executable_rules = vec![
         "句子、节奏和视角必须服务于本章契约。".to_string(),
@@ -1074,9 +1000,14 @@ fn build_style_directives(
             ("transition_technique", 1),
             ("foreshadowing", 1),
         ] {
-            if let Ok(entries) =
-                top_writing_skill_entries_internal(app, active_skill_ids, Some(category), limit)
-            {
+            if let Ok(entries) = top_writing_skill_entries_internal(
+                app,
+                active_skill_ids,
+                Some(category),
+                limit,
+                project_path,
+                scope,
+            ) {
                 for entry in entries {
                     push_skill_entry_directive(
                         &entry,
@@ -1105,7 +1036,9 @@ fn build_style_directives(
             scene_function, emotional_target
         );
 
-        if let Ok(entries) = query_writing_skill_internal(app, active_skill_ids, &query, None) {
+        if let Ok(entries) =
+            query_writing_skill_internal(app, active_skill_ids, &query, None, project_path, scope)
+        {
             for entry in entries.into_iter().take(5) {
                 push_skill_entry_directive(
                     &entry,
@@ -1615,7 +1548,7 @@ fn compact_outline_focus(
         let nearby = current_idx
             .map(|idx| {
                 let start = idx.saturating_sub(2);
-                let end = (idx + 3).min(volume.children.len());
+                let end = (idx + 1).min(volume.children.len());
                 volume.children[start..end]
                     .iter()
                     .map(|chapter| {
@@ -1644,8 +1577,6 @@ fn compact_outline_focus(
             "book_title": outline.title,
             "volume": {
                 "title": volume.title,
-                "summary": volume.summary,
-                "key_events": volume.key_events,
             },
             "nearby_chapters": nearby,
             "selection": {
@@ -1658,19 +1589,7 @@ fn compact_outline_focus(
     } else {
         json!({
             "book_title": outline.title,
-            "volumes": outline.volumes.iter().map(|volume| {
-                json!({
-                    "title": volume.title,
-                    "summary": volume.summary,
-                    "chapters": volume.children.iter().take(6).map(|chapter| {
-                        json!({
-                            "title": chapter.title,
-                            "summary": chapter.summary,
-                            "status": chapter.status,
-                        })
-                    }).collect::<Vec<_>>()
-                })
-            }).collect::<Vec<_>>(),
+            "selection": {"matched": false, "must_not_invent": true},
         })
     }
 }
@@ -1733,95 +1652,6 @@ fn previous_chapter_budget_priority(reason: &str) -> u8 {
     }
 }
 
-fn chapter_matches_context_request(
-    chapter: &ChapterEntry,
-    request: &ChapterContextRequest,
-    volume_title: &str,
-    volume_folder: &str,
-    chapter_title: &str,
-) -> bool {
-    let requested_filename = request.chapter_filename.as_deref().unwrap_or("");
-    let requested_id = request.chapter_id.as_deref().unwrap_or("");
-    let volume_matches = volume_label_matches(volume_title, volume_folder, &chapter.volume);
-    let requested_id_matches_current_volume = !requested_id.is_empty()
-        && volume_matches
-        && (normalize_match_text(&chapter.filename) == normalize_match_text(requested_id)
-            || normalize_match_text(&chapter.title) == normalize_match_text(requested_id));
-
-    requested_id_matches_current_volume
-        || (volume_matches
-            && !requested_filename.is_empty()
-            && normalize_match_text(&chapter.filename) == normalize_match_text(requested_filename))
-        || (volume_matches
-            && (chapter.title == chapter_title
-                || chapter.filename.trim_end_matches(".md") == chapter_title
-                || (!chapter_title.is_empty() && chapter_title.contains(&chapter.title))))
-}
-
-/// 在全书章节序列中定位当前章的插入位置，确保卷首也能承接上一卷末尾。
-fn infer_current_chapter_global_position(
-    chapters: &[ChapterEntry],
-    request: &ChapterContextRequest,
-    outline: Option<&OutlineData>,
-    volume_title: &str,
-    volume_folder: &str,
-    chapter_title: &str,
-) -> usize {
-    if let Some(pos) = chapters.iter().position(|chapter| {
-        chapter_matches_context_request(
-            chapter,
-            request,
-            volume_title,
-            volume_folder,
-            chapter_title,
-        )
-    }) {
-        return pos;
-    }
-
-    let same_volume_indices = chapters
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, chapter)| {
-            volume_label_matches(volume_title, volume_folder, &chapter.volume).then_some(idx)
-        })
-        .collect::<Vec<_>>();
-
-    if let Some(local_index) = request.chapter_index.and_then(|idx| idx.checked_sub(1)) {
-        if let Some(global_index) = same_volume_indices.get(local_index) {
-            return *global_index;
-        }
-        if let Some(last_same_volume) = same_volume_indices.last() {
-            return last_same_volume + 1;
-        }
-        if let Some(insert_position) =
-            infer_outline_volume_insert_position(chapters, outline, volume_title, volume_folder)
-        {
-            return insert_position;
-        }
-    }
-
-    same_volume_indices
-        .last()
-        .map(|idx| idx + 1)
-        .or_else(|| {
-            infer_outline_volume_insert_position(chapters, outline, volume_title, volume_folder)
-        })
-        .unwrap_or(chapters.len())
-        .min(chapters.len())
-}
-
-fn outline_volume_index(
-    outline: &OutlineData,
-    volume_title: &str,
-    volume_folder: &str,
-) -> Option<usize> {
-    outline
-        .volumes
-        .iter()
-        .position(|volume| volume_label_matches(volume_title, volume_folder, &volume.title))
-}
-
 fn outline_chapter_index(volume: &OutlineNodeData, chapter: &ChapterEntry) -> Option<usize> {
     let filename = normalize_match_text(&chapter.filename);
     let title = normalize_match_text(&chapter.title);
@@ -1832,25 +1662,27 @@ fn outline_chapter_index(volume: &OutlineNodeData, chapter: &ChapterEntry) -> Op
     })
 }
 
-fn outline_context_order(outline: &OutlineData, chapter: &ChapterEntry) -> Option<(usize, usize)> {
-    let volume_index = outline.volumes.iter().position(|volume| {
-        volume_label_matches(
-            &volume.title,
-            &sanitize_fs_name(&volume.title),
-            &chapter.volume,
-        )
-    })?;
+pub(super) fn outline_context_order(
+    outline: &OutlineData,
+    chapter: &ChapterEntry,
+) -> Option<(usize, usize)> {
+    let volume_index = outline
+        .volumes
+        .iter()
+        .position(|volume| sanitize_fs_name(&volume.title) == chapter.volume)?;
     let chapter_index =
         outline_chapter_index(&outline.volumes[volume_index], chapter).unwrap_or(usize::MAX);
     Some((volume_index, chapter_index))
 }
 
 /// 写作上下文必须按大纲中的全书顺序读取章节；找不到大纲映射时才保留文件系统兜底顺序。
-fn order_chapters_for_context(
+pub(super) fn order_chapters_for_context(
     chapters: Vec<ChapterEntry>,
     outline: Option<&OutlineData>,
 ) -> Vec<ChapterEntry> {
     let Some(outline) = outline else {
+        let mut chapters = chapters;
+        chapters.sort_by_cached_key(|chapter| super::story_scope::legacy_order(chapter));
         return chapters;
     };
     let mut indexed = chapters.into_iter().enumerate().collect::<Vec<_>>();
@@ -1869,30 +1701,6 @@ fn order_chapters_for_context(
         .collect::<Vec<_>>()
 }
 
-fn infer_outline_volume_insert_position(
-    chapters: &[ChapterEntry],
-    outline: Option<&OutlineData>,
-    volume_title: &str,
-    volume_folder: &str,
-) -> Option<usize> {
-    let outline = outline?;
-    let current_volume_index = outline_volume_index(outline, volume_title, volume_folder)?;
-    chapters
-        .iter()
-        .enumerate()
-        .find_map(|(idx, chapter)| {
-            let chapter_volume_index = outline.volumes.iter().position(|volume| {
-                volume_label_matches(
-                    &volume.title,
-                    &sanitize_fs_name(&volume.title),
-                    &chapter.volume,
-                )
-            })?;
-            (chapter_volume_index > current_volume_index).then_some(idx)
-        })
-        .or(Some(chapters.len()))
-}
-
 fn volume_chapter_index(chapters: &[ChapterEntry], global_index: usize) -> usize {
     let Some(chapter) = chapters.get(global_index) else {
         return global_index + 1;
@@ -1905,10 +1713,39 @@ fn volume_chapter_index(chapters: &[ChapterEntry], global_index: usize) -> usize
 }
 
 /// 构建旧版上下文包，供 v2 包装层复用并保持旧字段兼容。
+/// A run and all its tools share the editor's chapter selection, even when
+/// model-provided arguments try to select a different chapter.
+pub(super) struct WritingContext {
+    pub scope: StoryScope,
+    pub memory: StoryMemory,
+    pub summaries: Vec<TieredSummary>,
+    outline: Option<OutlineData>,
+}
+
+impl WritingContext {
+    pub fn load(project_path: &str, request: &ChapterContextRequest) -> Self {
+        let outline = load_outline_data(project_path);
+        let scope = scope_from_chapters(chapter_entries(project_path), request, outline.as_ref());
+        let memory = StoryMemory::load(project_path, &scope);
+        let summaries = if request.include_summaries {
+            scope.summaries(project_path)
+        } else {
+            Vec::new()
+        };
+        Self {
+            scope,
+            memory,
+            summaries,
+            outline,
+        }
+    }
+}
+
 async fn build_legacy_chapter_context_pack(
     project_path: &str,
-    request: ChapterContextRequest,
-) -> String {
+    request: &ChapterContextRequest,
+    run: &WritingContext,
+) -> serde_json::Value {
     let volume_title = request.volume_title.as_deref().unwrap_or("");
     let volume_folder = request
         .volume_folder
@@ -1916,7 +1753,6 @@ async fn build_legacy_chapter_context_pack(
         .filter(|value| !value.trim().is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| sanitize_fs_name(volume_title));
-    let chapter_title = request.chapter_title.as_deref().unwrap_or("");
     let budget_plan = context_budget_plan(request.long_context, request.max_output_tokens);
     let max_previous = if request.long_context {
         request.max_previous_chapters.clamp(1, 80)
@@ -1933,8 +1769,8 @@ async fn build_legacy_chapter_context_pack(
     let plot_thread_limit = if request.long_context { 40 } else { 12 };
     let timeline_limit = if request.long_context { 10 } else { 3 };
 
-    let outline_data = load_outline_data(project_path);
-    let outline_focus = outline_data
+    let outline_focus = run
+        .outline
         .as_ref()
         .map(|outline| {
             compact_outline_focus(
@@ -1949,18 +1785,9 @@ async fn build_legacy_chapter_context_pack(
         })
         .unwrap_or_else(|| json!({"warning": "未找到或无法解析 outline.yaml"}));
 
-    let chapters = list_chapters(project_path.to_string())
-        .await
-        .unwrap_or_default();
-    let chapters = order_chapters_for_context(chapters, outline_data.as_ref());
-    let current_pos = infer_current_chapter_global_position(
-        &chapters,
-        &request,
-        outline_data.as_ref(),
-        volume_title,
-        &volume_folder,
-        chapter_title,
-    );
+    let scope = &run.scope;
+    let chapters = &scope.chapters;
+    let current_pos = chapters.len();
 
     let previous_selection = select_previous_chapters(
         chapters.len(),
@@ -1974,7 +1801,7 @@ async fn build_legacy_chapter_context_pack(
         let Some(chapter) = chapters.get(idx) else {
             continue;
         };
-        let volume_chapter_index = volume_chapter_index(&chapters, idx);
+        let volume_chapter_index = volume_chapter_index(chapters, idx);
         let content = read_chapter(
             project_path.to_string(),
             chapter.volume.clone(),
@@ -2057,17 +1884,12 @@ async fn build_legacy_chapter_context_pack(
     }
 
     let summaries = if request.include_summaries {
-        let mut store = read_summary_store(project_path);
-        if refresh_summary_store_freshness(project_path, &mut store) {
-            let _ = write_summary_store(project_path, &store);
-        }
-        let mut matched = store
+        let mut matched = run
             .summaries
-            .into_iter()
+            .iter()
             .filter(|summary| {
-                summary_is_context_usable(summary)
-                    && (request.long_context
-                        || summary_matches_context_volume(summary, volume_title, &volume_folder))
+                request.long_context
+                    || summary_matches_context_volume(summary, volume_title, &volume_folder)
             })
             .collect::<Vec<_>>();
         matched.sort_by(|a, b| {
@@ -2108,10 +1930,8 @@ async fn build_legacy_chapter_context_pack(
             let item_chars = serde_json::to_string(&item)
                 .map(|raw| raw.chars().count())
                 .unwrap_or(included_content_chars);
-            if !selected_summaries.is_empty()
-                && used_summary_chars.saturating_add(item_chars) > budget_plan.summary_budget_chars
-            {
-                break;
+            if used_summary_chars.saturating_add(item_chars) > budget_plan.summary_budget_chars {
+                continue;
             }
             used_summary_chars = used_summary_chars.saturating_add(item_chars);
             selected_summaries.push(item);
@@ -2121,34 +1941,23 @@ async fn build_legacy_chapter_context_pack(
         Vec::new()
     };
 
-    let mut character_names: HashSet<String> = request
-        .involved_characters
-        .iter()
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())
-        .collect();
-
-    if let Some(outline) = load_outline_data(project_path) {
-        for volume in outline.volumes {
-            for chapter in volume.children {
-                if chapter.title == chapter_title || chapter_title.contains(&chapter.title) {
-                    for name in chapter.characters_involved {
-                        if !name.trim().is_empty() {
-                            character_names.insert(name);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let all_entries = read_all_knowledge_entries(project_path);
-    let knowledge_conflicts = build_knowledge_conflict_reports(&all_entries, 20);
+    let memory = &run.memory;
+    let all_entries = &memory.entries;
+    let knowledge_conflicts = build_knowledge_conflict_reports(all_entries, 20);
+    let mut character_names = HashSet::new();
+    let mut known_facts = serde_json::Map::new();
     let mut characters = Vec::new();
-    for name in character_names.iter().take(character_limit) {
+    for name in scope
+        .entities
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .filter(|name| character_names.insert(name.to_string()))
+        .take(character_limit)
+    {
         let profile = all_entries
             .iter()
-            .find(|entry| entry.category == "character" && entry.name == *name)
+            .find(|entry| entry.category == "character" && entry.name == name)
             .filter(|entry| entry.status == "confirmed")
             .map(|entry| {
                 json!({
@@ -2163,10 +1972,12 @@ async fn build_legacy_chapter_context_pack(
             })
             .unwrap_or_else(|| json!({"name": name, "warning": "知识库中未找到精确角色档案"}));
 
-        let latest_state = get_latest_character_state(project_path.to_string(), name.clone())
-            .await
-            .ok()
-            .flatten();
+        let latest_state = memory.latest_state(name);
+        let facts = memory.character_knowledge(name);
+        known_facts.insert(
+            name.to_owned(),
+            json!(facts.into_iter().take(30).collect::<Vec<_>>()),
+        );
 
         characters.push(json!({
             "profile": profile,
@@ -2175,20 +1986,28 @@ async fn build_legacy_chapter_context_pack(
     }
 
     let relationships =
-        build_relationship_context(&all_entries, &character_names, relationship_limit);
+        build_relationship_context(all_entries, &character_names, relationship_limit);
 
+    let closed_plot_threads = all_entries
+        .iter()
+        .filter(|entry| {
+            entry.status == "confirmed"
+                && entry.category == "plot_thread"
+                && !is_active_thread(entry)
+        })
+        .take(plot_thread_limit)
+        .map(|entry| {
+            json!({
+                "name": entry.name,
+                "attributes": {"status": entry.attributes.get("status")},
+                "description": truncate_middle(&entry.description, plot_thread_chars),
+                "source_refs": entry.source_refs,
+            })
+        })
+        .collect::<Vec<_>>();
     let active_plot_threads = all_entries
         .iter()
-        .filter(|entry| entry.category == "plot_thread")
-        .filter(|entry| entry.status == "confirmed")
-        .filter(|entry| {
-            entry
-                .attributes
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("active")
-                != "abandoned"
-        })
+        .filter(|entry| is_active_thread(entry))
         .take(plot_thread_limit)
         .map(|entry| {
             json!({
@@ -2252,6 +2071,15 @@ async fn build_legacy_chapter_context_pack(
         "characters": characters,
         "relationships": relationships,
         "active_plot_threads": active_plot_threads,
+        "closed_plot_threads": closed_plot_threads,
+        "character_knowledge": known_facts,
+        "reading_scope": {
+            "previous_chapter_count": chapters.len(),
+            "latest": chapters.last(),
+            "stale_sources": chapters.iter()
+                .map(|c| format!("{}/{}", c.volume, c.filename))
+                .filter(|reference| memory.is_stale(reference)).collect::<Vec<_>>(),
+        },
         "timelines": timelines,
         "knowledge_conflicts": knowledge_conflicts,
         "budget_plan": {
@@ -2271,100 +2099,112 @@ async fn build_legacy_chapter_context_pack(
         "usage_instruction": "写作前请优先依据 previous_chapters：content_mode=full_content 表示 tail_excerpt 字段内是完整前文章节，content_mode=tail_excerpt 表示只保留尾段。开头承接必须把最近章节当作连续正文来读；opening_bridge 是接缝规则和防复述约束，不是要求复刻上一章尾段关键词。arc_continuity 来自新结构化弧摘要，用于承接剧情进展、人物状态、未闭合伏笔、时间地点、风格语气和后续约束。角色外貌、说话风格、关系和伏笔必须以本上下文包为准。若缺少信息，再调用更细粒度工具补查。",
     });
 
-    serde_json::to_string_pretty(&context).unwrap_or_else(|_| "{}".to_string())
+    context
 }
 
 /// 构建 ContextPackV2：在旧字段基础上增加章节契约、前文承接、缺口、来源和预算信息。
+#[cfg(test)]
 pub async fn build_chapter_context_pack(
     project_path: &str,
     request: ChapterContextRequest,
 ) -> serde_json::Value {
-    let budget_plan = context_budget_plan(request.long_context, request.max_output_tokens);
-    let legacy_text = build_legacy_chapter_context_pack(project_path, request.clone()).await;
-    let legacy: serde_json::Value =
-        serde_json::from_str(&legacy_text).unwrap_or_else(|_| json!({}));
-    let volume_title = request.volume_title.as_deref().unwrap_or("");
-    let volume_folder = request
-        .volume_folder
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| sanitize_fs_name(volume_title));
-    let previous = legacy
-        .get("previous_chapters")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let summaries = legacy
-        .get("tiered_summaries")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let arc_continuity = build_arc_continuity_from_summaries(&summaries);
-    let characters = legacy
-        .get("characters")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let active_plot_threads = legacy
-        .get("active_plot_threads")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let relationships = legacy
-        .get("relationships")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let timelines = legacy
-        .get("timelines")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let knowledge_conflicts = legacy
-        .get("knowledge_conflicts")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let run = WritingContext::load(project_path, &request);
+    run.pack(project_path, &request, None, None, true).await
+}
 
-    let mut gaps = Vec::new();
-    if previous.is_empty() {
-        gaps.push(json!({
-            "kind": "previous_chapters_missing",
-            "severity": "warning",
-            "message": "未读取到上一章正文，开头承接只能依赖大纲、摘要和角色状态。",
-            "must_not_invent": true,
-        }));
-    }
-    for character in &characters {
-        let profile = character.get("profile").cloned().unwrap_or_default();
-        let name = profile
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("未知角色");
-        if profile.get("warning").is_some() {
+impl WritingContext {
+    pub async fn pack(
+        &self,
+        project_path: &str,
+        request: &ChapterContextRequest,
+        app: Option<&tauri::AppHandle>,
+        confirmed: Option<&serde_json::Value>,
+        include_legacy: bool,
+    ) -> serde_json::Value {
+        let budget_plan = context_budget_plan(request.long_context, request.max_output_tokens);
+        let legacy = build_legacy_chapter_context_pack(project_path, request, self).await;
+        let volume_title = request.volume_title.as_deref().unwrap_or("");
+        let volume_folder = request
+            .volume_folder
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| sanitize_fs_name(volume_title));
+        let previous = legacy
+            .get("previous_chapters")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let summaries = legacy
+            .get("tiered_summaries")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let arc_continuity = build_arc_continuity_from_summaries(&summaries);
+        let characters = legacy
+            .get("characters")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let active_plot_threads = legacy
+            .get("active_plot_threads")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let relationships = legacy
+            .get("relationships")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let timelines = legacy
+            .get("timelines")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let knowledge_conflicts = legacy
+            .get("knowledge_conflicts")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut gaps = Vec::new();
+        if previous.is_empty() {
             gaps.push(json!({
+                "kind": "previous_chapters_missing",
+                "severity": "warning",
+                "message": "未读取到上一章正文，开头承接只能依赖大纲、摘要和角色状态。",
+                "must_not_invent": true,
+            }));
+        }
+        for character in &characters {
+            let profile = character.get("profile").cloned().unwrap_or_default();
+            let name = profile
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("未知角色");
+            if profile.get("warning").is_some() {
+                gaps.push(json!({
                 "kind": "character_profile_missing",
                 "severity": "warning",
                 "name": name,
                 "message": format!("知识库中缺少角色「{}」的精确档案，写作时不得补设定。", name),
                 "must_not_invent": true,
             }));
+            }
+            if character.get("latest_state").is_none()
+                || character.get("latest_state") == Some(&serde_json::Value::Null)
+            {
+                gaps.push(json!({
+                    "kind": "character_state_missing",
+                    "severity": "warning",
+                    "name": name,
+                    "message": format!("角色「{}」缺少最新状态快照，写作时应保守承接。", name),
+                    "must_not_invent": true,
+                }));
+            }
         }
-        if character.get("latest_state").is_none()
-            || character.get("latest_state") == Some(&serde_json::Value::Null)
-        {
+        for conflict in &knowledge_conflicts {
             gaps.push(json!({
-                "kind": "character_state_missing",
-                "severity": "warning",
-                "name": name,
-                "message": format!("角色「{}」缺少最新状态快照，写作时应保守承接。", name),
-                "must_not_invent": true,
-            }));
-        }
-    }
-    for conflict in &knowledge_conflicts {
-        gaps.push(json!({
             "kind": "knowledge_conflict",
             "severity": conflict.get("severity").and_then(|value| value.as_str()).unwrap_or("blocked"),
             "category": conflict.get("category").cloned().unwrap_or(serde_json::Value::Null),
@@ -2373,84 +2213,125 @@ pub async fn build_chapter_context_pack(
             "source_refs": conflict.get("source_refs").cloned().unwrap_or(serde_json::Value::Null),
             "must_not_invent": true,
         }));
-    }
+        }
 
-    let outline_data = load_outline_data(project_path);
-    let project_bible_source = read_project_bible(project_path);
-    let project_bible = compact_project_bible(project_bible_source.as_ref());
-    let chapter_contract =
-        build_chapter_contract(outline_data.as_ref(), &request, &volume_folder, &mut gaps);
-    let opening_bridge = build_opening_bridge(&previous);
-    let continuity_facts = build_continuity_facts(
-        &characters,
-        &relationships,
-        &active_plot_threads,
-        &timelines,
-    );
-    let source_refs = json!({
-        "project_bible": if project_bible_source.is_some() { json!("config/theme.yaml") } else { serde_json::Value::Null },
-        "outline": if outline_data.is_some() { json!("outline.yaml") } else { serde_json::Value::Null },
-        "previous_chapters": previous.iter().map(|item| {
-            json!({
-                "volume": item.get("volume"),
-                "filename": item.get("filename"),
-                "title": item.get("title"),
-            })
-        }).collect::<Vec<_>>(),
-        "knowledge_categories": ["character", "relationship", "plot_thread", "timeline"],
-        "summaries": summaries.iter().map(|item| {
-            json!({
-                "id": item.get("id"),
-                "title": item.get("title"),
-                "tier": item.get("tier"),
-                "range": item.get("range"),
-            })
-        }).collect::<Vec<_>>(),
-    });
-    let style_directives =
-        build_style_directives(None, &request.active_skill_ids, &chapter_contract);
-    let previous_source_chars = previous
-        .iter()
-        .filter_map(|item| item.get("content_chars").and_then(|value| value.as_u64()))
-        .map(|value| value as usize)
-        .sum::<usize>();
-    let previous_included_chars = previous
-        .iter()
-        .filter_map(|item| item.get("included_chars").and_then(|value| value.as_u64()))
-        .map(|value| value as usize)
-        .sum::<usize>();
-    let summary_included_chars = summaries
-        .iter()
-        .filter_map(|item| item.get("included_chars").and_then(|value| value.as_u64()))
-        .map(|value| value as usize)
-        .sum::<usize>();
-    let mut context = legacy.as_object().cloned().unwrap_or_default();
-    context.insert("context_pack_version".to_string(), json!(2));
-    context.insert(
-        "schema".to_string(),
-        json!("novel_ai_writer.context_pack.v2"),
-    );
-    context.insert("chapter_contract".to_string(), chapter_contract);
-    context.insert("opening_bridge".to_string(), opening_bridge);
-    context.insert("continuity_facts".to_string(), json!(continuity_facts));
-    context.insert("project_bible".to_string(), project_bible);
-    context.insert("context_gaps".to_string(), json!(gaps));
-    context.insert("arc_continuity".to_string(), json!(arc_continuity));
-    context.insert(
-        "knowledge_conflicts".to_string(),
-        json!(knowledge_conflicts),
-    );
-    context.insert("style_directives".to_string(), style_directives);
-    context.insert("source_refs".to_string(), source_refs);
-    context.insert("legacy".to_string(), legacy);
-    context.insert(
+        let outline_data = &self.outline;
+        let project_bible_source = read_project_bible(project_path);
+        let project_bible = compact_project_bible(project_bible_source.as_ref());
+        let mut chapter_contract =
+            build_chapter_contract(outline_data.as_ref(), request, &volume_folder, &mut gaps);
+        // Only editable fields survive confirmation. Rebuild all facts, lookup
+        // boundaries and derived fields from the current book, even for v1 clients.
+        if let Some(edits) = confirmed.and_then(|p| p.get("chapter_contract")) {
+            for key in [
+                "scene_function",
+                "emotional_target",
+                "ending_hook",
+                "required_beats",
+                "forbidden_moves",
+                "target_words",
+            ] {
+                let Some(value) = edits.get(key) else {
+                    continue;
+                };
+                if match key {
+                    "target_words" => value.as_u64().is_some_and(|n| n > 0),
+                    "required_beats" | "forbidden_moves" => value
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(serde_json::Value::is_string)),
+                    _ => value.is_string(),
+                } {
+                    chapter_contract[key] = value.clone();
+                }
+            }
+        }
+        if let Some(stale) = legacy["reading_scope"]["stale_sources"]
+            .as_array()
+            .filter(|items| !items.is_empty())
+        {
+            gaps.push(
+                json!({"kind":"stale_memory","severity":"warning","must_not_invent":true,
+            "message":"前文已修改，已排除旧记忆，请以现有原文为准。", "source_refs":stale}),
+            );
+        }
+        let opening_bridge = build_opening_bridge(&previous);
+        let dynamic_story_state = self.memory.dynamic_state(None, None, None, 40);
+        let continuity_facts = build_continuity_facts(
+            &characters,
+            &relationships,
+            &active_plot_threads,
+            &timelines,
+        );
+        let source_refs = json!({
+            "project_bible": if project_bible_source.is_some() { json!("config/theme.yaml") } else { serde_json::Value::Null },
+            "outline": if outline_data.is_some() { json!("outline.yaml") } else { serde_json::Value::Null },
+            "previous_chapters": previous.iter().map(|item| {
+                json!({
+                    "volume": item.get("volume"),
+                    "filename": item.get("filename"),
+                    "title": item.get("title"),
+                })
+            }).collect::<Vec<_>>(),
+            "knowledge_categories": ["character", "relationship", "plot_thread", "timeline"],
+            "summaries": summaries.iter().map(|item| {
+                json!({
+                    "id": item.get("id"),
+                    "title": item.get("title"),
+                    "tier": item.get("tier"),
+                    "range": item.get("range"),
+                })
+            }).collect::<Vec<_>>(),
+        });
+        let style_directives = build_style_directives(
+            app,
+            &request.active_skill_ids,
+            &chapter_contract,
+            project_path,
+            &self.scope,
+        );
+        let previous_source_chars = previous
+            .iter()
+            .filter_map(|item| item.get("content_chars").and_then(|value| value.as_u64()))
+            .map(|value| value as usize)
+            .sum::<usize>();
+        let previous_included_chars = previous
+            .iter()
+            .filter_map(|item| item.get("included_chars").and_then(|value| value.as_u64()))
+            .map(|value| value as usize)
+            .sum::<usize>();
+        let summary_included_chars = summaries
+            .iter()
+            .filter_map(|item| item.get("included_chars").and_then(|value| value.as_u64()))
+            .map(|value| value as usize)
+            .sum::<usize>();
+        let mut context = legacy.as_object().cloned().unwrap_or_default();
+        context.insert("context_pack_version".to_string(), json!(2));
+        context.insert(
+            "schema".to_string(),
+            json!("novel_ai_writer.context_pack.v2"),
+        );
+        context.insert("chapter_contract".to_string(), chapter_contract);
+        context.insert("opening_bridge".to_string(), opening_bridge);
+        context.insert("continuity_facts".to_string(), json!(continuity_facts));
+        context.insert("dynamic_story_state".to_string(), dynamic_story_state);
+        context.insert("project_bible".to_string(), project_bible);
+        context.insert("context_gaps".to_string(), json!(gaps));
+        context.insert("arc_continuity".to_string(), json!(arc_continuity));
+        context.insert(
+            "knowledge_conflicts".to_string(),
+            json!(knowledge_conflicts),
+        );
+        context.insert("style_directives".to_string(), style_directives);
+        context.insert("source_refs".to_string(), source_refs);
+
+        context.insert(
         "usage_instruction".to_string(),
-        json!("写作前请优先读取 project_bible、chapter_contract、previous_chapters、opening_bridge 与 arc_continuity；previous_chapters 若提供 full_content，应作为连续正文阅读；opening_bridge 用于接缝策略和防复述约束，不是复刻上一章尾段关键词；arc_continuity 来自新结构化弧摘要，用于承接剧情进展、人物状态、未闭合伏笔、时间地点、风格语气和后续约束；project_bible 来自初始化时确认的全书方向；continuity_facts 是不可违背事实源；knowledge_conflicts 与 context_gaps 中标记 must_not_invent 的信息不得自行补设定。旧字段保留在 legacy 和同名顶层字段中用于兼容。"),
+        json!("写作前优先读取 dynamic_story_state。latest 是当前写作章之前人物、物件、位置、关系和事件的最近已确认状态，transitions 按章节顺序记录变更并带来源。它只含当前 reading_scope 中可唯一定位且仍有效的记录，不能把未确认候选当作事实。known_by 有值时只表示对应人物明确知道该项，其他人物不能因此获知；应与 character_knowledge 交叉核对。与人物快照或连续性事实冲突时应查证并保留未知。也请读取 project_bible、chapter_contract、previous_chapters、opening_bridge 与 arc_continuity；previous_chapters 若提供 full_content，应作为连续正文阅读；opening_bridge 用于接缝策略和防复述约束，不是复刻上一章尾段关键词；arc_continuity 来自新结构化弧摘要，用于承接剧情进展、人物状态、未闭合伏笔、时间地点、风格语气和后续约束；project_bible 来自初始化时确认的全书方向；continuity_facts 是不可违背事实源；knowledge_conflicts 与 context_gaps 中标记 must_not_invent 的信息不得自行补设定。"),
     );
-    let context_without_budget = serde_json::Value::Object(context.clone());
-    let (estimated_chars, estimated_tokens, context_hash) =
-        context_pack_metrics(&context_without_budget);
-    context.insert(
+        let context_without_budget = serde_json::Value::Object(context.clone());
+        let (estimated_chars, estimated_tokens, context_hash) =
+            context_pack_metrics(&context_without_budget);
+        context.insert(
         "budget".to_string(),
         json!({
             "estimated_chars": estimated_chars,
@@ -2475,13 +2356,18 @@ pub async fn build_chapter_context_pack(
         }),
     );
 
-    serde_json::Value::Object(context)
+        if include_legacy {
+            context.insert("legacy".to_string(), legacy);
+        }
+        serde_json::Value::Object(context)
+    }
 }
 
 /// 构建确定性的写作上下文包，供模型工具调用和非工具模型降级路径使用。
 pub async fn prepare_chapter_context(project_path: &str, request: ChapterContextRequest) -> String {
-    let context = build_chapter_context_pack(project_path, request).await;
-    serde_json::to_string_pretty(&context).unwrap_or_else(|_| "{}".to_string())
+    let run = WritingContext::load(project_path, &request);
+    let context = run.pack(project_path, &request, None, None, false).await;
+    serde_json::to_string(&context).unwrap_or_else(|_| "{}".to_string())
 }
 
 /// 仅预览当前章节上下文，不调用模型。前端用它在生成前展示契约、缺口和预算。
@@ -2527,15 +2413,10 @@ pub async fn preview_chapter_context(
         active_skill_ids: active_skill_ids.unwrap_or_default(),
     };
 
-    let mut context = build_chapter_context_pack(&project_path, request.clone()).await;
-    if let Some(object) = context.as_object_mut() {
-        if let Some(contract) = object.get("chapter_contract").cloned() {
-            object.insert(
-                "style_directives".to_string(),
-                build_style_directives(Some(&app), &request.active_skill_ids, &contract),
-            );
-        }
-    }
+    let run = WritingContext::load(&project_path, &request);
+    let context = run
+        .pack(&project_path, &request, Some(&app), None, true)
+        .await;
     Ok(GenericResult {
         success: true,
         data: Some(serde_json::to_string_pretty(&context).unwrap_or_else(|_| "{}".to_string())),
@@ -2861,15 +2742,9 @@ mod tests {
             ..Default::default()
         };
 
-        let current_pos = infer_current_chapter_global_position(
-            &chapters,
-            &request,
-            Some(&outline),
-            "第二卷",
-            "第二卷",
-            "第一章",
-        );
-        let selected = select_previous_chapters(chapters.len(), current_pos, 3, false);
+        let scope = scope_from_chapters(chapters, &request, Some(&outline));
+        let current_pos = scope.chapters.len();
+        let selected = select_previous_chapters(current_pos, current_pos, 3, false);
 
         assert_eq!(current_pos, 2);
         assert_eq!(selected, vec![(0, "recent"), (1, "recent")]);
@@ -2993,15 +2868,9 @@ mod tests {
             ..Default::default()
         };
 
-        let current_pos = infer_current_chapter_global_position(
-            &chapters,
-            &request,
-            None,
-            "第二卷",
-            "第二卷",
-            "第二卷第一章",
-        );
-        let selected = select_previous_chapters(chapters.len(), current_pos, 3, false);
+        let scope = scope_from_chapters(chapters, &request, None);
+        let current_pos = scope.chapters.len();
+        let selected = select_previous_chapters(current_pos, current_pos, 3, false);
 
         assert_eq!(current_pos, 2);
         assert_eq!(selected, vec![(0, "recent"), (1, "recent")]);
@@ -3022,6 +2891,8 @@ mod tests {
         };
 
         let context = build_chapter_context_pack(dir.to_str().unwrap(), request).await;
+        assert!(context["dynamic_story_state"].is_object());
+        assert_eq!(context["dynamic_story_state"]["version"], 1);
         let gaps = context["context_gaps"].as_array().unwrap();
 
         assert_eq!(context["context_pack_version"], json!(2));
@@ -3417,6 +3288,8 @@ volumes:
         write_knowledge_entries(dir.to_str().unwrap(), &[confirmed, candidate]).unwrap();
 
         let request = ChapterContextRequest {
+            volume_title: Some("Volume 1".into()),
+            chapter_index: Some(2),
             involved_characters: vec!["Confirmed Hero".to_string(), "Candidate Hero".to_string()],
             max_previous_chapters: 1,
             include_summaries: true,
@@ -3478,9 +3351,19 @@ volumes:
         };
         write_knowledge_entries(dir.to_str().unwrap(), &[conflicted]).unwrap();
 
-        let context =
+        let unlocated =
             build_chapter_context_pack(dir.to_str().unwrap(), ChapterContextRequest::default())
                 .await;
+        assert!(!unlocated.to_string().contains("Moon Relic"));
+        let context = build_chapter_context_pack(
+            dir.to_str().unwrap(),
+            ChapterContextRequest {
+                volume_title: Some("Volume 1".into()),
+                chapter_index: Some(3),
+                ..Default::default()
+            },
+        )
+        .await;
         let conflicts = context["knowledge_conflicts"].as_array().unwrap();
         let gaps = context["context_gaps"].as_array().unwrap();
 

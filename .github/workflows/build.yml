@@ -59,6 +59,16 @@ jobs:
       - name: Install frontend dependencies
         run: npm install
 
+      - name: Check writing prompt and chapter confirmation
+        run: node scripts/check-writing-prompt.mjs
+
+      - name: Check outline validation, progress and retries
+        run: node scripts/check-outline-protocol.mjs
+
+      - name: Check drafts and writing lifecycle in Chrome
+        if: matrix.platform == 'ubuntu-22.04'
+        run: node scripts/check-draft-lifecycle.mjs
+
       - name: Build & Release (tag)
         if: startsWith(github.ref, 'refs/tags/')
         uses: tauri-apps/tauri-action@v0
@@ -81,8 +91,19 @@ jobs:
           args: ${{ matrix.args }} --no-bundle
 
       - name: Run Rust unit tests
+        id: rust_tests
         if: matrix.platform == 'ubuntu-22.04' || matrix.platform == 'windows-latest'
+        env:
+          NOVEL_EVAL_REPORT: ${{ runner.temp }}/agent-evaluation-${{ matrix.platform }}.json
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release --lib
+
+      - name: Upload novel continuity evaluation
+        if: ${{ !cancelled() && (steps.rust_tests.outcome == 'success' || steps.rust_tests.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-evaluation-${{ matrix.platform }}
+          path: ${{ runner.temp }}/agent-evaluation-${{ matrix.platform }}.json
+          if-no-files-found: ${{ steps.rust_tests.outcome == 'success' && 'error' || 'warn' }}
 
       - name: Upload desktop executable
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}

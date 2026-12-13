@@ -18,6 +18,7 @@ use super::llm_shared::{
     build_chat_completion_body, build_http_client, normalize_chat_url, LlmProxyConfig,
     StreamingUtf8Decoder, DEFAULT_LLM_MAX_TOKENS,
 };
+use super::story_scope::StoryScope;
 
 // ============================================================
 // Data Models
@@ -1141,6 +1142,11 @@ fn stable_content_hash(text: &str) -> String {
 
 fn project_style_skill_id(project_path: &str) -> String {
     format!("project_style_{}", stable_content_hash(project_path))
+}
+
+fn project_sample_id(project_path: &str, title: &str, chapter: usize, content: &str) -> String {
+    let hash = stable_content_hash(&format!("{}:{}:{}", project_path, title, content.trim()));
+    format!("project_style_{}_{}", chapter, &hash[..10])
 }
 
 fn read_project_theme(project_path: &str) -> Option<serde_json::Value> {
@@ -3503,11 +3509,7 @@ pub async fn append_project_style_sample(
     }
 
     let chapter_no = chapter_index.unwrap_or(0);
-    let entry_id = format!(
-        "project_style_{}_{}",
-        chapter_no,
-        &stable_content_hash(&format!("{}:{}:{}", project_path, chapter_title, content))[..10]
-    );
+    let entry_id = project_sample_id(&project_path, &chapter_title, chapter_no, content);
     let mut entries = read_skill_kb(&skill_dir, &category);
     if let Some(existing) = entries.iter().find(|entry| entry.id == entry_id) {
         return Ok(ProjectStyleSampleResult {
@@ -5953,12 +5955,67 @@ pub async fn query_skill_index(
 // Phase 6: Internal query functions for agent tools
 // ============================================================
 
+/// Project samples contain actual prose, including chapter titles. Validate
+/// them before ranking or limiting results in both writing skill paths.
+fn writing_skill_entries(
+    skill_dir: &Path,
+    skill_id: &str,
+    category: Option<&str>,
+    project_path: &str,
+    scope: &StoryScope,
+) -> Vec<SkillKBEntry> {
+    let mut entries = match category {
+        Some(category) => read_skill_kb(skill_dir, category),
+        None => read_all_skill_kb_entries(skill_dir),
+    };
+    let project_id = project_style_skill_id(project_path);
+    entries.retain(|entry| {
+        if !entry.source_novel_id.starts_with("project_style_")
+            && !entry.id.starts_with("project_style_")
+        {
+            // External craft rules and author-entered rules carry no samples
+            // from the current manuscript.
+            return !skill_id.starts_with("project_style_")
+                || (entry.source_novel_id.is_empty() && entry.exemplary_passages.is_empty());
+        }
+        if skill_id != project_id || entry.source_novel_id != project_id {
+            return false;
+        }
+        // The saved number is book-wide and can be stale after reordering.
+        // Require an unambiguous, visible title and the original source hash.
+        let ([chapter_no], Some(title)) = (
+            entry.source_chapters.as_slice(),
+            entry.name.strip_prefix("本书风格样本："),
+        ) else {
+            return false;
+        };
+        let Some(chapter) = scope
+            .chapter_rank(title)
+            .and_then(|rank| rank.checked_sub(1))
+            .and_then(|index| scope.chapters.get(index))
+        else {
+            return false;
+        };
+        let path = Path::new(project_path)
+            .join("chapters")
+            .join(&chapter.volume)
+            .join(&chapter.filename);
+        std::fs::read_to_string(path).is_ok_and(|text| {
+            *chapter_no > 0
+                && entry.id == project_sample_id(project_path, title, *chapter_no, &text)
+        })
+    });
+    entries
+}
+
 /// Query skill KB entries matching a query across multiple skills
 pub fn query_writing_skill_internal(
     app: &tauri::AppHandle,
     skill_ids: &[String],
     query: &str,
     category: Option<&str>,
+    project_path: &str,
+    scope: &StoryScope,
 ) -> Result<Vec<SkillKBEntry>, String> {
     if skill_ids.is_empty() {
         return Err("没有激活的写作技能。请先在写作页面选择技能。".into());
@@ -5981,7 +6038,12 @@ pub fn query_writing_skill_internal(
 
     for skill_id in skill_ids {
         let skill_dir = get_skill_dir(app, skill_id)?;
-        let indexes = read_skill_indexes(&skill_dir);
+        // Project-wide auto tags can be derived from later chapters too.
+        let indexes = if skill_id.starts_with("project_style_") {
+            Vec::new()
+        } else {
+            read_skill_indexes(&skill_dir)
+        };
         let matched_index_ids: HashSet<String> = indexes
             .iter()
             .filter(|index| {
@@ -5997,11 +6059,7 @@ pub fn query_writing_skill_internal(
             })
             .map(|index| index.id.clone())
             .collect();
-        let entries = if let Some(cat) = category {
-            read_skill_kb(&skill_dir, cat)
-        } else {
-            read_all_skill_kb_entries(&skill_dir)
-        };
+        let entries = writing_skill_entries(&skill_dir, skill_id, category, project_path, scope);
 
         for e in entries {
             let mut best_score = score_skill_entry(&e, &query_lower, &keywords);
@@ -6042,6 +6100,8 @@ pub fn top_writing_skill_entries_internal(
     skill_ids: &[String],
     category: Option<&str>,
     limit: usize,
+    project_path: &str,
+    scope: &StoryScope,
 ) -> Result<Vec<SkillKBEntry>, String> {
     if skill_ids.is_empty() || limit == 0 {
         return Ok(Vec::new());
@@ -6050,12 +6110,13 @@ pub fn top_writing_skill_entries_internal(
     let mut entries = Vec::new();
     for skill_id in skill_ids {
         let skill_dir = get_skill_dir(app, skill_id)?;
-        let mut skill_entries = if let Some(category) = category {
-            read_skill_kb(&skill_dir, category)
-        } else {
-            read_all_skill_kb_entries(&skill_dir)
-        };
-        entries.append(&mut skill_entries);
+        entries.extend(writing_skill_entries(
+            &skill_dir,
+            skill_id,
+            category,
+            project_path,
+            scope,
+        ));
     }
 
     entries.sort_by(|a, b| {
@@ -6715,6 +6776,60 @@ mod tests {
         let score = score_skill_entry(&entry, "审问", &keywords);
 
         assert_eq!(score, Some(1));
+    }
+
+    #[test]
+    fn writing_skills_exclude_current_future_ambiguous_and_rewritten_samples() {
+        use crate::commands::agent_context::ChapterContextRequest;
+        use crate::commands::story_scope::writing_scope;
+
+        let dir = std::env::temp_dir().join(format!("style-scope-{}", Uuid::new_v4()));
+        let path = dir.to_str().unwrap();
+        let volume = dir.join("chapters/卷一");
+        std::fs::create_dir_all(&volume).unwrap();
+        let skill = project_style_skill_id(path);
+        let category = "narrative_voice";
+        let mut samples = Vec::new();
+        for (index, title, text) in [
+            (1, "第一章 风起", "他捡到一枚钥匙。"),
+            (2, "第二章 追查", "本章旧稿"),
+            (3, "第三章 父亲是主使", "信封内写着父亲的秘密。"),
+        ] {
+            std::fs::write(volume.join(format!("{title}.md")), text).unwrap();
+            let name = format!("本书风格样本：{title}");
+            let mut entry =
+                test_kb_entry_with_passage(category, &name, "以动作开篇", 0.92, index, text);
+            entry.id = project_sample_id(path, title, index, text);
+            entry.source_novel_id = skill.clone();
+            samples.push(entry);
+        }
+        let request = ChapterContextRequest {
+            volume_title: Some("卷一".into()),
+            chapter_index: Some(2),
+            chapter_title: Some("第二章 追查".into()),
+            ..Default::default()
+        };
+        let scope = writing_scope(path, &request);
+        write_skill_kb(&dir, category, &samples).unwrap();
+        for filter in [Some(category), None] {
+            let visible = writing_skill_entries(&dir, &skill, filter, path, &scope);
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].id, samples[0].id);
+        }
+        let other = dir.join("chapters/卷二");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("第一章 风起.md"), "另一卷").unwrap();
+        let ambiguous = writing_scope(path, &request);
+        assert!(writing_skill_entries(&dir, &skill, None, path, &ambiguous).is_empty());
+        std::fs::write(volume.join("第一章 风起.md"), "他没有发现钥匙。").unwrap();
+        assert!(writing_skill_entries(&dir, &skill, None, path, &scope).is_empty());
+        let external = test_kb_entry(category, "外部技法", "保持节奏", 1.0, 99);
+        write_skill_kb(&dir, category, &[external]).unwrap();
+        assert_eq!(
+            writing_skill_entries(&dir, "external", None, path, &scope).len(),
+            1
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

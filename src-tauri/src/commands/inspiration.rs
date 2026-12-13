@@ -117,6 +117,7 @@ pub async fn agent_chat(
                 debug: debug.clone(),
                 run_emitter: None,
                 cancellation: None,
+                request_id: None,
             },
         )
         .await

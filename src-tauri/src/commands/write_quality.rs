@@ -872,7 +872,7 @@ fn is_required_beat_metadata_label(label: &str) -> bool {
 }
 
 /// 质检只检查剧情事件级必写点；章节功能、钩子、禁写项属于契约元数据，不作为缺失事件判断。
-fn normalize_required_beats_for_quality(items: &[String]) -> Vec<String> {
+pub(super) fn normalize_required_beats_for_quality(items: &[String]) -> Vec<String> {
     let mut beats = Vec::new();
     for item in items {
         for line in item.lines().map(str::trim).filter(|line| !line.is_empty()) {
@@ -909,7 +909,31 @@ fn detect_missing_required_beats(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let beats = normalize_required_beats_for_quality(&beats);
+    let mut beats = normalize_required_beats_for_quality(&beats);
+    // An explicit literal is independent of semantic coverage. A later
+    // semantic review must not dismiss a missing name as a paraphrase.
+    let mut literals = Vec::new();
+    beats.retain(|beat| {
+        let Some((label, value)) = split_labeled_required_beat(beat) else {
+            return true;
+        };
+        if label != "原词" {
+            return true;
+        }
+        if !literals.contains(&value) {
+            if !text.contains(&value) {
+                issues.push(make_issue(
+                    "missing_original_phrase",
+                    QualitySeverity::Warning,
+                    "正文缺少作者指定的原词。",
+                    Some(value.clone()),
+                    "在相应情节逐字保留指定原词，包括大小写与标点。",
+                ));
+            }
+            literals.push(value);
+        }
+        false
+    });
 
     if beats.is_empty() {
         return (0, 0);
@@ -2265,6 +2289,36 @@ mod tests {
             .issues
             .iter()
             .any(|issue| issue.code == "mechanical_ending_plan"));
+    }
+
+    #[test]
+    fn explicit_original_phrases_are_literal_and_separate_from_semantic_beats() {
+        let context = QualityContext {
+            required_beats: Some(vec![
+                "原词：落锁".into(),
+                "原词: V-IX".into(),
+                "原词：落锁".into(),
+                "阿满抬头看钟".into(),
+            ]),
+            ..Default::default()
+        };
+        let mut issues = Vec::new();
+        assert_eq!(
+            detect_missing_required_beats(
+                "阿满抬头看钟，上了锁。v-ix",
+                Some(&context),
+                &mut issues
+            ),
+            (1, 0)
+        );
+        assert_eq!(issues.len(), 2);
+        assert!(issues.iter().all(|i| i.code == "missing_original_phrase"));
+        issues.clear();
+        assert_eq!(
+            detect_missing_required_beats("阿满抬头看钟，落锁。V-IX", Some(&context), &mut issues),
+            (1, 0)
+        );
+        assert!(issues.is_empty());
     }
 
     #[test]

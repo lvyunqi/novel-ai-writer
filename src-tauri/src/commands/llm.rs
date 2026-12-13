@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 
+use super::agent_runtime::AgentManager;
 use super::common::GenericResult;
 use super::llm_shared::{
     build_chat_completion_body, build_http_client, build_responses_body, build_streaming_client,
@@ -123,6 +124,7 @@ pub async fn fetch_models(
 /// 流式聊天请求 — 通过 Tauri Event 向前端逐 token 推送
 #[tauri::command]
 pub async fn chat_stream(
+    manager: tauri::State<'_, AgentManager>,
     app: tauri::AppHandle,
     project_path: Option<String>,
     endpoint: String,
@@ -136,6 +138,8 @@ pub async fn chat_stream(
     llm_debug_enabled: Option<bool>,
     llm_long_context_enabled: Option<bool>,
     llm_api_protocol: Option<String>,
+    request_id: Option<String>,
+    emit_content: Option<bool>,
 ) -> Result<GenericResult, String> {
     let use_responses_api = llm_api_protocol
         .as_deref()
@@ -176,12 +180,19 @@ pub async fn chat_stream(
 
     let client = build_streaming_client(&proxy_config)?;
 
+    // Keep a cancellable request handle only while the stream is active.
+    // Outline responses do not need a second copy in the writing replay buffer.
+    let guard = request_id
+        .clone()
+        .map(|id| manager.register_run(id))
+        .transpose()?;
     let emit_options = StreamEmitOptions {
-        emit_content: true,
-        emit_reasoning: true,
+        emit_content: emit_content.unwrap_or(true),
+        emit_reasoning: request_id.is_none(),
         debug: LlmDebugConfig::new(llm_debug_enabled, "chat_stream"),
         run_emitter: None,
-        cancellation: None,
+        cancellation: guard.as_ref().map(|request| request.cancellation()),
+        request_id: request_id.clone(),
     };
     let stream_result = if use_responses_api {
         send_responses_streaming_request_with_options(
@@ -205,7 +216,14 @@ pub async fn chat_stream(
             {
                 let _ = record_llm_token_usage(project_path, usage);
             }
-            let _ = app.emit("chat-done", "ok");
+            if let Some(request_id) = &request_id {
+                let _ = app.emit(
+                    "chat-done",
+                    serde_json::json!({ "request_id": request_id, "status": "ok" }),
+                );
+            } else {
+                let _ = app.emit("chat-done", "ok");
+            }
             Ok(GenericResult {
                 success: true,
                 data: Some(result.content),
@@ -213,7 +231,14 @@ pub async fn chat_stream(
             })
         }
         Err(e) => {
-            let _ = app.emit("chat-done", e.clone());
+            if let Some(request_id) = &request_id {
+                let _ = app.emit(
+                    "chat-done",
+                    serde_json::json!({ "request_id": request_id, "status": "error", "error": e }),
+                );
+            } else {
+                let _ = app.emit("chat-done", e.clone());
+            }
             Ok(GenericResult {
                 success: false,
                 data: None,

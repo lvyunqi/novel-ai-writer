@@ -888,11 +888,13 @@ export function ProjectWizard({ onCancel }: { onCancel: () => void }) {
 
         try {
             unlistenRef.current = await listen<string>('chat-token', (event) => {
+                if (typeof event.payload !== 'string') return;
                 setRawStreamText(prev => prev + event.payload);
                 fullStreamTextRef.current += event.payload;
             });
 
             unlistenDoneRef.current = await listen<string>('chat-done', (event) => {
+                if (typeof event.payload !== 'string') return;
                 setIsGenerating(false);
                 if (unlistenRef.current) unlistenRef.current();
                 if (unlistenDoneRef.current) unlistenDoneRef.current();

@@ -24,16 +24,25 @@ pub async fn search_knowledge(
     query: String,
     category: Option<String>,
 ) -> Result<Vec<KnowledgeEntryData>, String> {
-    let entries = read_all_knowledge_entries(&project_path);
+    Ok(search_entries(
+        read_all_knowledge_entries(&project_path),
+        &query,
+        category.as_deref(),
+    ))
+}
+
+pub fn search_entries(
+    entries: Vec<KnowledgeEntryData>,
+    query: &str,
+    category: Option<&str>,
+) -> Vec<KnowledgeEntryData> {
     let q = query.to_lowercase();
 
     let mut results: Vec<(i32, KnowledgeEntryData)> = Vec::new();
 
     for entry in entries {
-        if let Some(ref cat) = category {
-            if &entry.category != cat {
-                continue;
-            }
+        if category.is_some_and(|cat| entry.category != cat) {
+            continue;
         }
 
         let name_lower = entry.name.to_lowercase();
@@ -49,7 +58,7 @@ pub async fn search_knowledge(
     }
 
     results.sort_by_key(|(p, _)| *p);
-    Ok(results.into_iter().map(|(_, e)| e).collect())
+    results.into_iter().map(|(_, e)| e).collect()
 }
 
 // =====================================================================
@@ -178,8 +187,12 @@ pub fn read_all_knowledge_entries(project_path: &str) -> Vec<KnowledgeEntryData>
     }
 
     if let Ok(dir_entries) = std::fs::read_dir(&kb_dir) {
-        for entry in dir_entries.flatten() {
-            let path = entry.path();
+        let mut paths = dir_entries
+            .flatten()
+            .map(|item| item.path())
+            .collect::<Vec<_>>();
+        paths.sort();
+        for path in paths {
             if path
                 .extension()
                 .map_or(false, |e| e == "yaml" || e == "yml")
@@ -237,7 +250,12 @@ pub fn write_knowledge_entries(
                 let stem = path.file_stem().unwrap_or_default().to_string_lossy();
                 // 例如 characters.yaml → category = character (去掉结尾 s)
                 let cat = stem.trim_end_matches('s').to_string();
-                if !by_category.contains_key(&cat) {
+                // 同目录的人物快照等 YAML 使用独立结构，不属于知识条目分类。
+                if !by_category.contains_key(&cat)
+                    && std::fs::read_to_string(&path).ok().is_some_and(|text| {
+                        serde_yaml::from_str::<KnowledgeFileWrapper>(&text).is_ok()
+                    })
+                {
                     // 该类别已没有条目，写一个空列表
                     let wrapper = KnowledgeFileWrapper { entries: vec![] };
                     if let Ok(yaml_str) = serde_yaml::to_string(&wrapper) {
@@ -432,6 +450,14 @@ fn mark_character_identity_conflict(
     refs: &[serde_json::Value],
     reason: &str,
 ) {
+    if entry.status != "conflicted" {
+        entry.attributes.insert(
+            "before_identity_review".into(),
+            serde_json::json!({
+                "status": entry.status, "confidence": entry.confidence,
+            }),
+        );
+    }
     entry.status = "conflicted".to_string();
     entry.confidence = entry.confidence.min(0.5);
     entry
@@ -452,8 +478,56 @@ fn mark_character_identity_conflict(
     );
 }
 
-fn flag_character_identity_conflicts(entries: &mut [KnowledgeEntryData]) -> usize {
-    let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+/// Whole-book identity warnings contain the names and aliases of other
+/// characters. Remove only generated warnings, then recompute after scoping.
+pub(super) fn clear_identity_review(entry: &mut KnowledgeEntryData) {
+    if entry.category != "character"
+        || !entry
+            .attributes
+            .get("identity_review_required")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    {
+        return;
+    }
+    let before = entry
+        .attributes
+        .remove("before_identity_review")
+        .unwrap_or_default();
+    // For legacy entries, never promote a candidate without confirmed evidence.
+    let original = before["status"]
+        .as_str()
+        .or_else(|| {
+            entry
+                .source_refs
+                .iter()
+                .find_map(|s| s["visibility"].as_str())
+                .map(|v| match v {
+                    "confirmed" | "confirmed_delta" => "confirmed",
+                    "candidate" => "candidate",
+                    _ => "conflicted",
+                })
+        })
+        .unwrap_or("conflicted");
+    entry.status = original.to_owned();
+    if let Some(confidence) = before["confidence"].as_f64() {
+        entry.confidence = confidence as f32;
+    }
+    for key in [
+        "conflict",
+        "conflict_reason",
+        "conflict_with",
+        "identity_review_required",
+    ] {
+        entry.attributes.remove(key);
+    }
+    entry
+        .attributes
+        .insert("fact_status".to_owned(), serde_json::json!(entry.status));
+}
+
+pub(super) fn flag_character_identity_conflicts(entries: &mut [KnowledgeEntryData]) -> usize {
+    let mut by_key = std::collections::BTreeMap::<String, Vec<usize>>::new();
     for (idx, entry) in entries.iter().enumerate() {
         if entry.category != "character" {
             continue;
@@ -604,7 +678,7 @@ fn relationship_key_from_attrs(
     relationship_key_from_parts(&source, &target, &rel_type, attrs)
 }
 
-fn normalize_plot_thread_status(raw: &str) -> Option<&'static str> {
+pub(super) fn normalize_plot_thread_status(raw: &str) -> Option<&'static str> {
     match normalize_entity_key(raw).as_str() {
         "created" | "create" | "plant" | "planted" | "已埋设" | "埋设" | "新伏笔" => {
             Some("planted")
@@ -618,7 +692,8 @@ fn normalize_plot_thread_status(raw: &str) -> Option<&'static str> {
         "resolved" | "resolve" | "回收" | "已回收" | "解决" | "已解决" => {
             Some("resolved")
         }
-        "abandoned" | "abandon" | "废弃" | "已废弃" | "搁置" => Some("abandoned"),
+        "abandoned" | "abandon" | "invalidated" | "expired" | "失效" | "已失效" | "废弃"
+        | "已废弃" | "搁置" => Some("abandoned"),
         _ => None,
     }
 }
@@ -642,7 +717,7 @@ fn status_from_clue_type(raw: &str) -> Option<&'static str> {
         "advance" | "advanced" | "updated" => Some("active"),
         "reveal" | "revealed" | "twist" => Some("partially_resolved"),
         "resolve" | "resolved" => Some("resolved"),
-        "abandon" | "abandoned" => Some("abandoned"),
+        "abandon" | "abandoned" | "invalidated" | "expired" => Some("abandoned"),
         _ => None,
     }
 }
@@ -667,6 +742,13 @@ fn normalize_plot_clues(attrs: &mut HashMap<String, serde_json::Value>, fallback
                 .or_else(|| obj.get("clue_type").and_then(|value| value.as_str()))
                 .unwrap_or("hint")
                 .to_string();
+            if clue_type == "updated" {
+                // Supplementary notes are not lifecycle transitions.
+                obj.remove("status_after");
+                obj.remove("status_stage_after");
+                obj.insert("clue_order".to_string(), serde_json::json!(idx + 1));
+                return serde_json::Value::Object(obj);
+            }
             let status_after = obj
                 .get("status_after")
                 .and_then(|value| value.as_str())
@@ -843,7 +925,7 @@ fn parse_chinese_number(text: &str) -> Option<i64> {
     }
 }
 
-fn chapter_order_from_ref(text: &str) -> Option<i64> {
+pub(super) fn chapter_order_from_ref(text: &str) -> Option<i64> {
     if let Some(chapter_end) = text.rfind('章') {
         let before_chapter = &text[..chapter_end];
         if let Some(chapter_start) = before_chapter.rfind('第') {

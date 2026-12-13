@@ -3,13 +3,54 @@ import { invoke } from '@tauri-apps/api/core';
 export interface AgentRunEvent {
     generation_id: string;
     sequence: number;
+    elapsed_ms?: number;
     event_type: 'started' | 'action' | 'token' | 'reasoning' | 'done';
-    payload: string | { status: string; error?: string };
+    payload: string | {
+        status: string;
+        error?: string;
+        metrics?: {
+            sources?: Array<{ source: string; line_start: number; line_end: number }>;
+            research_rounds: number;
+            resumed: boolean;
+            revision_attempted: boolean;
+            revised: boolean;
+            missing_literal_count?: number;
+            blocked_rule_codes?: string[];
+            uncovered_beat_numbers?: number[] | null;
+            semantic_issue_codes?: string[] | null;
+            semantic_review_enabled?: boolean;
+            semantic_review_status?: 'pass' | 'warning' | 'blocked' | null;
+            semantic_review_score?: number | null;
+            semantic_issue_count?: number | null;
+            semantic_beats_total?: number | null;
+            semantic_beats_covered?: number | null;
+            compacted: number;
+            elapsed_ms: number;
+            total_tokens: number | null;
+            tool_names: string[];
+            tool_results: boolean[];
+            search_status: 'found' | 'empty' | 'invalid_query' | 'failed' | null;
+        };
+    };
 }
+
+export interface AgentRunSnapshot {
+    generation_id: string;
+    status: 'running' | 'cancelled' | 'failed' | 'completed';
+    first_sequence: number;
+    last_sequence: number;
+    cancelled: boolean;
+}
+
+export const getAgentRunSnapshot = (generationId: string) =>
+    invoke<AgentRunSnapshot | null>('get_agent_run_snapshot', { generationId });
+
+export const getAgentRunEvents = (generationId: string, afterSequence: number) =>
+    invoke<AgentRunEvent[]>('get_agent_run_events', { generationId, afterSequence, limit: 250 });
 
 export async function cancelAgentWrite(generationId: string): Promise<boolean> {
     try {
-        return await invoke<boolean>('cancel_agent_write', { generationId });
+        return await invoke<boolean>('cancel_agent_run', { generationId });
     } catch (error) {
         console.error('Cancel agent generation error:', error);
         return false;
@@ -219,6 +260,10 @@ export interface GenericResult {
     error?: string;
 }
 
+export interface ChapterVersionedResult extends GenericResult {
+    revision?: string;
+}
+
 export interface ChapterEntry {
     filename: string;
     title: string;
@@ -294,8 +339,18 @@ export interface ChapterContextPreview {
     };
     previous_chapters?: Array<Record<string, unknown>>;
     characters?: Array<Record<string, unknown>>;
+    character_knowledge?: Record<string, Array<{
+        fact: string;
+        source_ref: string;
+        evidence?: string | null;
+        volume?: string | null;
+        filename?: string | null;
+        line_start?: number | null;
+        line_end?: number | null;
+    }>>;
     relationships?: Array<Record<string, unknown>>;
     active_plot_threads?: Array<Record<string, unknown>>;
+    closed_plot_threads?: Array<Record<string, unknown>>;
     timelines?: Array<Record<string, unknown>>;
 }
 
@@ -402,6 +457,7 @@ export interface StateDeltaCandidate {
     before?: string;
     after?: string;
     source_chapter: string;
+    known_by?: string[];
     evidence: string;
     confidence: number;
     validation_status: 'valid' | 'warning' | 'blocked';
@@ -516,10 +572,33 @@ export async function readChapter(projectPath: string, volume: string, filename:
     }
 }
 
+export async function readChapterVersioned(projectPath: string, volume: string, filename: string): Promise<ChapterVersionedResult> {
+    try {
+        return await invoke<ChapterVersionedResult>('read_chapter_versioned', { projectPath, volume, filename });
+    } catch (error) {
+        return { success: false, error: String(error) };
+    }
+}
+
 /** 保存章节内容 */
 export async function saveChapter(projectPath: string, volume: string, filename: string, content: string): Promise<GenericResult> {
     try {
         return await invoke<GenericResult>('save_chapter', { projectPath, volume, filename, content });
+    } catch (error) {
+        return { success: false, error: String(error) };
+    }
+}
+
+export async function saveChapterVersioned(projectPath: string, volume: string, filename: string, content: string, expectedRevision: string, chapterId?: string): Promise<ChapterVersionedResult> {
+    try {
+        return await invoke<ChapterVersionedResult>('save_chapter_versioned', {
+            projectPath,
+            volume,
+            filename,
+            content,
+            expectedRevision,
+            chapterId,
+        });
     } catch (error) {
         return { success: false, error: String(error) };
     }

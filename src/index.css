@@ -210,23 +210,38 @@
   scrollbar-color: rgba(156, 163, 175, 0.2) transparent;
 }
 
-/* 移动端 Tauri WebView 使用动态视口与安全区，避免系统手势区域挡住主操作。 */
-.mobile-app-shell {
+/* A flex row reserves the actual navigation height, including text scaling
+   and the bottom safe area. The editor takes exactly the remaining space. */
+.mobile-app-shell, .native-mobile {
+  position: fixed;
+  inset-inline: 0;
+  top: var(--visible-top, 0px);
   height: 100vh;
-  min-height: 100vh;
-  height: 100svh;
-  min-height: 100svh;
-  height: 100dvh;
-  min-height: 100dvh;
-  overflow: hidden;
+  height: var(--visible-height, 100dvh);
+  padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
+  padding-top: env(safe-area-inset-top, 0px);
+  --mobile-nav-bottom-padding: calc(0.25rem + env(safe-area-inset-bottom, 0px));
   overscroll-behavior: none;
-  touch-action: pan-y;
-  --mobile-safe-top: max(env(safe-area-inset-top), 18px);
-  --mobile-safe-bottom: env(safe-area-inset-bottom);
-  --mobile-nav-height: calc(3.35rem + var(--mobile-safe-bottom));
-  --mobile-content-top: calc(var(--mobile-safe-top) + 0.65rem);
-  --mobile-content-bottom: calc(var(--mobile-nav-height) + 0.7rem);
-  --mobile-nav-bottom-padding: calc(0.25rem + var(--mobile-safe-bottom));
+}
+
+.native-mobile:not(.mobile-app-shell) {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.mobile-app-shell[data-keyboard] .mobile-nav { display: none; }
+.mobile-app-shell[data-keyboard] .mobile-page { padding-block: 0.25rem; }
+.mobile-app-shell[data-keyboard] .writing-page .writing-meta { display: none; }
+.mobile-app-shell[data-keyboard] .writing-page .writing-draft { display: none; }
+.mobile-app-shell .writing-page { min-height: 0; overflow: hidden; }
+.mobile-app-shell .writing-page button { min-height: 44px; }
+.mobile-app-shell .writing-page button[title] { min-width: 44px; }
+
+@media (max-height: 440px) {
+  .mobile-page.writing-page { padding-block: 0.25rem; }
+  .mobile-page .writing-meta { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
 
 .mobile-app-shell,
@@ -249,20 +264,19 @@
   overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
-  touch-action: pan-y;
+  touch-action: manipulation;
   transform: none !important;
   will-change: auto !important;
 }
 
 .mobile-app-shell input,
 .mobile-app-shell textarea,
-.mobile-app-shell select,
-.mobile-app-shell button {
+.mobile-app-shell select {
   font-size: 16px;
 }
 
 .mobile-page {
   min-height: 100%;
   padding-bottom: 0.25rem;
-  touch-action: pan-y;
+  touch-action: manipulation;
 }

@@ -1,0 +1,68 @@
+name: Live writing evaluation
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 'Synthetic chapter cases'
+        type: choice
+        options: [signal, pledge, chart, all, arc20]
+        default: signal
+      strict:
+        description: 'Fail if any expected marker is missing'
+        type: boolean
+        default: true
+  push:
+    branches: [mryunqi/live-eval]
+permissions:
+  contents: read
+concurrency:
+  group: live-writing-evaluation
+  cancel-in-progress: false
+jobs:
+  live:
+    if: github.repository == 'lvyunqi/novel-ai-writer' && (github.event_name == 'workflow_dispatch' || (github.actor == github.repository_owner && contains(github.event.head_commit.message, '[live-eval]')))
+    runs-on: ubuntu-22.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+      - name: Compile without model credentials
+        run: |
+          mkdir -p dist
+          cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib --no-run --message-format=json > "$RUNNER_TEMP/compiled.jsonl"
+          binary=$(jq -r 'select(.profile.test == true and .target.name == "tauri_app_lib" and .executable != null) | .executable' "$RUNNER_TEMP/compiled.jsonl" | tail -1)
+          test -x "$binary"
+          echo "AGENT_BINARY=$binary" >> "$GITHUB_ENV"
+      - name: Generate synthetic chapters
+        timeout-minutes: 32
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_API_URL: ${{ secrets.LLM_API_URL }}
+          LLM_MODEL: ${{ secrets.LLM_MODEL }}
+          NOVEL_LIVE_SUITE: ${{ inputs.suite || (contains(github.event.head_commit.message, '[arc20]') && 'arc20') || (contains(github.event.head_commit.message, '[all]') && 'all') || 'signal' }}
+          NOVEL_LIVE_STRICT: ${{ (inputs.strict || contains(github.event.head_commit.message, '[arc20]')) && '1' || '0' }}
+          NOVEL_LIVE_REPORT: ${{ runner.temp }}/live-evaluation.json
+        run: |
+          if [[ "$NOVEL_LIVE_SUITE" == "arc20" ]]; then
+            test_name=commands::longitudinal_evaluation::live_twenty_chapter_continuity
+          else
+            test_name=commands::agent_evaluation::live::live_story_agent
+          fi
+          "$AGENT_BINARY" --ignored --exact "$test_name"
+          test -s "$NOVEL_LIVE_REPORT"
+      - name: Publish aggregate metrics only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-evaluation
+          path: ${{ runner.temp }}/live-evaluation.json
+          if-no-files-found: warn
+          retention-days: 14

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
     BarChart3,
     BookOpen,
@@ -45,6 +45,15 @@ const moreItems: MobileNavItem[] = [
 export function MobileNavigation() {
     const { activePanel, setActivePanel, bookTitle } = useAppStore()
     const [moreOpen, setMoreOpen] = useState(false)
+    useEffect(() => {
+        if (!moreOpen) return
+        const close = (event: KeyboardEvent) => {
+            if (event.key === 'Escape') setMoreOpen(false)
+        }
+        window.addEventListener('keydown', close)
+        return () => window.removeEventListener('keydown', close)
+    }, [moreOpen])
+
     const activeInMore = moreItems.some(item => item.id === activePanel)
 
     const selectPanel = (panel: ActivePanel) => {
@@ -53,17 +62,17 @@ export function MobileNavigation() {
     }
 
     return (
-        <div className="mobile-nav fixed inset-x-0 bottom-0 z-40">
+        <div className="mobile-nav relative z-40 shrink-0">
             {moreOpen && (
                 <button
                     aria-label="关闭更多菜单"
-                    className="fixed inset-0 bottom-[var(--mobile-nav-height)] bg-background/40 backdrop-blur-sm"
+                    className="fixed inset-0 bg-background/40 backdrop-blur-sm"
                     onClick={() => setMoreOpen(false)}
                 />
             )}
 
             {moreOpen && (
-                <div className="mx-3 mb-2 rounded-xl border border-border/70 bg-background/95 p-2.5 shadow-2xl backdrop-blur-xl">
+                <div className="absolute bottom-full inset-x-0 mx-3 mb-2 max-h-[65dvh] overflow-y-auto rounded-xl border border-border/70 bg-background/95 p-2.5 shadow-2xl backdrop-blur-xl">
                     {bookTitle && (
                         <div className="mb-2 flex items-center gap-2 rounded-lg bg-primary/5 px-3 py-2 text-xs font-medium text-primary">
                             <Layers className="h-[18px] w-[18px] shrink-0" />
@@ -94,7 +103,7 @@ export function MobileNavigation() {
                 </div>
             )}
 
-            <nav className="border-t border-border/70 bg-background/95 px-2 pb-[var(--mobile-nav-bottom-padding)] pt-1.5 shadow-[0_-8px_24px_rgba(0,0,0,0.16)] backdrop-blur-xl">
+            <nav aria-label="主导航" className="relative border-t border-border/70 bg-background/95 px-2 pb-[var(--mobile-nav-bottom-padding)] pt-1.5 shadow-[0_-8px_24px_rgba(0,0,0,0.16)] backdrop-blur-xl">
                 <div className="grid grid-cols-5 gap-1">
                     {primaryItems.map((item) => {
                         const Icon = item.icon
@@ -103,6 +112,7 @@ export function MobileNavigation() {
                         return (
                             <button
                                 key={item.id}
+                                aria-current={isActive ? "page" : undefined}
                                 onClick={() => {
                                     if (isMore) {
                                         setMoreOpen(open => !open)

@@ -1,15 +1,20 @@
+import { chapterFilename, volumeFolder } from '../lib/chapterPaths';
 import { useState, useEffect, useRef, useCallback, useMemo, type TouchEvent, type WheelEvent } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, ArrowUp, ArrowDown, FileText, StopCircle, Brain, X, ShieldCheck, AlertTriangle, Copy, Bug, RotateCcw, ShieldAlert } from 'lucide-react';
+import { AlignLeft, Sparkles, PanelRightClose, PanelRightOpen, Check, RefreshCw, ChevronRight, ChevronDown, ArrowUp, ArrowDown, FileText, Brain, X, ShieldCheck, AlertTriangle, Copy, Bug, RotateCcw, ShieldAlert } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAppStore } from '../store';
+import { useShallow } from 'zustand/react/shallow';
+import { makeDraftKey, useDrafts, readDraft, queueDraft, flushDraft, clearDraft } from '../lib/drafts';
+import { chapterRun, runWritingCommand } from '../lib/writingRuns';
+import { WritingActivity } from '../components/WritingActivity';
 import { showToast } from '../components/ui/ToastContainer';
 import { appAlert, appConfirm } from '../components/ui/AppDialog';
-import { aiReviewWriteQuality, appendProjectStyleSample, applyStateDelta, cancelAgentWrite, checkStateDeltaSync, checkWriteQuality, ensureProjectStyleSkill, listSkills, previewChapterContext, previewStateDelta, rollbackStateDeltaForChapter, type AgentRunEvent, type AiQualityReviewReport, type ChapterContextPreview, type QualityContext, type QualityReport, type QualityStatus, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
+import { aiReviewWriteQuality, appendProjectStyleSample, applyStateDelta, cancelAgentWrite, checkStateDeltaSync, checkWriteQuality, ensureProjectStyleSkill, listSkills, previewChapterContext, previewStateDelta, readChapterVersioned, rollbackStateDeltaForChapter, saveChapterVersioned, type AgentRunEvent, type GenericResult, type AiQualityReviewReport, type ChapterContextPreview, type QualityContext, type QualityReport, type QualityStatus, type SkillMeta, type StateDeltaApplyReport, type StateDeltaReport, type StateDeltaRollbackReport, type StateDeltaSyncStatus } from '../lib/api';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
-import { buildQualityRevisionUserPrompt, buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION, type AiQualityReviewHistoryItem } from '../lib/writingPrompt';
-import { isMobilePlatform } from '../lib/platform';
+import { buildChapterConfirmation, buildQualityRevisionUserPrompt, buildWritingSystemPrompt, buildWritingUserPrompt, WRITING_PROMPT_VERSION, type AiQualityReviewHistoryItem } from '../lib/writingPrompt';
+import { useCompactLayout, useSingleWritingPanel } from '../lib/platform';
 import { cn } from '../lib/utils';
 
 // 借用大纲页面的类型定义，也可将其抽取为公共类型
@@ -33,6 +38,50 @@ interface OutlineData {
 }
 
 type RightPanelMode = 'draft' | 'review' | 'memory';
+
+type AgentMetrics = NonNullable<Exclude<AgentRunEvent['payload'], string>['metrics']>;
+
+function summarizeAgentReview(metrics: AgentMetrics, requested: boolean) {
+    // Only display known labels and numeric counts. Never echo model text,
+    // excerpts or unrecognized values from the event.
+    const labels = new Map<string, string>([
+        ['continuity_conflict', '前文冲突'], ['character_state_conflict', '人物状态冲突'],
+        ['motivation_gap', '人物动机'], ['causal_gap', '因果衔接'],
+        ['shallow_required_beat', '必写点展开不足'], ['opening_replay', '开头复述'],
+        ['repeated_paragraph', '段落重复'], ['repeated_phrase_loop', '短语循环'],
+        ['garbled_text', '乱码'], ['plot_thread_regression', '伏笔倒退'],
+        ['timeline_order_anomaly', '时间顺序'], ['abnormal_finish_reason', '生成异常结束'],
+        ['too_short_output', '正文过短'], ['empty_output', '正文为空'],
+        ['story_tag_unclosed', '正文标签未闭合'], ['story_tag_malformed', '正文标签异常'],
+        ['story_tag_empty', '正文标签为空'], ['custom_forbidden_phrase', '命中禁用词'],
+    ]);
+    const issues = (codes?: string[] | null) => Array.isArray(codes)
+        ? [...new Set(codes.map(code => labels.get(code) ?? '其他问题'))].join('、') : '';
+    const enabled = metrics.semantic_review_enabled ?? requested;
+    const blocked = issues(metrics.blocked_rule_codes);
+    const missing = metrics.missing_literal_count ?? 0;
+    const uncovered = Array.isArray(metrics.uncovered_beat_numbers)
+        ? [...new Set(metrics.uncovered_beat_numbers.filter(n => Number.isSafeInteger(n) && n > 0))] : [];
+    const semantic = issues(metrics.semantic_issue_codes);
+    const reminders: string[] = [];
+    if (blocked) reminders.push(`本地阻断（${blocked}）`);
+    if (Number.isSafeInteger(missing) && missing > 0) reminders.push(`缺少 ${missing} 个指定原词`);
+    if (uncovered.length) reminders.push(`必写点第 ${uncovered.join('、')} 项未覆盖`);
+    if (semantic) reminders.push(`需复核${semantic}`);
+    const status = !enabled ? '未启用语义审稿'
+        : metrics.semantic_review_status === 'pass' ? (reminders.length ? '语义审稿已完成' : '语义审稿通过')
+            : metrics.semantic_review_status === 'warning' ? '语义审稿发现待改进项'
+                : metrics.semantic_review_status === 'blocked' ? '语义审稿发现严重问题'
+                    : '语义审稿未完成，尚未确认通过';
+    if (enabled && !metrics.semantic_review_status) reminders.push('语义审稿未完成');
+    else if (enabled && !semantic && !uncovered.length && metrics.semantic_review_status !== 'pass') reminders.push(status);
+    const score = enabled && typeof metrics.semantic_review_score === 'number'
+        ? `，评分 ${metrics.semantic_review_score}/100` : '';
+    const coverage = enabled && typeof metrics.semantic_beats_total === 'number'
+        && typeof metrics.semantic_beats_covered === 'number' && metrics.semantic_beats_total > 0
+        ? `，必写点 ${metrics.semantic_beats_covered}/${metrics.semantic_beats_total}` : '';
+    return { summary: `${status}${score}${coverage}`, reminder: reminders.join('，') };
+}
 
 const splitDraftLines = (text: string) => text
     .split(/\r?\n/)
@@ -394,11 +443,22 @@ const getRepairAiQualityHistory = (
         .slice(-5);
 };
 
-const chapterFilename = (title: string) => `${title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
 
 const createAgentGenerationId = () => {
     const randomBytes = crypto.getRandomValues(new Uint8Array(16));
     return Array.from(randomBytes, byte => byte.toString(16).padStart(2, '0')).join('');
+};
+
+const contractFields = (preview: ChapterContextPreview) => {
+    const contract = preview.chapter_contract;
+    return {
+        targetWords: contract?.target_words ? String(contract.target_words) : '',
+        sceneFunction: contract?.scene_function || '',
+        emotionalTarget: contract?.emotional_target || '',
+        requiredBeats: splitRequiredBeatLines((contract?.required_beats || []).join('\n')).join('\n'),
+        forbiddenMoves: (contract?.forbidden_moves || []).join('\n'),
+        endingHook: contract?.ending_hook || '',
+    };
 };
 
 const splitConfigLines = (text: string) => text
@@ -407,24 +467,63 @@ const splitConfigLines = (text: string) => text
     .filter(Boolean);
 
 export function Write() {
-    const { projectPath, bookTitle, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, qualityRuleConfig, writingSkillInjectionEnabled, projectStyleSkillEnabled, projectStyleSkillAutoUpdate, setWritingSkillInjectionEnabled, setProjectStyleSkillEnabled, setProjectStyleSkillAutoUpdate, pendingChapterId, setPendingChapterId, activeSkillIds, setActiveSkillIds, addLlmDebugLog } = useAppStore();
+    const {
+        projectPath, bookTitle, llmProvider, llmEndpoint,
+        llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl,
+        llmDebugEnabled, llmLongContextEnabled, llmMaxTokens, qualityRuleConfig,
+        writingSkillInjectionEnabled, projectStyleSkillEnabled, projectStyleSkillAutoUpdate, setWritingSkillInjectionEnabled,
+        setProjectStyleSkillEnabled, setProjectStyleSkillAutoUpdate, pendingChapterId, setPendingChapterId,
+        activeSkillIds, setActiveSkillIds, addLlmDebugLog, updateAgentRun,
+    } = useAppStore(useShallow(state => ({
+        projectPath: state.projectPath,
+        bookTitle: state.bookTitle,
+        llmProvider: state.llmProvider,
+        llmEndpoint: state.llmEndpoint,
+        llmApiKey: state.llmApiKey,
+        llmModel: state.llmModel,
+        llmProxyEnabled: state.llmProxyEnabled,
+        llmProxyUrl: state.llmProxyUrl,
+        llmDebugEnabled: state.llmDebugEnabled,
+        llmLongContextEnabled: state.llmLongContextEnabled,
+        llmMaxTokens: state.llmMaxTokens,
+        qualityRuleConfig: state.qualityRuleConfig,
+        writingSkillInjectionEnabled: state.writingSkillInjectionEnabled,
+        projectStyleSkillEnabled: state.projectStyleSkillEnabled,
+        projectStyleSkillAutoUpdate: state.projectStyleSkillAutoUpdate,
+        setWritingSkillInjectionEnabled: state.setWritingSkillInjectionEnabled,
+        setProjectStyleSkillEnabled: state.setProjectStyleSkillEnabled,
+        setProjectStyleSkillAutoUpdate: state.setProjectStyleSkillAutoUpdate,
+        pendingChapterId: state.pendingChapterId,
+        setPendingChapterId: state.setPendingChapterId,
+        activeSkillIds: state.activeSkillIds,
+        setActiveSkillIds: state.setActiveSkillIds,
+        addLlmDebugLog: state.addLlmDebugLog,
+        updateAgentRun: state.updateAgentRun,
+    })));
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
-    const isMobile = isMobilePlatform();
+    const isMobile = useCompactLayout();
+    const singlePanel = useSingleWritingPanel();
 
     // 状态管理
     const [content, setContent] = useState('');
     const [outline, setOutline] = useState<OutlineNode[]>([]);
     const [selectedChapter, setSelectedChapter] = useState<{ volId: string, chapId: string, node: OutlineNode, volTitle: string } | null>(null);
-    const [isSidebarOpen, setIsSidebarOpen] = useState(!isMobile);     // 右侧边栏 AI
+    const [isSidebarOpen, setIsSidebarOpen] = useState(!singlePanel);     // 右侧边栏 AI
     const [isLeftSidebarOpen, setIsLeftSidebarOpen] = useState(!isMobile); // 左侧边栏 目录
-    const [isGenerating, setIsGenerating] = useState(false);
+    const run = useAppStore(state => chapterRun(state.agentRuns, projectPath, selectedChapter?.chapId));
+    const isGenerating = run?.status === 'running';
     const [isCancellingGeneration, setIsCancellingGeneration] = useState(false);
-    const [isAgentRunStarted, setIsAgentRunStarted] = useState(false);
-    const [generationMode, setGenerationMode] = useState<'write' | 'quality-repair'>('write');
+    const [isReading, setIsReading] = useState(false);
+    const [readError, setReadError] = useState('');
+    const generationMode = run?.mode ?? 'write';
     const [isSaving, setIsSaving] = useState(false);
-    // Agent 模式：AI 通过工具自主查阅知识库/前文，不再预塞上下文
+    const [autoRevise, setAutoRevise] = useState(true);
+    const [semanticReview, setSemanticReview] = useState(true);
+    const [resumeResearch, setResumeResearch] = useState(true);
+    // 临时预览和编辑稿分开，任何草稿、截断或错误都不能触发正文自动保存。
     const [agentActions, setAgentActions] = useState<string[]>([]);
+    const [agentReviewReminder, setAgentReviewReminder] = useState('');
     const [localKeyEvents, setLocalKeyEvents] = useState('');
     const [localCustomReqs, setLocalCustomReqs] = useState('');
     const [isApplyingStateDelta, setIsApplyingStateDelta] = useState(false);
@@ -486,12 +585,43 @@ export function Write() {
     const [autoSaveStatus, setAutoSaveStatus] = useState<string>('');
     const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const savedContentRef = useRef<string>(''); // 上次保存的内容快照
-    const editorRef = useRef<HTMLTextAreaElement | null>(null);
-    const editorScrollFrameRef = useRef<number | null>(null);
-    const shouldFollowGenerationRef = useRef(true);
-    const activeGenerationIdRef = useRef<string | null>(null);
+    const savedRevisionRef = useRef<string | undefined>(undefined);
+    const chapterRevision = useRef(0);
+    const contentRevision = useRef(0);
+    const appliedGeneration = useRef<string | undefined>(undefined);
+    const commitInFlight = useRef(false);
     const editorTouchYRef = useRef<number | null>(null);
     const activeSkillIdsRef = useRef<string[]>(activeSkillIds);
+
+    const selectedDraftKey = projectPath && selectedChapter
+        ? makeDraftKey(projectPath, selectedChapter.chapId)
+        : null;
+
+    const draftState = useDrafts(state => selectedDraftKey ? state[selectedDraftKey] : undefined);
+    const flushPendingDraft = useCallback(() => {
+        if (selectedDraftKey) void flushDraft(selectedDraftKey);
+    }, [selectedDraftKey]);
+    const scheduleDraftSave = useCallback((text: string) => {
+        if (selectedDraftKey && savedRevisionRef.current) {
+            queueDraft(selectedDraftKey, text, savedRevisionRef.current);
+        }
+    }, [selectedDraftKey]);
+
+    useEffect(() => {
+        setIsSidebarOpen(!singlePanel);
+        setIsLeftSidebarOpen(!isMobile);
+    }, [isMobile, singlePanel]);
+
+    useEffect(() => {
+        if (!isMobile || !(isSidebarOpen || isLeftSidebarOpen)) return;
+        const close = (e: KeyboardEvent) => {
+            if (e.key !== 'Escape' || e.defaultPrevented) return;
+            setIsSidebarOpen(false);
+            setIsLeftSidebarOpen(false);
+        };
+        window.addEventListener('keydown', close);
+        return () => window.removeEventListener('keydown', close);
+    }, [isMobile, isSidebarOpen, isLeftSidebarOpen]);
 
     useEffect(() => {
         activeSkillIdsRef.current = activeSkillIds;
@@ -501,36 +631,23 @@ export function Write() {
         setAiQualityHistory(readAiQualityHistory(aiQualityHistoryStorageKey));
     }, [aiQualityHistoryStorageKey]);
 
-    const scrollEditorToBottom = useCallback(() => {
-        if (!editorRef.current) return;
-        if (editorScrollFrameRef.current !== null) {
-            window.cancelAnimationFrame(editorScrollFrameRef.current);
-        }
-        editorScrollFrameRef.current = window.requestAnimationFrame(() => {
-            const editor = editorRef.current;
-            if (!editor) return;
-            editor.scrollTop = editor.scrollHeight;
-            editorScrollFrameRef.current = null;
-        });
-    }, []);
+    useEffect(() => () => {
+        // The Agent belongs to the application, so switching away from this page
+        // must not cancel a run. Explicit stop remains the only cancellation path.
+        flushPendingDraft();
+    }, [flushPendingDraft, projectPath]);
 
     useEffect(() => {
-        if (!isGenerating || !shouldFollowGenerationRef.current) return;
-        scrollEditorToBottom();
-    }, [content, isGenerating, scrollEditorToBottom]);
-
-    useEffect(() => () => {
-        if (editorScrollFrameRef.current !== null) {
-            window.cancelAnimationFrame(editorScrollFrameRef.current);
-        }
-    }, []);
-
-    const handleEditorScroll = useCallback(() => {
-        if (!isGenerating || !editorRef.current) return;
-        const editor = editorRef.current;
-        const distanceToBottom = editor.scrollHeight - editor.scrollTop - editor.clientHeight;
-        shouldFollowGenerationRef.current = distanceToBottom < 140;
-    }, [isGenerating]);
+        const flushIfHidden = () => {
+            if (document.visibilityState === 'hidden') flushPendingDraft();
+        };
+        document.addEventListener('visibilitychange', flushIfHidden);
+        window.addEventListener('pagehide', flushPendingDraft);
+        return () => {
+            document.removeEventListener('visibilitychange', flushIfHidden);
+            window.removeEventListener('pagehide', flushPendingDraft);
+        };
+    }, [flushPendingDraft]);
 
     // 正文滚动到顶/底时阻止事件继续传给页面，避免读文时带动整页滚动。
     const shouldTrapEditorScrollBoundary = (editor: HTMLTextAreaElement, deltaY: number) => {
@@ -577,16 +694,14 @@ export function Write() {
     const updateChapterStatus = useCallback(async (chap: OutlineNode, newStatus: string) => {
         if (!projectPath) return;
         try {
-            await invoke('update_outline_node', {
+            // Only patch the status. The outline may have been edited while this
+            // writing run was in the background.
+            const result = await invoke<GenericResult>('update_outline_node', {
                 projectPath,
                 nodeId: chap.id,
-                title: chap.title,
-                summary: chap.summary,
                 status: newStatus,
-                keyEvents: chap.key_events || [],
-                charactersInvolved: chap.characters_involved || [],
-                customRequirements: chap.custom_requirements || ''
             });
+            if (!result.success) throw new Error(result.error || '章节状态更新失败');
             // 同步更新本地大纲状态
             setOutline(prev => prev.map(vol => ({
                 ...vol,
@@ -596,6 +711,7 @@ export function Write() {
             })));
         } catch (e) {
             console.error('更新章节状态失败:', e);
+            showToast('正文已保存，但大纲状态更新失败，请重新检查章节状态。', 'warning');
         }
     }, [projectPath]);
 
@@ -619,6 +735,47 @@ export function Write() {
         const index = chaptersInVol.findIndex(c => c.id === selectedChapter.chapId) + 1;
         return index > 0 ? index : undefined;
     }, [outline, selectedChapter]);
+
+    // The backend scopes reading by the position inside this volume. The
+    // whole-book index is only used in the prose prompt and chapter labels.
+    const chapterTarget = useMemo(() => {
+        const chapterIndex = getSelectedVolumeChapterIndex();
+        if (!selectedChapter || !chapterIndex) return null;
+        return {
+            volumeTitle: selectedChapter.volTitle,
+            volumeFolder: volumeFolder(selectedChapter.volTitle),
+            chapterTitle: selectedChapter.node.title,
+            chapterId: selectedChapter.chapId,
+            chapterFilename: chapterFilename(selectedChapter.node.title),
+            chapterIndex,
+            involvedCharacters: selectedChapter.node.characters_involved || [],
+        };
+    }, [getSelectedVolumeChapterIndex, selectedChapter]);
+
+    const requestChapterContext = useCallback(async () => {
+        if (!projectPath || !chapterTarget) return null;
+        const preview = await previewChapterContext(
+            projectPath,
+            chapterTarget.volumeTitle,
+            chapterTarget.volumeFolder,
+            chapterTarget.chapterTitle,
+            chapterTarget.chapterId,
+            chapterTarget.chapterFilename,
+            chapterTarget.chapterIndex,
+            chapterTarget.involvedCharacters,
+            llmLongContextEnabled,
+            normalizeMaxTokens(llmMaxTokens),
+            effectiveActiveSkillIds,
+        );
+        const current = preview?.current_chapter;
+        if (current?.volume_folder !== chapterTarget.volumeFolder ||
+            current.chapter_id !== chapterTarget.chapterId ||
+            current.chapter_filename !== chapterTarget.chapterFilename ||
+            current.chapter_index !== chapterTarget.chapterIndex) {
+            return null;
+        }
+        return preview;
+    }, [projectPath, chapterTarget, llmLongContextEnabled, llmMaxTokens, effectiveActiveSkillIds]);
 
     const getChapterGlobalIndex = useCallback((chapterId?: string) => {
         if (!chapterId) return undefined;
@@ -647,21 +804,21 @@ export function Write() {
         return typeof target === 'number' && Number.isFinite(target) && target > 0 ? target : undefined;
     }, [contextPreview, contractDraft.targetWords]);
 
-    const getQualityContext = useCallback((): QualityContext | undefined => {
+    const getQualityContext = useCallback((preview: ChapterContextPreview | null): QualityContext => {
         const aiFlavorTerms = splitConfigLines(qualityRuleConfig.aiFlavorTerms);
-        const bridge = contextPreview?.opening_bridge?.available
-            ? contextPreview.opening_bridge.previous_tail_excerpt
+        const bridge = preview?.opening_bridge?.available
+            ? preview.opening_bridge.previous_tail_excerpt
             : undefined;
         const draftBeats = splitRequiredBeatLines(contractDraft.requiredBeats);
-        const beats = (draftBeats.length > 0 ? draftBeats : (contextPreview?.chapter_contract?.required_beats || []))
+        const beats = (contextPreview ? draftBeats : (preview?.chapter_contract?.required_beats || []))
             .map(beat => String(beat).trim())
             .filter(Boolean);
         return {
             opening_bridge_excerpt: bridge,
             required_beats: beats.length > 0 ? beats : undefined,
-            character_states: contextPreview?.characters,
-            plot_threads: contextPreview?.active_plot_threads,
-            timelines: contextPreview?.timelines,
+            character_states: preview?.characters,
+            plot_threads: [...(preview?.closed_plot_threads || []), ...(preview?.active_plot_threads || [])],
+            timelines: preview?.timelines,
             rule_config: {
                 ai_flavor_check_enabled: qualityRuleConfig.aiFlavorCheckEnabled,
                 ai_flavor_terms: aiFlavorTerms,
@@ -707,15 +864,7 @@ export function Write() {
     }), [contextPreview, getSelectedChapterIndex, qualityReport, selectedChapter]);
 
     const resetContractDraftFromPreview = useCallback((preview: ChapterContextPreview) => {
-        const contract = preview.chapter_contract;
-        setContractDraft({
-            targetWords: contract?.target_words ? String(contract.target_words) : '',
-            sceneFunction: contract?.scene_function || '',
-            emotionalTarget: contract?.emotional_target || '',
-            requiredBeats: splitRequiredBeatLines((contract?.required_beats || []).join('\n')).join('\n'),
-            forbiddenMoves: (contract?.forbidden_moves || []).join('\n'),
-            endingHook: contract?.ending_hook || '',
-        });
+        setContractDraft(contractFields(preview));
         setIsContractConfirmed(false);
         setConfirmedContextSignature(null);
         setConfirmedContractAt(null);
@@ -723,6 +872,7 @@ export function Write() {
     }, []);
 
     const updateContractDraft = useCallback((patch: Partial<typeof contractDraft>) => {
+        chapterRevision.current += 1;
         setContractDraft(prev => ({ ...prev, ...patch }));
         setIsContractConfirmed(false);
         setConfirmedContextSignature(null);
@@ -754,17 +904,20 @@ export function Write() {
     }, [contextPreview, contractDraft, confirmedContractAt]);
 
     const buildContextConfirmationSignature = useCallback((preview: ChapterContextPreview | null = contextPreview) => {
-        if (!preview || !selectedChapter) return '';
+        if (!preview || !selectedChapter || !chapterTarget) return '';
         return JSON.stringify({
+            project: projectPath,
             chapter_id: selectedChapter.chapId,
             volume_id: selectedChapter.volId,
+            chapter_index: chapterTarget.chapterIndex,
             context_hash: preview.budget?.hash || '',
             context_version: preview.context_pack_version,
             prompt_version: WRITING_PROMPT_VERSION,
             long_context: llmLongContextEnabled,
+            max_output_tokens: normalizeMaxTokens(llmMaxTokens),
             active_skill_ids: activeSkillSignature,
         });
-    }, [activeSkillSignature, contextPreview, llmLongContextEnabled, selectedChapter]);
+    }, [activeSkillSignature, chapterTarget, contextPreview, llmLongContextEnabled, llmMaxTokens, projectPath, selectedChapter]);
 
     const isCurrentContractConfirmed = Boolean(
         isContractConfirmed
@@ -798,6 +951,7 @@ export function Write() {
         nextContent?: string
     ) => {
         if (!projectPath) return null;
+        const revision = contentRevision.current;
         setIsCheckingStateDeltaSync(true);
         try {
             const status = await checkStateDeltaSync(
@@ -806,7 +960,7 @@ export function Write() {
                 chapterTitle,
                 nextContent ?? content
             );
-            setStateDeltaSyncStatus(status);
+            if (revision === contentRevision.current) setStateDeltaSyncStatus(status);
             return status;
         } finally {
             setIsCheckingStateDeltaSync(false);
@@ -868,6 +1022,7 @@ export function Write() {
 
     const handlePreviewStateDelta = useCallback(async () => {
         if (!projectPath || !selectedChapter || !content.trim()) return;
+        const revision = contentRevision.current;
         setIsPreviewingStateDelta(true);
         setStateDeltaError('');
         try {
@@ -884,7 +1039,8 @@ export function Write() {
                 llmDebugEnabled,
                 normalizeMaxTokens(llmMaxTokens)
             );
-            if (!report) {
+            if (revision !== contentRevision.current) return;
+            if (!report || report.chapter_ref !== selectedChapter.volTitle + ' - ' + selectedChapter.node.title) {
                 setStateDeltaReport(null);
                 setSelectedStateDeltaIndices([]);
                 setStateDeltaApplyReport(null);
@@ -892,14 +1048,7 @@ export function Write() {
                 return;
             }
             setStateDeltaReport(report);
-            setStateDeltaSyncStatus({
-                version: 1,
-                chapter_ref: report.chapter_ref,
-                status: 'none',
-                current_hash: report.content_hash || '',
-                applied_count: 0,
-                message: '已基于当前正文重新生成候选，确认写入后会记录同步版本。',
-            });
+            void refreshStateDeltaSync();
             setStateDeltaRollbackReport(null);
             setSelectedStateDeltaIndices(report.candidates
                 .map((candidate, index) => candidate.validation_status === 'blocked' ? -1 : index)
@@ -908,6 +1057,7 @@ export function Write() {
             setRightPanelMode('memory');
             showToast(`已生成 ${report.candidates.length} 条候选状态变化`, 'success');
         } catch (error) {
+            if (revision !== contentRevision.current) return;
             setStateDeltaReport(null);
             setSelectedStateDeltaIndices([]);
             setStateDeltaApplyReport(null);
@@ -915,28 +1065,36 @@ export function Write() {
         } finally {
             setIsPreviewingStateDelta(false);
         }
-    }, [content, fallbackEndpoint, fallbackModel, llmApiKey, llmDebugEnabled, llmMaxTokens, llmModel, llmProxyEnabled, llmProxyUrl, projectPath, selectedChapter]);
+    }, [content, fallbackEndpoint, fallbackModel, llmApiKey, llmDebugEnabled, llmMaxTokens, llmModel, llmProxyEnabled, llmProxyUrl, projectPath, refreshStateDeltaSync, selectedChapter]);
 
     const runQualityCheck = useCallback(async (options?: {
         content?: string;
         rawContent?: string;
         expectStoryTags?: boolean;
         finishReason?: string;
-        applyRecoveredStory?: boolean;
         notify?: boolean;
     }) => {
         if (!selectedChapter) return null;
+        const revision = contentRevision.current;
         setIsCheckingQuality(true);
         setQualityError('');
         try {
+            const preview = await requestChapterContext();
+            if (revision !== contentRevision.current) return null;
+            if (!preview) {
+                setQualityError('未能读取当前章节的历史资料，请检查章节定位后重试。');
+                setIsQualityStale(true);
+                return null;
+            }
             const report = await checkWriteQuality(
                 options?.content ?? content,
                 options?.rawContent,
-                getQualityTargetWords(),
+                getQualityTargetWords() ?? preview.chapter_contract?.target_words,
                 options?.expectStoryTags ?? false,
                 options?.finishReason,
-                getQualityContext()
+                getQualityContext(preview)
             );
+            if (revision !== contentRevision.current) return null;
             if (!report) {
                 setQualityError('质检报告生成失败');
                 return null;
@@ -949,32 +1107,25 @@ export function Write() {
             }
             setRightPanelMode('review');
 
-            // 生成流没有捕获到 <story> 时，用后端兜底正文回填，避免编辑器空白。
-            if (options?.applyRecoveredStory && report.story_text && report.story_text.trim()) {
-                const recovered = report.story_text.trim();
-                if (recovered !== content.trim()) {
-                    setContent(recovered);
-                    setIsDirty(true);
-                }
-            }
-
             if (report.status === 'blocked') {
                 showToast('质检发现阻断项，本章不会自动写入长期记忆', 'warning');
             }
             if (report.status !== 'blocked' && options?.notify) {
-                showToast(report.status === 'pass' ? '质检完成：通过' : '质检完成：有提醒', report.status === 'pass' ? 'success' : 'warning');
+                const clean = report.status === 'pass' && !agentReviewReminder;
+                showToast(clean ? '本地质检通过' : '仍有待核对项，请查看生成复核', clean ? 'success' : 'warning');
             }
             return report;
         } catch (error) {
-            setQualityError(String(error));
+            if (revision === contentRevision.current) setQualityError(String(error));
             return null;
         } finally {
             setIsCheckingQuality(false);
         }
-    }, [aiQualityReport, content, getQualityContext, getQualityTargetWords, selectedChapter]);
+    }, [agentReviewReminder, aiQualityReport, content, getQualityContext, getQualityTargetWords, requestChapterContext, selectedChapter]);
 
     const handleAiQualityReview = useCallback(async () => {
         if (!selectedChapter || !content.trim()) return;
+        const revision = contentRevision.current;
         if (!llmApiKey.trim()) {
             showToast('请先在设置页填写 API Key，再进行 AI 复检', 'warning');
             return;
@@ -990,6 +1141,12 @@ export function Write() {
         setIsAiReviewingQuality(true);
         setAiQualityError('');
         try {
+            const preview = await requestChapterContext();
+            if (revision !== contentRevision.current) return;
+            if (!preview) {
+                setAiQualityError('未能读取当前章节的历史资料，请检查章节定位后重试。');
+                return;
+            }
             const report = await aiReviewWriteQuality(
                 projectPath,
                 fallbackEndpoint,
@@ -997,12 +1154,13 @@ export function Write() {
                 llmModel || fallbackModel,
                 content,
                 latestLocalReport,
-                getQualityContext(),
+                getQualityContext(preview),
                 llmProxyEnabled,
                 llmProxyUrl,
                 llmDebugEnabled,
                 Math.min(normalizeMaxTokens(llmMaxTokens), 8192)
             );
+            if (revision !== contentRevision.current) return;
             if (!report) {
                 setAiQualityError('AI 复检失败，请查看模型调试日志或稍后重试');
                 return;
@@ -1033,19 +1191,21 @@ export function Write() {
                 report.status === 'pass' && !aiAdjustedRequiredBeats ? 'success' : 'warning',
             );
         } catch (error) {
-            setAiQualityError(String(error));
+            if (revision === contentRevision.current) setAiQualityError(String(error));
         } finally {
             setIsAiReviewingQuality(false);
-            setRightPanelMode('review');
+            if (revision === contentRevision.current) setRightPanelMode('review');
         }
-    }, [aiQualityHistoryStorageKey, content, fallbackEndpoint, fallbackModel, getQualityContext, isQualityStale, llmApiKey, llmDebugEnabled, llmMaxTokens, llmModel, llmProxyEnabled, llmProxyUrl, projectPath, qualityReport, runQualityCheck, selectedChapter]);
+    }, [aiQualityHistoryStorageKey, content, fallbackEndpoint, fallbackModel, getQualityContext, isQualityStale, llmApiKey, llmDebugEnabled, llmMaxTokens, llmModel, llmProxyEnabled, llmProxyUrl, projectPath, qualityReport, requestChapterContext, runQualityCheck, selectedChapter]);
 
     // 内容变更处理：标记 dirty + 重置自动保存计时器
     const handleContentChange = useCallback((newContent: string) => {
+        contentRevision.current += 1;
+        setAgentReviewReminder('');
         setContent(newContent);
-        if (newContent !== savedContentRef.current) {
-            setIsDirty(true);
-        }
+        scheduleDraftSave(newContent);
+        setAutoSaveStatus('');
+        setIsDirty(newContent !== savedContentRef.current);
         if (qualityReport) {
             setIsQualityStale(true);
         }
@@ -1075,36 +1235,54 @@ export function Write() {
             // 触发自动保存
             setAutoSaveStatus('saving');
         }, 30000); // 30秒无操作自动保存
-    }, [aiQualityReport, qualityReport, stateDeltaReport, stateDeltaSyncStatus]);
+    }, [aiQualityReport, qualityReport, scheduleDraftSave, selectedChapter, stateDeltaReport, stateDeltaSyncStatus]);
 
-    // 自动保存执行
+    // Keep the revision of the last successful write even if typing continued
+    // during IPC. Only clear the exact draft that was submitted.
+    const commitContent = useCallback(async () => {
+        const expected = savedRevisionRef.current;
+        if (!projectPath || !selectedChapter || !selectedDraftKey || !expected || commitInFlight.current) return false;
+        const revision = contentRevision.current;
+        const draftId = useDrafts.getState()[selectedDraftKey]?.draft?.id;
+        const volume = volumeFolder(selectedChapter.volTitle);
+        commitInFlight.current = true;
+        try {
+            const result = await saveChapterVersioned(projectPath, volume, chapterFilename(selectedChapter.node.title), content, expected, selectedChapter.chapId);
+            if (!result.success || !result.revision) {
+                showToast(result.error || '保存失败，已保留本地编辑稿。', 'error');
+                return false;
+            }
+            savedContentRef.current = content;
+            savedRevisionRef.current = result.revision;
+            const latest = useDrafts.getState()[selectedDraftKey]?.draft;
+            if (revision !== contentRevision.current || latest?.id !== draftId) {
+                if (latest?.baseRevision === expected && latest.id !== draftId)
+                    queueDraft(selectedDraftKey, latest.content, result.revision);
+                return false;
+            }
+            setIsDirty(false);
+            if (latest?.content === content) {
+                const id = latest.generationId;
+                if (id && useAppStore.getState().agentRuns[id]?.status === 'unsaved')
+                    useAppStore.getState().updateAgentRun(id, { status: 'completed', stage: 'completed' });
+                clearDraft(selectedDraftKey, draftId);
+            }
+            return true;
+        } finally {
+            commitInFlight.current = false;
+        }
+    }, [content, projectPath, selectedChapter, selectedDraftKey]);
+
     useEffect(() => {
-        if (autoSaveStatus !== 'saving') return;
-        if (!projectPath || !selectedChapter || !isDirty || isGenerating) {
+        if (autoSaveStatus !== 'saving' || commitInFlight.current) return;
+        if (!selectedChapter || !isDirty || isGenerating || isSaving) {
             setAutoSaveStatus('');
             return;
         }
-        const doAutoSave = async () => {
-            try {
-                const chap = selectedChapter.node;
-                const volTitle = selectedChapter.volTitle;
-                const filename = `${chap.title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
-                const volname = volTitle.replace(/[\\/:*?"<>|]/g, '_');
-                await invoke('save_chapter', { projectPath, volume: volname, filename, content });
-                savedContentRef.current = content;
-                setIsDirty(false);
-                setAutoSaveStatus('saved');
-                setTimeout(() => setAutoSaveStatus(''), 3000);
-                // 自动保存时也同步更新章节状态（有内容则标记已完成）
-                if (content.trim().length > 0 && chap.status !== 'completed') {
-                    await updateChapterStatus(chap, 'completed');
-                }
-            } catch {
-                setAutoSaveStatus('');
-            }
-        };
-        doAutoSave();
-    }, [autoSaveStatus, projectPath, selectedChapter, content, isDirty, isGenerating]);
+        void commitContent().then(saved => {
+            setAutoSaveStatus(saved ? 'saved' : '');
+        });
+    }, [autoSaveStatus, selectedChapter, content, isDirty, isGenerating, isSaving, commitContent]);
 
     // 清理计时器
     useEffect(() => {
@@ -1175,6 +1353,10 @@ export function Write() {
 
     // 选择章节并尝试从本地读取已有内容
     const handleSelectChapter = async (vol: OutlineNode, chap: OutlineNode) => {
+        if (isGenerating || isApplyingStateDelta || isRollingBackStateDelta || isSaving || commitInFlight.current) {
+            showToast('当前章节仍在生成或保存，请等待完成后切换。', 'warning');
+            return;
+        }
         // 未保存变更提醒
         if (isDirty && selectedChapter) {
             const confirmed = await appConfirm({
@@ -1186,6 +1368,19 @@ export function Write() {
             });
             if (!confirmed) return;
         }
+        chapterRevision.current += 1;
+        flushPendingDraft();
+        const revision = ++contentRevision.current;
+        if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
+        setAutoSaveStatus('');
+        setContent('');
+        setAgentActions([]);
+        setAgentReviewReminder('');
+        savedContentRef.current = '';
+        savedRevisionRef.current = undefined;
+        appliedGeneration.current = undefined;
+        setReadError('');
+        setIsReading(true);
         setSelectedChapter({ volId: vol.id, chapId: chap.id, node: chap, volTitle: vol.title });
         setLocalKeyEvents(chap.key_events?.join('\n') || '');
         setLocalCustomReqs(chap.custom_requirements || '');
@@ -1226,50 +1421,65 @@ export function Write() {
         if (!projectPath) return;
 
         try {
-            // 这里我们以 node.id 作为物理文件名（后端需要去掉连字符或者统一约定，暂时使用 uuid 的前缀或是特定的命名，为了演示方便，假设物理存储名为 chap.id + .md）
-            // 更好的做法是章节按其标题或序号命名，目前假设调用 read_chapter
-            // volume 我们传 vol.title 作为卷目录，filename 传 chap.title + ".md"
-            const filename = `${chap.title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
-            const volname = vol.title.replace(/[\\/:*?"<>|]/g, '_');
+            const filename = chapterFilename(chap.title);
+            const volname = volumeFolder(vol.title);
 
-            const res = await invoke<any>('read_chapter', {
-                projectPath,
-                volume: volname,
-                filename: filename
-            });
-
-            if (res.success && res.data) {
-                setContent(res.data);
-                savedContentRef.current = res.data;
-                void checkStateDeltaSyncForChapter(vol.title, chap.title, res.data);
-            } else {
-                setContent('');
-                savedContentRef.current = '';
-                setStateDeltaSyncStatus(null);
+            const key = makeDraftKey(projectPath, chap.id);
+            const [res, draft] = await Promise.all([readChapterVersioned(projectPath, volname, filename), readDraft(key)]);
+            if (revision !== contentRevision.current) return;
+            if (!res.success || !res.revision || typeof res.data !== 'string') throw new Error(res.error || '无法读取章节版本');
+            const persisted = res.data;
+            let next = persisted;
+            if (draft && draft.content !== persisted) {
+                if (draft.baseRevision === res.revision) {
+                    next = draft.content;
+                } else {
+                    const restore = await appConfirm({
+                        title: '正文版本已变化',
+                        message: '磁盘正文在草稿创建后发生了变化。要把本地草稿载入编辑器吗？',
+                        details: ['载入后可检查草稿再保存。取消会打开磁盘正文并保留草稿，编辑正文会更新本地草稿。'],
+                        variant: 'warning',
+                        confirmText: '载入草稿',
+                    });
+                    if (revision !== contentRevision.current) return;
+                    if (restore) next = draft.content;
+                }
             }
+            if (draft?.generationId && draft.baseRevision !== res.revision) appliedGeneration.current = draft.generationId;
+            savedRevisionRef.current = res.revision;
+            savedContentRef.current = persisted;
+            setContent(next);
+            setIsDirty(next !== persisted);
+            void checkStateDeltaSyncForChapter(vol.title, chap.title, next);
         } catch (err) {
-            console.error('读取章节内容失败', err);
-            setContent('');
-            savedContentRef.current = '';
-            setStateDeltaSyncStatus(null);
+            if (revision === contentRevision.current) setReadError(String(err));
+        } finally {
+            if (revision === contentRevision.current) setIsReading(false);
         }
     };
 
-    // 从大纲编辑器跳转时，自动选中待定章节
     useEffect(() => {
-        if (!pendingChapterId || outline.length === 0) return;
+        if (!projectPath || outline.length === 0 || (!pendingChapterId && selectedChapter)) return;
+        const id = pendingChapterId || Object.values(useAppStore.getState().agentRuns).find(r => r.projectPath === projectPath && r.status === 'running')?.chapterId
+            || sessionStorage.getItem('writing:chapter:' + projectPath);
+        if (!id) return;
         for (const vol of outline) {
-            const chap = vol.children?.find(c => c.id === pendingChapterId);
+            const chap = vol.children?.find(c => c.id === id);
             if (chap) {
-                handleSelectChapter(vol, chap);
+                void handleSelectChapter(vol, chap);
                 break;
             }
         }
-        setPendingChapterId(null);
-    }, [pendingChapterId, outline]);
+        if (pendingChapterId) setPendingChapterId(null);
+    }, [pendingChapterId, outline, projectPath]);
+
+    useEffect(() => {
+        if (projectPath && selectedChapter) sessionStorage.setItem('writing:chapter:' + projectPath, selectedChapter.chapId);
+    }, [projectPath, selectedChapter]);
 
     const handleSave = async () => {
         if (!projectPath || !selectedChapter) return;
+        const revision = contentRevision.current;
 
         // 手动保存时，清除自动保存计时器，避免重复保存
         if (autoSaveTimerRef.current) {
@@ -1281,9 +1491,6 @@ export function Write() {
         setIsSaving(true);
         try {
             const chap = selectedChapter.node;
-            const volTitle = selectedChapter.volTitle;
-            const filename = `${chap.title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
-            const volname = volTitle.replace(/[\\/:*?"<>|]/g, '_');
             const latestQuality = (!qualityReport || isQualityStale)
                 ? await runQualityCheck({ content, expectStoryTags: false })
                 : qualityReport;
@@ -1303,15 +1510,8 @@ export function Write() {
             );
             const canUpdateMemory = latestCombinedStatus === 'pass';
 
-            await invoke('save_chapter', {
-                projectPath,
-                volume: volname,
-                filename: filename,
-                content
-            });
-
-            savedContentRef.current = content;
-            setIsDirty(false);
+            if (revision !== contentRevision.current) return;
+            if (!await commitContent()) return;
             void refreshStateDeltaSync(content);
             showToast(
                 canUpdateMemory
@@ -1321,7 +1521,7 @@ export function Write() {
             );
 
             // 更新大纲中章节状态为"已完成"
-            await updateChapterStatus(chap, 'completed');
+            if (content.trim()) await updateChapterStatus(chap, 'completed');
 
             if (!canUpdateMemory) {
                 return;
@@ -1366,6 +1566,11 @@ export function Write() {
 
     const handleApplyStateDelta = useCallback(async () => {
         if (!projectPath || !stateDeltaReport) return;
+        const revision = contentRevision.current;
+        if (savedContentRef.current !== content) {
+            showToast('请先保存当前正文，再确认写入长期记忆。', 'warning');
+            return;
+        }
         if (selectedStateDeltaIndices.length === 0) {
             showToast('请先选择要写入的状态变化候选', 'warning');
             return;
@@ -1374,6 +1579,7 @@ export function Write() {
         setStateDeltaError('');
         try {
             const report = await applyStateDelta(projectPath, stateDeltaReport, selectedStateDeltaIndices);
+            if (revision !== contentRevision.current) return;
             if (!report) {
                 setStateDeltaError('状态变化写入失败');
                 showToast('状态变化写入失败', 'error');
@@ -1382,30 +1588,23 @@ export function Write() {
             setStateDeltaApplyReport(report);
             setStateDeltaRollbackReport(null);
             setSelectedStateDeltaIndices([]);
-            if (report.content_hash) {
-                setStateDeltaSyncStatus({
-                    version: 1,
-                    chapter_ref: report.chapter_ref,
-                    status: 'synced',
-                    current_hash: report.content_hash,
-                    recorded_hash: report.content_hash,
-                    applied_count: report.applied_count,
-                    message: '正文与已写入状态一致。',
-                });
-            } else {
-                void refreshStateDeltaSync();
-            }
+            // The sync record carries the cumulative count for this revision.
+            // The current batch may only contain already confirmed changes.
+            await refreshStateDeltaSync();
+            if (revision !== contentRevision.current) return;
             if (report.applied_count > 0) {
                 showToast(`已写入 ${report.applied_count} 条状态变化，新增 ${report.created_count}，更新 ${report.updated_count}`, 'success');
+            } else if (report.skipped.filter(item => item.action === 'already_applied').length === report.requested_count) {
+                showToast('所选变化已确认，本次已跳过重复项。', 'success');
             } else {
                 showToast('没有可写入的状态变化，请检查候选校验结果', 'warning');
             }
         } catch (error) {
-            setStateDeltaError(String(error));
+            if (revision === contentRevision.current) setStateDeltaError(String(error));
         } finally {
             setIsApplyingStateDelta(false);
         }
-    }, [projectPath, refreshStateDeltaSync, selectedStateDeltaIndices, stateDeltaReport]);
+    }, [content, projectPath, refreshStateDeltaSync, selectedStateDeltaIndices, stateDeltaReport]);
 
     const handleRollbackStateDelta = useCallback(async () => {
         if (!projectPath || !selectedChapter) return;
@@ -1470,41 +1669,36 @@ export function Write() {
     };
 
     const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
+    const generationBusy = isReading || !!readError || isGenerating || isCheckingQuality || isAiReviewingQuality
+        || isLoadingContextPreview || isSaving || isApplyingStateDelta || isRollingBackStateDelta
+        || isGeneratingSummary || isPreviewingStateDelta || autoSaveStatus === 'saving';
 
     const handlePreviewContext = useCallback(async () => {
-        if (!projectPath || !selectedChapter) return;
-        const chapIndex = getSelectedVolumeChapterIndex();
+        if (!projectPath || !selectedChapter) return false;
+        const revision = chapterRevision.current;
         setIsLoadingContextPreview(true);
         setContextPreviewError('');
         try {
-            const preview = await previewChapterContext(
-                projectPath,
-                selectedChapter.volTitle,
-                selectedChapter.volTitle.replace(/[\\/:*?"<>|]/g, '_'),
-                selectedChapter.node.title,
-                selectedChapter.chapId,
-                chapterFilename(selectedChapter.node.title),
-                chapIndex,
-                selectedChapter.node.characters_involved || [],
-                llmLongContextEnabled,
-                normalizeMaxTokens(llmMaxTokens),
-                effectiveActiveSkillIds
-            );
+            const preview = await requestChapterContext();
+            if (revision !== chapterRevision.current) return false;
             if (!preview) {
                 setContextPreview(null);
                 setContextPreviewError('上下文预览生成失败');
-                return;
+                return false;
             }
             setContextPreview(preview);
             resetContractDraftFromPreview(preview);
             setRightPanelMode('review');
+            return true;
         } catch (error) {
+            if (revision !== chapterRevision.current) return false;
             setContextPreview(null);
             setContextPreviewError(String(error));
+            return false;
         } finally {
             setIsLoadingContextPreview(false);
         }
-    }, [effectiveActiveSkillIds, projectPath, selectedChapter, getSelectedVolumeChapterIndex, llmLongContextEnabled, llmMaxTokens, resetContractDraftFromPreview]);
+    }, [projectPath, selectedChapter, requestChapterContext, resetContractDraftFromPreview]);
 
     const handleGenerateArcSummary = async () => {
         if (!selectedChapter || !projectPath) return;
@@ -1536,19 +1730,12 @@ export function Write() {
         setIsGeneratingSummary(true);
         setAgentActions([]);
 
+        let stopProgress: (() => void) | undefined;
         try {
-            const unlistenToken = await listen<string>('chat-token', () => { });
-            const unlistenAction = await listen<string>('agent-action', (event) => {
+            stopProgress = await listen<string>('kb-extract-progress', event => {
                 setAgentActions(prev => [...prev, event.payload]);
             });
-            const unlistenDone = await listen<string>('chat-done', () => {
-                setIsGeneratingSummary(false);
-                unlistenToken();
-                unlistenAction();
-                unlistenDone();
-            });
-
-            const result = await invoke<any>('generate_tiered_summary', {
+            const result = await invoke<{ success: boolean; error?: string }>('generate_tiered_summary', {
                 projectPath,
                 volume: volDir,
                 tier: 1,
@@ -1563,15 +1750,14 @@ export function Write() {
                 maxTokens: normalizeMaxTokens(llmMaxTokens),
             });
 
-            if (result) {
-                await appAlert({ title: '弧摘要已生成', message: '已存入层级索引。', variant: 'success' });
-            } else {
-                await appAlert({ title: '弧摘要生成失败', message: '后端未返回有效结果。', variant: 'error' });
-            }
+            if (!result?.success) throw new Error(result?.error || '后端未返回有效结果。');
+            await appAlert({ title: '弧摘要已生成', message: '已存入层级索引。', variant: 'success' });
         } catch (err) {
             console.error('弧摘要生成失败', err);
-            setIsGeneratingSummary(false);
             await appAlert({ title: '弧摘要生成失败', message: String(err), variant: 'error' });
+        } finally {
+            stopProgress?.();
+            setIsGeneratingSummary(false);
         }
     };
 
@@ -1580,8 +1766,9 @@ export function Write() {
 
         if (!contextPreview) {
             setRightPanelMode('review');
-            await handlePreviewContext();
-            showToast('已生成上下文预览，请确认本章契约后再开始生成', 'warning');
+            if (await handlePreviewContext()) {
+                showToast('已生成上下文预览，请确认本章契约后再开始生成', 'warning');
+            }
             return null;
         }
 
@@ -1591,217 +1778,139 @@ export function Write() {
             return null;
         }
 
-        if (contextPreviewStale) {
-            setRightPanelMode('review');
-            showToast('上下文预览已标记为过期，请刷新并重新确认契约后再生成', 'warning');
-            return null;
+        const chapter = chapterRevision.current;
+        const revision = contentRevision.current;
+        setIsLoadingContextPreview(true);
+        try {
+            const latest = await requestChapterContext();
+            if (chapter !== chapterRevision.current || revision !== contentRevision.current) return null;
+            if (!latest?.budget?.hash) {
+                setContextPreviewError('无法核对前文，请刷新上下文预览后重试。');
+                setRightPanelMode('review');
+                return null;
+            }
+            setContextPreviewError('');
+            if (buildContextConfirmationSignature(latest) !== confirmedContextSignature) {
+                const prior = contractFields(contextPreview);
+                const refreshed = contractFields(latest);
+                // Refresh defaults, preserving changes made by the author.
+                for (const key of Object.keys(prior) as Array<keyof typeof prior>) {
+                    if (contractDraft[key] !== prior[key]) refreshed[key] = contractDraft[key];
+                }
+                setContextPreview(latest);
+                setContractDraft(refreshed);
+                setIsContractConfirmed(false);
+                setConfirmedContextSignature(null);
+                setConfirmedContractAt(null);
+                setContextPreviewStale(true);
+                setIsQualityStale(true);
+                setIsAiQualityStale(true);
+                setRightPanelMode('review');
+                showToast('前情或章节资料有变化，已更新预览，请复核并重新确认契约。', 'warning');
+                return null;
+            }
+            return latest;
+        } finally {
+            setIsLoadingContextPreview(false);
         }
-
-        return true;
     };
 
     const runChapterAgentGeneration = async (options: {
         prompt: string;
         systemPrompt: string;
-        confirmedContextPack: ChapterContextPreview | null;
-        involvedChars: string[];
-        volumeChapIndex: number;
-        clearEditorBeforeStart: boolean;
+        confirmedContextPack: ReturnType<typeof buildChapterConfirmation>;
         mode: 'write' | 'quality-repair';
     }) => {
-        if (!selectedChapter || !projectPath) return;
-
-        shouldFollowGenerationRef.current = true;
-        setGenerationMode(options.mode);
-        if (options.clearEditorBeforeStart) {
-            setContent(''); // 普通生成会覆盖旧稿；质检修复保留旧稿直到新正文流入。
-        }
-        scrollEditorToBottom();
-        setAgentActions([]); // 清空思考日志
-        setQualityReport(null);
+        if (!selectedChapter || !projectPath || !chapterTarget || !selectedDraftKey || !savedRevisionRef.current) return;
+        if (chapterRun(useAppStore.getState().agentRuns, projectPath, selectedChapter.chapId)?.status === 'running') return;
+        contentRevision.current++;
+        if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
+        setAutoSaveStatus('');
         setQualityError('');
-        setIsQualityStale(false);
-        setQualityCheckedAt('');
-        setAiQualityReport(null);
-        setAiQualityError('');
-        setIsAiQualityStale(false);
-        setAiQualityCheckedAt('');
-
-        // 更新大纲中章节状态为"进行中"
-        await updateChapterStatus(selectedChapter.node, 'in_progress');
-        const generationId = createAgentGenerationId();
-        activeGenerationIdRef.current = generationId;
-        setIsGenerating(true);
+        setAgentActions([]);
         setIsCancellingGeneration(false);
-        setIsAgentRunStarted(false);
-
-        const unlisteners: Array<() => void> = [];
-        const cleanupListeners = () => {
-            while (unlisteners.length > 0) {
-                const unlisten = unlisteners.pop();
-                try {
-                    unlisten?.();
-                } catch (error) {
-                    console.warn('清理生成监听器失败', error);
-                }
-            }
-        };
-
-        try {
-            // 注册运行级事件监听器，避免同一应用内其他生成任务串流到当前章节。
-            let isInStory = false;
-            let fullText = ''; // 缓存完整原始文本用于解析标签
-            let lastEventSequence = 0;
-            let reasoningChunkCount = 0;
-
-            const appendGenerationToken = (token: string) => {
-                fullText += token;
-
-                // 简单的流式标签检测
-                if (!isInStory && fullText.includes('<story>')) {
-                    isInStory = true;
-                    // 取 <story> 之后的内容
-                    const afterTag = fullText.split('<story>').pop() || '';
-                    // 检查是否同时包含 </story>
-                    if (afterTag.includes('</story>')) {
-                        isInStory = false;
-                        const storyContent = afterTag.split('</story>')[0];
-                        setContent(storyContent);
-                    } else {
-                        setContent(afterTag);
-                    }
-                    return;
-                }
-
-                if (isInStory) {
-                    // 检查累积文本中是否出现了 </story>（可能跨 token 拆分）
-                    if (fullText.includes('</story>')) {
-                        isInStory = false;
-                        // 从完整文本中提取 <story>...</story> 之间的内容
-                        const afterOpen = fullText.split('<story>').pop() || '';
-                        const storyContent = afterOpen.split('</story>')[0];
-                        setContent(storyContent);
-                    } else {
-                        setContent(prev => prev + token);
-                    }
-                }
-            };
-
-            const unlistenRun = await listen<AgentRunEvent>('agent-run-event', (event) => {
-                const runEvent = event.payload;
-                if (runEvent.generation_id !== generationId || runEvent.sequence <= lastEventSequence) return;
-                lastEventSequence = runEvent.sequence;
-
-                if (runEvent.event_type === 'started') {
-                    setIsAgentRunStarted(true);
-                    return;
-                }
-                if (runEvent.event_type === 'action' && typeof runEvent.payload === 'string') {
-                    setAgentActions(prev => [...prev, runEvent.payload as string]);
-                    return;
-                }
-                if (runEvent.event_type === 'token' && typeof runEvent.payload === 'string') {
-                    appendGenerationToken(runEvent.payload);
-                    return;
-                }
-                if (runEvent.event_type === 'reasoning') {
-                    reasoningChunkCount++;
-                    // 每收到首个和每 80 个 chunk 更新一次提示，避免刷屏
-                    if (reasoningChunkCount === 1 || reasoningChunkCount % 80 === 0) {
-                        setAgentActions(prev => {
-                            const tag = '💭 模型深度思考中';
-                            const filtered = prev.filter(a => !a.startsWith(tag));
-                            return [...filtered, `${tag}（已接收 ${reasoningChunkCount} 个思维片段...）`];
-                        });
-                    }
-                    return;
-                }
-                if (runEvent.event_type === 'done') {
-                    const status = typeof runEvent.payload === 'object' ? runEvent.payload.status : 'completed';
-                    if (status === 'cancelled') setQualityError('生成已取消');
-                    activeGenerationIdRef.current = null;
-                    setIsAgentRunStarted(false);
-                    setIsCancellingGeneration(false);
-                    setIsGenerating(false);
-                    cleanupListeners();
-                }
-            });
-            unlisteners.push(unlistenRun);
-
-            // 触发 AI Agent 带有自主思考和查阅能力的流式生成
-            const result = await invoke<any>('agent_write', {
-                generationId,
-                projectPath,
-                endpoint: fallbackEndpoint,
-                apiKey: llmApiKey || '',
-                model: llmModel || fallbackModel,
-                proxyEnabled: llmProxyEnabled,
-                proxyUrl: llmProxyUrl,
-                llmDebugEnabled,
-                llmLongContextEnabled,
-                volumeTitle: selectedChapter.volTitle,
-                volumeFolder: selectedChapter.volTitle.replace(/[\\/:*?"<>|]/g, '_'),
-                chapterTitle: selectedChapter.node.title,
-                chapterId: selectedChapter.chapId,
-                chapterFilename: chapterFilename(selectedChapter.node.title),
-                chapterIndex: options.volumeChapIndex,
-                involvedCharacters: options.involvedChars,
-                confirmedContextPack: options.confirmedContextPack ? JSON.stringify(options.confirmedContextPack) : null,
-                systemPrompt: options.systemPrompt,
-                userPrompt: options.prompt,
-                temperature: 0.8,
-                maxTokens: normalizeMaxTokens(llmMaxTokens),
-                maxToolRounds: null,
-                skillIds: effectiveActiveSkillIds.length > 0 ? effectiveActiveSkillIds : null
-            });
-
-            if (result?.success && typeof result.data === 'string') {
-                await runQualityCheck({
-                    content: '',
-                    rawContent: result.data,
-                    expectStoryTags: true,
-                    finishReason: 'ok',
-                    applyRecoveredStory: true,
-                });
-            } else if (result?.error) {
-                setQualityError(`生成失败，未运行质检：${result.error}`);
-            }
-
-        } catch (err) {
-            console.error('生成失败', err);
-            setContent(prev => prev + '\n\n[AI 生成发生错误: ' + err + ']');
-        } finally {
-            cleanupListeners();
-            activeGenerationIdRef.current = null;
-            setIsAgentRunStarted(false);
-            setIsCancellingGeneration(false);
-            setIsGenerating(false);
-        }
+        if (isMobile) setIsSidebarOpen(false);
+        const generationId = createAgentGenerationId();
+        flushPendingDraft();
+        updateAgentRun(generationId, {
+            projectPath, chapterId: selectedChapter.chapId, mode: options.mode, semanticReview,
+            baseRevision: savedRevisionRef.current,
+            baseDraftId: useDrafts.getState()[selectedDraftKey]?.draft?.id,
+        });
+        await runWritingCommand(generationId, {
+            autoRevise,
+            semanticReview,
+            resumeResearch,
+            generationId,
+            projectPath,
+            endpoint: fallbackEndpoint,
+            apiKey: llmApiKey || '',
+            model: llmModel || fallbackModel,
+            proxyEnabled: llmProxyEnabled,
+            proxyUrl: llmProxyUrl,
+            llmDebugEnabled,
+            llmLongContextEnabled,
+            ...chapterTarget,
+            confirmedContextPack: JSON.stringify(options.confirmedContextPack),
+            systemPrompt: options.systemPrompt,
+            userPrompt: options.prompt,
+            temperature: 0.8,
+            maxTokens: normalizeMaxTokens(llmMaxTokens),
+            maxToolRounds: null,
+            skillIds: effectiveActiveSkillIds.length > 0 ? effectiveActiveSkillIds : null
+        });
     };
 
+    // A remounted editor observes exactly the same accepted draft as the initiating page.
+    useEffect(() => {
+        if (isGenerating) return;
+        setIsCancellingGeneration(false);
+        const draft = draftState?.draft;
+        if (!selectedChapter || !draft?.generationId || isReading || readError ||
+            appliedGeneration.current === draft.generationId || draft.baseRevision !== savedRevisionRef.current) return;
+        const completed = useAppStore.getState().agentRuns[draft.generationId];
+        if (completed?.status !== 'completed' && completed?.status !== 'unsaved') return;
+        appliedGeneration.current = draft.generationId;
+        contentRevision.current++;
+        const metrics = completed.metrics;
+        const semanticReview = completed.semanticReview ?? true;
+        const reviewReminder = metrics ? summarizeAgentReview(metrics, semanticReview).reminder : '';
+        setAgentReviewReminder(reviewReminder);
+        setContent(draft.content);
+        setIsDirty(draft.content !== savedContentRef.current);
+        setStateDeltaReport(null);
+        setStateDeltaApplyReport(null);
+        setStateDeltaRollbackReport(null);
+        setStateDeltaSyncStatus(null);
+        setSelectedStateDeltaIndices([]);
+        setQualityReport(null);
+        setIsQualityStale(false);
+        setAiQualityReport(null);
+        setIsAiQualityStale(false);
+        setAiQualityError('');
+        void runQualityCheck({ content: draft.content, rawContent: '<story>' + draft.content + '</story>', expectStoryTags: true, finishReason: 'ok' });
+    }, [isGenerating, draftState, isReading, readError, run, selectedChapter, runQualityCheck]);
+
     const cancelCurrentGeneration = async () => {
-        const generationId = activeGenerationIdRef.current;
-        if (!generationId || !isAgentRunStarted || isCancellingGeneration) return;
+        if (!run || !isGenerating || isCancellingGeneration) return;
         setIsCancellingGeneration(true);
-        const cancelled = await cancelAgentWrite(generationId);
-        if (!cancelled && activeGenerationIdRef.current === generationId) {
+        if (!await cancelAgentWrite(run.generationId)) {
             setIsCancellingGeneration(false);
             showToast('当前生成已结束或无法取消', 'warning');
         }
     };
 
     const buildChapterPromptParts = () => {
-        if (!selectedChapter || !contextPreview) return null;
+        if (!selectedChapter || !contextPreview || !chapterTarget) return null;
         // 展示给模型使用全书连续章号；后端上下文定位仍使用卷内章号。
         const currentVol = outline.find(v => v.id === selectedChapter.volId);
         const chaptersInVol = currentVol?.children?.filter(c => c.level === 2) || [];
         const globalChapIndex = getSelectedChapterIndex() || 1;
-        const volumeChapIndex = getSelectedVolumeChapterIndex() || 1;
+        const volumeChapIndex = chapterTarget.chapterIndex;
         const totalChapsInVol = chaptersInVol.length;
         const totalChapsInBook = getTotalChaptersInBook();
-        const involvedChars = selectedChapter.node.characters_involved || [];
-        const confirmedContextPack = buildConfirmedContextPack();
-        const promptContextPack = confirmedContextPack || contextPreview;
+        const promptContextPack = buildConfirmedContextPack();
+        if (!promptContextPack) return null;
         const baseInput = {
             volumeTitle: selectedChapter.volTitle,
             chapterTitle: selectedChapter.node.title,
@@ -1811,16 +1920,14 @@ export function Write() {
             totalChaptersInVolume: totalChapsInVol,
             totalChaptersInBook: totalChapsInBook || undefined,
             keyEventsText: localKeyEvents,
-            involvedCharacters: involvedChars,
+            involvedCharacters: chapterTarget.involvedCharacters,
             customRequirements: localCustomReqs,
             contextPack: promptContextPack,
         };
         return {
             baseInput,
-            confirmedContextPack,
+            confirmedContextPack: buildChapterConfirmation(promptContextPack),
             promptContextPack,
-            involvedChars,
-            volumeChapIndex,
         };
     };
 
@@ -1843,9 +1950,6 @@ export function Write() {
             prompt,
             systemPrompt,
             confirmedContextPack: promptParts.confirmedContextPack,
-            involvedChars: promptParts.involvedChars,
-            volumeChapIndex: promptParts.volumeChapIndex,
-            clearEditorBeforeStart: true,
             mode: 'write',
         });
     };
@@ -1867,7 +1971,11 @@ export function Write() {
         const repairAiReviewHistory = getRepairAiQualityHistory(aiQualityHistory, activeAiReview, content);
         const hasHistoricalRepairIssues = repairAiReviewHistory.length > 0;
         if (combinedStatus === 'pass' && latestQuality.issues.length === 0 && (!activeAiReview || activeAiReview.issues.length === 0) && !hasHistoricalRepairIssues) {
-            showToast('当前质检通过，无需按质检修复', 'success');
+            if (agentReviewReminder) {
+                showToast('生成时仍有待核对项，请查看提示或运行 AI 复检', 'warning');
+            } else {
+                showToast('当前质检通过，无需按质检修复', 'success');
+            }
             return;
         }
 
@@ -1893,9 +2001,6 @@ export function Write() {
             prompt,
             systemPrompt,
             confirmedContextPack: promptParts.confirmedContextPack,
-            involvedChars: promptParts.involvedChars,
-            volumeChapIndex: promptParts.volumeChapIndex,
-            clearEditorBeforeStart: false,
             mode: 'quality-repair',
         });
     };
@@ -1910,20 +2015,21 @@ export function Write() {
     );
     const aiQualityHistoryCount = aiQualityHistory.length;
     const repairAiQualityHistoryCount = repairAiQualityHistoryPreview.length;
-    const qualityStatusText = combinedQualityStatus === 'pass'
+    const displayQualityStatus = agentReviewReminder && combinedQualityStatus === 'pass' ? 'warning' : combinedQualityStatus;
+    const qualityStatusText = displayQualityStatus === 'pass'
         ? '质检通过'
-        : combinedQualityStatus === 'warning'
+        : displayQualityStatus === 'warning'
             ? qualityHasActiveAiIssues
                 ? '质检提醒 · AI复检'
                 : hasStaleAiQualityReport ? '质检提醒 · AI已过期' : '质检提醒'
-            : combinedQualityStatus === 'blocked'
+            : displayQualityStatus === 'blocked'
                 ? '质检阻断'
                 : '未质检';
-    const qualityStatusClass = combinedQualityStatus === 'pass'
+    const qualityStatusClass = displayQualityStatus === 'pass'
         ? 'text-green-500 bg-green-500/10 border-green-500/20'
-        : combinedQualityStatus === 'warning'
+        : displayQualityStatus === 'warning'
             ? 'text-amber-500 bg-amber-500/10 border-amber-500/20'
-            : combinedQualityStatus === 'blocked'
+            : displayQualityStatus === 'blocked'
                 ? 'text-red-500 bg-red-500/10 border-red-500/20'
                 : 'text-muted-foreground bg-muted/30 border-border/50';
     const qualityRequiredBeatsTotal = qualityReport?.metrics.required_beats_total || 0;
@@ -1965,21 +2071,26 @@ export function Write() {
     return (
         <div className={cn(
             "w-full relative",
-            isMobile ? "min-h-full flex flex-col gap-3 pb-3" : "h-full flex overflow-hidden"
+            "h-full min-h-0 flex overflow-hidden",
+            isMobile && "flex-col"
         )}>
 
+            {isMobile && (isLeftSidebarOpen || (isSidebarOpen && selectedChapter)) && (
+                <button aria-label="关闭侧栏" className="absolute inset-0 z-20 bg-black/25"
+                    onClick={() => { setIsSidebarOpen(false); setIsLeftSidebarOpen(false); }} />
+            )}
             {/* 左侧边栏 - 章节列表 */}
             <AnimatePresence>
                 {isLeftSidebarOpen && (
                     <motion.div
                         initial={isMobile ? { height: 0, opacity: 0 } : { width: 0, opacity: 0 }}
-                        animate={isMobile ? { height: 'min(55vh, 30rem)', opacity: 1 } : { width: 260, opacity: 1 }}
+                        animate={isMobile ? { height: '85%', opacity: 1 } : { width: 260, opacity: 1 }}
                         exit={isMobile ? { height: 0, opacity: 0 } : { width: 0, opacity: 0 }}
                         transition={{ type: "spring", stiffness: 300, damping: 30 }}
                         className={cn(
                             "flex flex-col overflow-hidden shadow-lg shadow-black/5",
                             isMobile
-                                ? "w-full flex-shrink-0 rounded-2xl border border-border/50 bg-background/80 backdrop-blur-sm"
+                                ? "absolute inset-x-0 bottom-0 z-30 rounded-2xl border border-border/50 bg-background"
                                 : "h-full flex-shrink-0 border-r border-border/50 bg-background/30 backdrop-blur-sm mr-4 rounded-r-2xl"
                         )}
                     >
@@ -2048,43 +2159,32 @@ export function Write() {
             {/* 中央编辑器主体 */}
             <div className={cn(
                 "flex flex-col transition-all duration-300 min-w-0 min-h-0",
-                isMobile ? "w-full flex-none" : "flex-1",
+                "flex-1",
                 !isMobile && isSidebarOpen && "pr-6",
             )}>
 
                 {/* 工具栏 */}
                 <div className={cn(
                     "flex items-center justify-between gap-3 glass-panel rounded-2xl shrink-0",
-                    isMobile ? "min-h-14 px-3 py-2 mb-3" : "h-14 px-4 mb-4"
+                    isMobile ? "min-h-11 px-1 mb-1 gap-1" : "h-14 px-4 mb-2"
                 )}>
                     <div className="flex min-w-0 flex-1 items-center space-x-2 text-muted-foreground">
-                        <button onClick={() => setIsLeftSidebarOpen(!isLeftSidebarOpen)} className="p-2 hover:bg-muted/50 rounded-lg transition-colors shrink-0" title="切换左边栏">
+                        <button onClick={() => { if (singlePanel) setIsSidebarOpen(false); setIsLeftSidebarOpen(!isLeftSidebarOpen); }} className="min-h-11 min-w-11 grid place-items-center p-2 hover:bg-muted/50 rounded-lg transition-colors shrink-0" aria-expanded={isLeftSidebarOpen} title="切换左边栏">
                             <AlignLeft className="w-4 h-4" />
                         </button>
                         <div className="w-px h-4 bg-border mx-1 sm:mx-2 shrink-0" />
                         <span className="min-w-0 truncate text-sm font-medium text-foreground">
                             {selectedChapter ? `${selectedChapter.volTitle} / ${selectedChapter.node.title}` : '当前未选择章节'}
                         </span>
-                        <span className={cn("text-xs opacity-60 shrink-0", isMobile ? "hidden" : "ml-4")}>
-                            本章: {content.replace(/\s/g, '').length} 字
-                        </span>
-                        {isDirty && <span className={cn("text-xs text-amber-500 font-medium shrink-0", isMobile ? "hidden" : "ml-2")}>未保存</span>}
-                        {autoSaveStatus === 'saved' && <span className={cn("text-xs text-green-500 font-medium shrink-0", isMobile ? "hidden" : "ml-2")}>已自动保存（手动保存以更新知识库）</span>}
-                        {autoSaveStatus === 'saving' && <span className={cn("text-xs text-primary font-medium animate-pulse shrink-0", isMobile ? "hidden" : "ml-2")}>自动保存中...</span>}
-                        {qualityReport && !isMobile && (
-                            <span className={`text-xs ml-2 px-2 py-0.5 rounded-md border font-medium ${qualityStatusClass}`}>
-                                {qualityStatusText}{isQualityStale ? ' · 已过期' : ''}
-                            </span>
-                        )}
                     </div>
                     <div className="flex items-center space-x-2 shrink-0">
-                        <button onClick={() => setIsSidebarOpen(!isSidebarOpen)} className="p-2 hover:bg-muted/50 rounded-lg transition-colors text-muted-foreground" title="切换右侧 AI 助手面板">
+                        <button disabled={!selectedChapter} onClick={() => { if (singlePanel) setIsLeftSidebarOpen(false); setIsSidebarOpen(!isSidebarOpen); }} className="min-h-11 min-w-11 grid place-items-center p-2 hover:bg-muted/50 rounded-lg transition-colors text-muted-foreground" aria-expanded={isSidebarOpen} title="切换右侧 AI 助手面板">
                             {isSidebarOpen ? <PanelRightClose className="w-5 h-5" /> : <PanelRightOpen className="w-5 h-5" />}
                         </button>
                         <button
                             onClick={handleSave}
-                            disabled={isSaving || !selectedChapter}
-                            className="flex items-center px-3 sm:px-4 py-2 sm:py-1.5 bg-primary/10 text-primary hover:bg-primary/20 rounded-lg transition-colors font-medium text-sm disabled:opacity-50"
+                            disabled={isSaving || isReading || !!readError || isGenerating || !selectedChapter || autoSaveStatus === 'saving'}
+                            className="flex min-h-11 items-center px-2 sm:px-4 py-2 sm:py-1.5 bg-primary/10 text-primary hover:bg-primary/20 rounded-lg transition-colors font-medium text-sm disabled:opacity-50"
                         >
                             <Check className="w-4 h-4 mr-1.5" />
                             {isSaving ? '保存中...' : '保存'}
@@ -2092,8 +2192,8 @@ export function Write() {
                     </div>
                 </div>
 
-                {isMobile && (
-                    <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                {selectedChapter && (
+                    <div className={cn("writing-meta flex shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap text-xs text-muted-foreground", isMobile ? "mb-1" : "mb-2")}>
                         <span className="rounded-full border border-border/50 bg-muted/30 px-2.5 py-1">
                             {content.replace(/\s/g, '').length} 字
                         </span>
@@ -2108,108 +2208,46 @@ export function Write() {
                     </div>
                 )}
 
+                {isReading && <p className="text-xs py-2" role="status">正在读取章节和草稿…</p>}
+                {readError && <p role="alert" className="break-all text-xs text-destructive">{readError}，请重新选择章节。</p>}
+                {draftState?.status === 'error' && selectedDraftKey && <button className="min-h-11 text-xs text-destructive" onClick={() => void flushDraft(selectedDraftKey)}>本地草稿保存失败，请检查存储空间或其他窗口的修改。点击重试</button>}
+                {isDirty && draftState?.status === 'saved' && <p role="status" className="writing-draft mb-1 text-xs text-muted-foreground">本地草稿已保存 · 尚未写入正文</p>}
+                {agentReviewReminder && !isGenerating && (
+                    <div role="status" className="mb-2 flex max-h-24 shrink-0 items-start gap-1.5 overflow-y-auto rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-300">
+                        <AlertTriangle aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span className="min-w-0 break-words">{agentReviewReminder}</span>
+                    </div>
+                )}
+
                 {/* 沉浸式文本输入区 */}
                 <div className={cn(
                     "glass-panel rounded-2xl overflow-hidden shadow-xl shadow-black/5 dark:shadow-black/20 relative min-h-0",
-                    isMobile
-                        ? "w-full h-[clamp(20rem,calc(100dvh_-_var(--mobile-content-top)_-_var(--mobile-content-bottom)_-_8.75rem),68svh)]"
-                        : "flex-1"
+                    "flex-1 w-full"
                 )}>
                     {!selectedChapter ? (
                         <div className="absolute inset-0 flex items-center justify-center text-muted-foreground/60 text-sm">
-                            请在左侧目录列表中选择一个章节开始创作
+                            <button className="min-h-11 px-3 text-primary" onClick={() => setIsLeftSidebarOpen(true)}>打开目录，选择章节开始创作</button>
                         </div>
                     ) : (
                         <textarea
-                            ref={editorRef}
                             value={content}
+                            readOnly={isGenerating || isReading || !!readError}
                             onChange={(e) => handleContentChange(e.target.value)}
-                            onScroll={handleEditorScroll}
                             onWheel={handleEditorWheel}
                             onTouchStart={handleEditorTouchStart}
                             onTouchMove={handleEditorTouchMove}
                             className={cn(
                                 "w-full h-full resize-none bg-transparent focus:outline-none leading-loose font-serif text-foreground/90 custom-scrollbar overscroll-contain touch-pan-y",
-                                isMobile ? "overflow-y-auto p-4 text-base" : "overflow-y-auto p-8 md:px-12 text-lg"
+                                isMobile ? "overflow-y-auto p-4 text-base" : "overflow-y-auto p-6 2xl:px-12 text-lg"
                             )}
                             placeholder="在此输入您的故事..."
                             spellCheck={false}
                         />
                     )}
 
-                    {/* 实时生成动效蒙版 */}
-                    <AnimatePresence>
-                        {isGenerating && (
-                            <motion.div
-                                initial={{ opacity: 0, y: -10 }}
-                                animate={{ opacity: 1, y: 0 }}
-                                exit={{ opacity: 0, y: -10 }}
-                                className="pointer-events-none absolute inset-x-3 top-3 z-10 flex justify-center sm:inset-x-6"
-                            >
-                                <div className="pointer-events-auto w-full max-w-xl rounded-2xl border border-primary/20 bg-card/90 p-3 shadow-2xl shadow-black/10 backdrop-blur-xl">
-                                    <div className="flex items-start gap-3">
-                                        <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
-                                            <RefreshCw className="h-4 w-4 animate-spin" />
-                                        </div>
-                                        <div className="min-w-0 flex-1">
-                                            <div className="flex flex-wrap items-center gap-2">
-                                                <span className="text-sm font-bold text-primary">
-                                                    {generationMode === 'quality-repair'
-                                                        ? 'AI 正在按质检修复'
-                                                        : agentActions.length > 0 ? 'Agent 自主查阅中' : 'AI 正在生成正文'}
-                                                </span>
-                                                <span className="rounded-full border border-border/60 bg-muted/40 px-2 py-0.5 text-[11px] text-muted-foreground">
-                                                    {content.replace(/\s/g, '').length} 字
-                                                </span>
-                                                <span className="rounded-full border border-primary/20 bg-primary/10 px-2 py-0.5 text-[11px] text-primary">
-                                                    自动跟随最新文字
-                                                </span>
-                                            </div>
-                                            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                                                正文区保持可滚动，流式内容会自动滚到最新位置；手动上翻时会暂时停止跟随。
-                                            </p>
-                                        </div>
-                                        <button
-                                            onClick={() => void cancelCurrentGeneration()}
-                                            disabled={!isAgentRunStarted || isCancellingGeneration}
-                                            className="flex shrink-0 items-center rounded-xl border border-destructive/20 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive transition-all hover:bg-destructive/20 disabled:cursor-not-allowed disabled:opacity-60"
-                                        >
-                                            <StopCircle className={cn("mr-1.5 h-3.5 w-3.5", isCancellingGeneration && "animate-pulse")} />
-                                            {isCancellingGeneration ? '正在停止...' : isAgentRunStarted ? '停止' : '准备中...'}
-                                        </button>
-                                    </div>
-
-                                    {/* Agent 工具调用实时日志 */}
-                                    {agentActions.length > 0 && (
-                                        <motion.div
-                                            initial={{ opacity: 0, y: 10 }}
-                                            animate={{ opacity: 1, y: 0 }}
-                                            className="mt-3 max-h-28 w-full overflow-y-auto rounded-xl border border-primary/15 bg-black/70 p-3 font-mono text-xs space-y-1.5 custom-scrollbar"
-                                        >
-                                            {agentActions.slice(-6).map((act, idx) => (
-                                                <motion.div
-                                                    key={`${act}-${idx}`}
-                                                    initial={{ opacity: 0, x: -10 }}
-                                                    animate={{ opacity: 1, x: 0 }}
-                                                    transition={{ delay: 0.05 }}
-                                                    className="flex items-start"
-                                                >
-                                                    <span className="text-teal-400 mr-2 shrink-0">&gt;</span>
-                                                    <span className="text-green-300/90 break-all">{act}</span>
-                                                </motion.div>
-                                            ))}
-                                            <div className="text-primary/70 animate-pulse flex items-center pt-1">
-                                                <span className="mr-2">_</span>
-                                                等待模型继续响应...
-                                            </div>
-                                        </motion.div>
-                                    )}
-                                </div>
-                            </motion.div>
-                        )}
-                    </AnimatePresence>
-
                 </div>
+                {run && <WritingActivity key={run.generationId} run={run} cancelling={isCancellingGeneration} onStop={cancelCurrentGeneration}
+                    review={run.metrics ? summarizeAgentReview(run.metrics, run.semanticReview ?? true).summary : undefined} />}
             </div>
 
             {/* 右侧边栏 - AI 助手和大纲上下文 */}
@@ -2217,14 +2255,14 @@ export function Write() {
                 {isSidebarOpen && selectedChapter && (
                     <motion.div
                         initial={isMobile ? { height: 0, opacity: 0 } : { width: 0, opacity: 0 }}
-                        animate={isMobile ? { height: 'auto', opacity: 1 } : { width: 380, opacity: 1 }}
+                        animate={isMobile ? { height: '94%', opacity: 1 } : { width: 380, opacity: 1 }}
                         exit={isMobile ? { height: 0, opacity: 0 } : { width: 0, opacity: 0 }}
                         transition={{ type: "spring", stiffness: 300, damping: 30 }}
-                        className={cn("flex-shrink-0 overflow-hidden", isMobile ? "w-full" : "h-full")}
+                        className={cn("flex-shrink-0 overflow-hidden", isMobile ? "absolute inset-x-0 bottom-0 z-30 w-full rounded-2xl bg-background" : "h-full")}
                     >
                         <div className={cn(
                             "glass-panel rounded-2xl flex flex-col overflow-hidden border-primary/10 shadow-xl shadow-black/5",
-                            isMobile ? "w-full max-h-[78vh]" : "h-full w-[380px]"
+                            isMobile ? "w-full h-full" : "h-full w-[380px]"
                         )}>
                             {/* 边栏头部标签页 */}
                             <div className="h-12 border-b border-border/50 flex flex-shrink-0 p-1 gap-1">
@@ -2271,6 +2309,7 @@ export function Write() {
                                 <div className="space-y-2">
                                     <h4 className="font-bold text-foreground">关键事件</h4>
                                     <textarea
+                                        disabled={isGenerating || isLoadingContextPreview}
                                         value={localKeyEvents}
                                         onChange={(e) => setLocalKeyEvents(e.target.value)}
                                         className="w-full bg-muted/30 border border-border/50 rounded-lg p-3 text-sm text-foreground focus:ring-1 focus:ring-primary focus:outline-none placeholder:text-muted-foreground resize-none custom-scrollbar"
@@ -2283,6 +2322,7 @@ export function Write() {
                                 <div className="space-y-2">
                                     <h4 className="font-bold text-foreground">自定义写作要求</h4>
                                     <textarea
+                                        disabled={isGenerating || isLoadingContextPreview}
                                         value={localCustomReqs}
                                         onChange={(e) => setLocalCustomReqs(e.target.value)}
                                         className="w-full bg-muted/30 border border-border/50 rounded-lg p-3 text-sm text-foreground focus:ring-1 focus:ring-primary focus:outline-none placeholder:text-muted-foreground resize-none custom-scrollbar"
@@ -2312,7 +2352,27 @@ export function Write() {
 
                                 <div className="space-y-2">
                                     <h4 className="font-bold text-foreground">生成选项</h4>
-                                    <p className="text-xs text-muted-foreground">Agent 模式：AI 会自主调用工具查阅知识库、大纲、前文等资料后再写作</p>
+                                    <fieldset disabled={isGenerating || isLoadingContextPreview} className="space-y-1 rounded-xl bg-muted/30 p-3 disabled:opacity-60">
+                                        <legend className="sr-only">本次写作与修复选项</legend>
+                                        <label className="flex cursor-pointer items-start gap-2 py-1.5">
+                                            <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-primary" checked={semanticReview} onChange={e => setSemanticReview(e.target.checked)} />
+                                            <span className="text-xs font-medium">生成后语义审稿
+                                                <span className="mt-0.5 block text-[11px] font-normal leading-relaxed text-muted-foreground">额外请求模型检查事实连续性和必写点覆盖，可能增加用量。审稿失败会保留未确认状态。</span>
+                                            </span>
+                                        </label>
+                                        <label className="flex cursor-pointer items-start gap-2 py-1.5">
+                                            <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-primary" checked={autoRevise} onChange={e => setAutoRevise(e.target.checked)} />
+                                            <span className="text-xs font-medium">质检后自动修订
+                                                <span className="mt-0.5 block text-[11px] font-normal leading-relaxed text-muted-foreground">发现问题时最多再请求一次模型，可能增加用量。</span>
+                                            </span>
+                                        </label>
+                                        <label className="flex cursor-pointer items-start gap-2 py-1.5">
+                                            <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-primary" checked={resumeResearch} onChange={e => setResumeResearch(e.target.checked)} />
+                                            <span className="text-xs font-medium">续用本章查证记录
+                                                <span className="mt-0.5 block text-[11px] font-normal leading-relaxed text-muted-foreground">上次中断且资料仍匹配时沿用证据，关闭后重新查证。</span>
+                                            </span>
+                                        </label>
+                                    </fieldset>
                                 </div>
                                 </div>
 
@@ -2331,7 +2391,7 @@ export function Write() {
                                             </button>
                                             <button
                                                 onClick={handlePreviewContext}
-                                                disabled={isLoadingContextPreview}
+                                                disabled={isGenerating || isLoadingContextPreview}
                                                 className="flex items-center px-2 py-1 bg-primary/10 text-primary rounded-md hover:bg-primary/20 transition-colors text-[11px] font-medium disabled:opacity-50"
                                             >
                                                 <RefreshCw className={`w-3 h-3 mr-1 ${isLoadingContextPreview ? 'animate-spin' : ''}`} />
@@ -2397,6 +2457,7 @@ export function Write() {
                                                 <div className="grid grid-cols-[4.5rem_1fr] gap-2 items-center">
                                                     <label className="text-[11px] text-muted-foreground">目标字数</label>
                                                     <input
+                                                        disabled={isGenerating || isLoadingContextPreview}
                                                         value={contractDraft.targetWords}
                                                         onChange={e => updateContractDraft({ targetWords: e.target.value })}
                                                         className="bg-background/40 border border-border/40 rounded px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-primary/50"
@@ -2406,6 +2467,7 @@ export function Write() {
                                                 <div>
                                                     <label className="text-[11px] text-muted-foreground">本章目标</label>
                                                     <textarea
+                                                        disabled={isGenerating || isLoadingContextPreview}
                                                         value={contractDraft.sceneFunction}
                                                         onChange={e => updateContractDraft({ sceneFunction: e.target.value })}
                                                         className="mt-1 w-full bg-background/40 border border-border/40 rounded px-2 py-1 text-xs leading-relaxed resize-none focus:outline-none focus:ring-1 focus:ring-primary/50"
@@ -2416,16 +2478,19 @@ export function Write() {
                                                 <div>
                                                     <label className="text-[11px] text-muted-foreground">必须事件（每行一条）</label>
                                                     <textarea
+                                                        disabled={isGenerating || isLoadingContextPreview}
                                                         value={contractDraft.requiredBeats}
                                                         onChange={e => updateContractDraft({ requiredBeats: e.target.value })}
                                                         className="mt-1 w-full bg-background/40 border border-border/40 rounded px-2 py-1 text-xs leading-relaxed resize-none focus:outline-none focus:ring-1 focus:ring-primary/50"
                                                         rows={3}
                                                         placeholder="模型必须兑现的剧情点"
                                                     />
+                                                    <p className="mt-1 text-[11px] text-muted-foreground">需要逐字保留的词语可单独写一行，例如「原词：交班人」。</p>
                                                 </div>
                                                 <div>
                                                     <label className="text-[11px] text-muted-foreground">禁止事项（每行一条）</label>
                                                     <textarea
+                                                        disabled={isGenerating || isLoadingContextPreview}
                                                         value={contractDraft.forbiddenMoves}
                                                         onChange={e => updateContractDraft({ forbiddenMoves: e.target.value })}
                                                         className="mt-1 w-full bg-background/40 border border-border/40 rounded px-2 py-1 text-xs leading-relaxed resize-none focus:outline-none focus:ring-1 focus:ring-primary/50"
@@ -2436,6 +2501,7 @@ export function Write() {
                                                 <div>
                                                     <label className="text-[11px] text-muted-foreground">章尾钩子</label>
                                                     <textarea
+                                                        disabled={isGenerating || isLoadingContextPreview}
                                                         value={contractDraft.endingHook}
                                                         onChange={e => updateContractDraft({ endingHook: e.target.value })}
                                                         className="mt-1 w-full bg-background/40 border border-border/40 rounded px-2 py-1 text-xs leading-relaxed resize-none focus:outline-none focus:ring-1 focus:ring-primary/50"
@@ -2446,6 +2512,7 @@ export function Write() {
                                                 <div>
                                                     <label className="text-[11px] text-muted-foreground">情绪推进</label>
                                                     <input
+                                                        disabled={isGenerating || isLoadingContextPreview}
                                                         value={contractDraft.emotionalTarget}
                                                         onChange={e => updateContractDraft({ emotionalTarget: e.target.value })}
                                                         className="mt-1 w-full bg-background/40 border border-border/40 rounded px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-primary/50"
@@ -2453,6 +2520,7 @@ export function Write() {
                                                     />
                                                 </div>
                                                 <button
+                                                    disabled={isGenerating || isLoadingContextPreview}
                                                     onClick={handleConfirmContract}
                                                     className="w-full flex items-center justify-center px-3 py-1.5 bg-primary/10 text-primary rounded-md hover:bg-primary/20 transition-colors text-[11px] font-medium"
                                                 >
@@ -2531,7 +2599,7 @@ export function Write() {
                                             </button>
                                             <button
                                                 onClick={handleRepairFromQuality}
-                                                disabled={isGenerating || isCheckingQuality || !content.trim()}
+                                                disabled={generationBusy || !content.trim()}
                                                 className="flex items-center px-2 py-1 bg-amber-500/10 text-amber-600 dark:text-amber-400 rounded-md hover:bg-amber-500/20 transition-colors text-[11px] font-medium disabled:opacity-50"
                                                 title="携带当前正文、质检问题和确认上下文，让 AI 修复/补写本章"
                                             >
@@ -2549,7 +2617,7 @@ export function Write() {
                                             </button>
                                             <button
                                                 onClick={() => runQualityCheck({ content, expectStoryTags: false, notify: true })}
-                                                disabled={isCheckingQuality || !content.trim()}
+                                                disabled={isGenerating || isCheckingQuality || !content.trim()}
                                                 className="flex items-center px-2 py-1 bg-primary/10 text-primary rounded-md hover:bg-primary/20 transition-colors text-[11px] font-medium disabled:opacity-50"
                                             >
                                                 <RefreshCw className={`w-3 h-3 mr-1 ${isCheckingQuality ? 'animate-spin' : ''}`} />
@@ -2633,6 +2701,10 @@ export function Write() {
                                                         </div>
                                                     ))}
                                                 </div>
+                                            ) : agentReviewReminder ? (
+                                                <p className="text-xs text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded-lg p-2">
+                                                    {agentReviewReminder}
+                                                </p>
                                             ) : qualityHasActiveAiIssues ? (
                                                 <p className="text-xs text-amber-500 bg-amber-500/10 border border-amber-500/20 rounded-lg p-2">
                                                     本地规则未发现空白、截断、复读或工程提示泄漏，但 AI 复检仍发现语义/连贯性问题，请按 AI 复检修复后再保存进长期记忆。
@@ -2767,7 +2839,7 @@ export function Write() {
                                         </h4>
                                         <button
                                             onClick={handlePreviewStateDelta}
-                                            disabled={isPreviewingStateDelta || !content.trim() || combinedQualityStatus !== 'pass'}
+                                            disabled={isGenerating || isPreviewingStateDelta || isQualityStale || !content.trim() || combinedQualityStatus !== 'pass'}
                                             className="flex items-center px-2 py-1 bg-indigo-500/10 text-indigo-400 rounded-md hover:bg-indigo-500/20 transition-colors text-[11px] font-medium disabled:opacity-50"
                                         >
                                             <RefreshCw className={`w-3 h-3 mr-1 ${isPreviewingStateDelta ? 'animate-spin' : ''}`} />
@@ -2775,7 +2847,7 @@ export function Write() {
                                         </button>
                                     </div>
                                     <p className="text-[11px] text-muted-foreground leading-relaxed">
-                                        只生成候选 delta，不写入知识库；后续需要人工确认后再入长期记忆。
+                                        请核对原文证据和知情角色，保存正文后勾选确认。重写后首次确认会替换本章旧记录，同一版本可分批补录。
                                     </p>
                                     {stateDeltaSyncStatus && (
                                         <div className={`rounded-lg border p-3 text-[11px] leading-relaxed ${stateDeltaSyncStatus.status === 'stale'
@@ -2788,7 +2860,7 @@ export function Write() {
                                                 <span>{stateDeltaSyncStatus.message}</span>
                                                 <button
                                                     onClick={() => void refreshStateDeltaSync()}
-                                                    disabled={isCheckingStateDeltaSync}
+                                                    disabled={isGenerating || isCheckingStateDeltaSync}
                                                     className="shrink-0 flex items-center px-2 py-1 bg-background/60 rounded-md hover:bg-background transition-colors disabled:opacity-50"
                                                 >
                                                     <RefreshCw className={`w-3 h-3 mr-1 ${isCheckingStateDeltaSync ? 'animate-spin' : ''}`} />
@@ -2799,7 +2871,7 @@ export function Write() {
                                                 <div className="mt-2 flex items-center gap-2">
                                                     <button
                                                         onClick={handlePreviewStateDelta}
-                                                        disabled={isPreviewingStateDelta || !content.trim() || combinedQualityStatus !== 'pass'}
+                                                        disabled={isGenerating || isPreviewingStateDelta || isQualityStale || !content.trim() || combinedQualityStatus !== 'pass'}
                                                         className="flex-1 flex items-center justify-center px-2 py-1.5 bg-indigo-500/10 text-indigo-500 rounded-md hover:bg-indigo-500/20 transition-colors disabled:opacity-50"
                                                     >
                                                         <RefreshCw className="w-3 h-3 mr-1" />
@@ -2807,7 +2879,7 @@ export function Write() {
                                                     </button>
                                                     <button
                                                         onClick={handleRollbackStateDelta}
-                                                        disabled={isRollingBackStateDelta}
+                                                        disabled={isGenerating || isRollingBackStateDelta}
                                                         className="flex-1 flex items-center justify-center px-2 py-1.5 bg-amber-500/10 text-amber-600 dark:text-amber-300 rounded-md hover:bg-amber-500/20 transition-colors disabled:opacity-50"
                                                     >
                                                         <RotateCcw className={`w-3 h-3 mr-1 ${isRollingBackStateDelta ? 'animate-spin' : ''}`} />
@@ -2833,7 +2905,7 @@ export function Write() {
                                             <div className="flex items-center gap-2">
                                                 <button
                                                     onClick={handleApplyStateDelta}
-                                                    disabled={isApplyingStateDelta || selectedStateDeltaIndices.length === 0}
+                                                    disabled={isGenerating || isApplyingStateDelta || isQualityStale || combinedQualityStatus !== 'pass' || selectedStateDeltaIndices.length === 0}
                                                     className="flex-1 flex items-center justify-center px-2 py-2 bg-indigo-500 text-white rounded-md hover:bg-indigo-600 transition-colors text-[11px] font-semibold disabled:opacity-50"
                                                 >
                                                     {isApplyingStateDelta ? <RefreshCw className="w-3 h-3 mr-1 animate-spin" /> : <Check className="w-3 h-3 mr-1" />}
@@ -2903,6 +2975,11 @@ export function Write() {
                                                         </div>
                                                         <div className="text-xs font-semibold text-foreground mt-1">{candidate.name}</div>
                                                         <p className="text-xs text-muted-foreground leading-relaxed mt-1">{candidate.summary}</p>
+                                                        <p className="mt-1 text-[11px] leading-relaxed text-foreground/80 break-words">
+                                                            {candidate.known_by?.length
+                                                                ? '明确知情角色为' + candidate.known_by.join('、')
+                                                                : '未标明知情角色，不推断在场人物知情。'}
+                                                        </p>
                                                         {candidate.evidence && (
                                                             <p className="text-[11px] text-foreground/70 leading-relaxed mt-2 border-l-2 border-indigo-500/30 pl-2">
                                                                 {candidate.evidence}
@@ -3066,20 +3143,20 @@ export function Write() {
                                 {agentActions.length > 0 && (
                                     <div className="space-y-2 pt-4 border-t border-border/50">
                                         <h4 className="font-bold text-foreground flex items-center text-xs">
-                                            <Sparkles className="w-3 h-3 mr-1 text-primary animate-pulse" />
-                                            Agent 自主思考日志
+                                            <Sparkles className="w-3 h-3 mr-1 text-primary" />
+                                            Agent 写作记录
                                         </h4>
                                         <div className="bg-muted border border-border/60 rounded-lg p-3 max-h-40 overflow-y-auto custom-scrollbar space-y-2">
                                             {agentActions.map((act, idx) => (
                                                 <div key={idx} className="text-xs text-muted-foreground font-mono flex items-start">
                                                     <span className="text-teal-500 mr-1.5 opacity-80">{`>`}</span>
-                                                    <span>{act}</span>
+                                                    <span className="min-w-0 break-all">{act}</span>
                                                 </div>
                                             ))}
                                             {isGenerating && (
                                                 <div className="text-xs text-primary font-mono animate-pulse flex items-center">
                                                     <span className="mr-1.5">{`-`}</span>
-                                                    思考中...
+                                                    生成中…
                                                 </div>
                                             )}
                                         </div>
@@ -3091,20 +3168,20 @@ export function Write() {
                             {/* 生成按钮区 */}
                             <div className={cn(
                                 "p-4 border-t border-border/50 bg-background/50 backdrop-blur-sm",
-                                isMobile && "pb-[calc(1rem+env(safe-area-inset-bottom))]"
+                                isMobile && "p-2"
                             )}>
                                 <button
                                     className="w-full flex items-center justify-center py-3 bg-primary text-primary-foreground rounded-xl shadow-md shadow-primary/20 hover:bg-primary/90 transition-all font-bold text-sm disabled:opacity-50"
                                     onClick={handleGenerate}
-                                    disabled={isGenerating || isCheckingQuality}
+                                    disabled={generationBusy}
                                 >
                                     {isGenerating ? <RefreshCw className="w-4 h-4 mr-2 animate-spin" /> : <Sparkles className="w-4 h-4 mr-2" />}
                                     {isGenerating
-                                        ? generationMode === 'quality-repair' ? 'AI 正在修复本章...' : 'AI 正在疯狂码字...'
+                                        ? generationMode === 'quality-repair' ? 'AI 正在修复本章...' : 'AI 正在撰写本章...'
                                         : 'AI 一键生成本章'}
                                 </button>
                                 <p className="text-center text-[10px] text-muted-foreground mt-2 opacity-60">
-                                    警告：生成将会覆盖当前编辑框内的文本
+                                    收到完整正文后替换编辑稿，停止或失败将保留原稿。
                                 </p>
                             </div>
                         </div>
