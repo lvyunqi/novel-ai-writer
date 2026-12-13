@@ -34,6 +34,50 @@ interface OutlineData {
 
 type RightPanelMode = 'draft' | 'review' | 'memory';
 
+type AgentMetrics = NonNullable<Exclude<AgentRunEvent['payload'], string>['metrics']>;
+
+function summarizeAgentReview(metrics: AgentMetrics, requested: boolean) {
+    // Only display known labels and numeric counts. Never echo model text,
+    // excerpts or unrecognized values from the event.
+    const labels = new Map<string, string>([
+        ['continuity_conflict', '前文冲突'], ['character_state_conflict', '人物状态冲突'],
+        ['motivation_gap', '人物动机'], ['causal_gap', '因果衔接'],
+        ['shallow_required_beat', '必写点展开不足'], ['opening_replay', '开头复述'],
+        ['repeated_paragraph', '段落重复'], ['repeated_phrase_loop', '短语循环'],
+        ['garbled_text', '乱码'], ['plot_thread_regression', '伏笔倒退'],
+        ['timeline_order_anomaly', '时间顺序'], ['abnormal_finish_reason', '生成异常结束'],
+        ['too_short_output', '正文过短'], ['empty_output', '正文为空'],
+        ['story_tag_unclosed', '正文标签未闭合'], ['story_tag_malformed', '正文标签异常'],
+        ['story_tag_empty', '正文标签为空'], ['custom_forbidden_phrase', '命中禁用词'],
+    ]);
+    const issues = (codes?: string[] | null) => Array.isArray(codes)
+        ? [...new Set(codes.map(code => labels.get(code) ?? '其他问题'))].join('、') : '';
+    const enabled = metrics.semantic_review_enabled ?? requested;
+    const blocked = issues(metrics.blocked_rule_codes);
+    const missing = metrics.missing_literal_count ?? 0;
+    const uncovered = Array.isArray(metrics.uncovered_beat_numbers)
+        ? [...new Set(metrics.uncovered_beat_numbers.filter(n => Number.isSafeInteger(n) && n > 0))] : [];
+    const semantic = issues(metrics.semantic_issue_codes);
+    const reminders: string[] = [];
+    if (blocked) reminders.push(`本地阻断（${blocked}）`);
+    if (Number.isSafeInteger(missing) && missing > 0) reminders.push(`缺少 ${missing} 个指定原词`);
+    if (uncovered.length) reminders.push(`必写点第 ${uncovered.join('、')} 项未覆盖`);
+    if (semantic) reminders.push(`需复核${semantic}`);
+    const status = !enabled ? '未启用语义审稿'
+        : metrics.semantic_review_status === 'pass' ? (reminders.length ? '语义审稿已完成' : '语义审稿通过')
+            : metrics.semantic_review_status === 'warning' ? '语义审稿发现待改进项'
+                : metrics.semantic_review_status === 'blocked' ? '语义审稿发现严重问题'
+                    : '语义审稿未完成，尚未确认通过';
+    if (enabled && !metrics.semantic_review_status) reminders.push('语义审稿未完成');
+    else if (enabled && !semantic && !uncovered.length && metrics.semantic_review_status !== 'pass') reminders.push(status);
+    const score = enabled && typeof metrics.semantic_review_score === 'number'
+        ? `，评分 ${metrics.semantic_review_score}/100` : '';
+    const coverage = enabled && typeof metrics.semantic_beats_total === 'number'
+        && typeof metrics.semantic_beats_covered === 'number' && metrics.semantic_beats_total > 0
+        ? `，必写点 ${metrics.semantic_beats_covered}/${metrics.semantic_beats_total}` : '';
+    return { summary: `${status}${score}${coverage}`, reminder: reminders.join('，') };
+}
+
 const splitDraftLines = (text: string) => text
     .split(/\r?\n/)
     .map(item => item.trim())
@@ -441,6 +485,7 @@ export function Write() {
     // 临时预览和编辑稿分开，任何草稿、截断或错误都不能触发正文自动保存。
     const [storyPreview, setStoryPreview] = useState('');
     const [agentActions, setAgentActions] = useState<string[]>([]);
+    const [agentReviewReminder, setAgentReviewReminder] = useState('');
     const [localKeyEvents, setLocalKeyEvents] = useState('');
     const [localCustomReqs, setLocalCustomReqs] = useState('');
     const [isApplyingStateDelta, setIsApplyingStateDelta] = useState(false);
@@ -1016,7 +1061,8 @@ export function Write() {
                 showToast('质检发现阻断项，本章不会自动写入长期记忆', 'warning');
             }
             if (report.status !== 'blocked' && options?.notify) {
-                showToast(report.status === 'pass' ? '质检完成：通过' : '质检完成：有提醒', report.status === 'pass' ? 'success' : 'warning');
+                const clean = report.status === 'pass' && !agentReviewReminder;
+                showToast(clean ? '本地质检通过' : '仍有待核对项，请查看生成复核', clean ? 'success' : 'warning');
             }
             return report;
         } catch (error) {
@@ -1025,7 +1071,7 @@ export function Write() {
         } finally {
             setIsCheckingQuality(false);
         }
-    }, [aiQualityReport, content, getQualityContext, getQualityTargetWords, requestChapterContext, selectedChapter]);
+    }, [agentReviewReminder, aiQualityReport, content, getQualityContext, getQualityTargetWords, requestChapterContext, selectedChapter]);
 
     const handleAiQualityReview = useCallback(async () => {
         if (!selectedChapter || !content.trim()) return;
@@ -1105,6 +1151,7 @@ export function Write() {
     // 内容变更处理：标记 dirty + 重置自动保存计时器
     const handleContentChange = useCallback((newContent: string) => {
         contentRevision.current += 1;
+        setAgentReviewReminder('');
         setContent(newContent);
         if (newContent !== savedContentRef.current) {
             setIsDirty(true);
@@ -1266,6 +1313,7 @@ export function Write() {
         setAutoSaveStatus('');
         setContent('');
         setAgentActions([]);
+        setAgentReviewReminder('');
         savedContentRef.current = '';
         setSelectedChapter({ volId: vol.id, chapId: chap.id, node: chap, volTitle: vol.title });
         setLocalKeyEvents(chap.key_events?.join('\n') || '');
@@ -1736,6 +1784,8 @@ export function Write() {
         try {
             // 注册运行级事件监听器，避免同一应用内其他生成任务串流到当前章节。
             let stopped = false;
+            let reviewReminder = '';
+            let storyAccepted = false;
             let lastEventSequence = 0;
             let streamed = '';
             const previewToken = (token: string) => {
@@ -1775,20 +1825,13 @@ export function Write() {
                         const revisionStatus = metrics.revised ? '已采用修订稿'
                             : metrics.revision_attempted ? '已复核，保留初稿' : '未自动修订';
                         const researchStatus = metrics.resumed ? '已续用查证记录' : '本次查证';
-                        const semanticEnabled = metrics.semantic_review_enabled ?? semanticReview;
-                        const semanticStatus = !semanticEnabled ? '未启用语义审稿'
-                            : metrics.semantic_review_status === 'pass' ? '语义审稿通过'
-                                : metrics.semantic_review_status === 'warning' ? '语义审稿发现待改进项'
-                                    : metrics.semantic_review_status === 'blocked' ? '语义审稿发现严重问题'
-                                        : '语义审稿未完成，尚未确认通过';
-                        const semanticScore = semanticEnabled && typeof metrics.semantic_review_score === 'number'
-                            ? `，评分 ${metrics.semantic_review_score}/100` : '';
-                        const semanticCoverage = semanticEnabled && typeof metrics.semantic_beats_total === 'number'
-                            && typeof metrics.semantic_beats_covered === 'number' && metrics.semantic_beats_total > 0
-                            ? `，必写点 ${metrics.semantic_beats_covered}/${metrics.semantic_beats_total}` : '';
+                        const review = summarizeAgentReview(metrics, semanticReview);
+                        reviewReminder = review.reminder;
+                        if (storyAccepted) setAgentReviewReminder(reviewReminder);
                         setAgentActions(prev => [...prev,
                             `${researchStatus} ${metrics.research_rounds} 轮，压缩上下文 ${metrics.compacted} 次，${revisionStatus}`,
-                            `${semanticStatus}${semanticScore}${semanticCoverage}`,
+                            review.summary,
+                            ...(review.reminder ? [review.reminder] : []),
                             `用时 ${elapsed} 秒，工具成功 ${calls.filter(Boolean).length}/${calls.length}，Token 用量 ${tokens}`]);
                     }
                     stopped = status === 'cancelled' || status === 'failed';
@@ -1833,7 +1876,9 @@ export function Write() {
                 return;
             }
 
+            storyAccepted = true;
             setContent(story);
+            setAgentReviewReminder(reviewReminder);
             setStoryPreview('');
             setIsDirty(story !== savedContentRef.current);
             setStateDeltaReport(null);
@@ -1954,7 +1999,11 @@ export function Write() {
         const repairAiReviewHistory = getRepairAiQualityHistory(aiQualityHistory, activeAiReview, content);
         const hasHistoricalRepairIssues = repairAiReviewHistory.length > 0;
         if (combinedStatus === 'pass' && latestQuality.issues.length === 0 && (!activeAiReview || activeAiReview.issues.length === 0) && !hasHistoricalRepairIssues) {
-            showToast('当前质检通过，无需按质检修复', 'success');
+            if (agentReviewReminder) {
+                showToast('生成时仍有待核对项，请查看提示或运行 AI 复检', 'warning');
+            } else {
+                showToast('当前质检通过，无需按质检修复', 'success');
+            }
             return;
         }
 
@@ -1994,20 +2043,21 @@ export function Write() {
     );
     const aiQualityHistoryCount = aiQualityHistory.length;
     const repairAiQualityHistoryCount = repairAiQualityHistoryPreview.length;
-    const qualityStatusText = combinedQualityStatus === 'pass'
+    const displayQualityStatus = agentReviewReminder && combinedQualityStatus === 'pass' ? 'warning' : combinedQualityStatus;
+    const qualityStatusText = displayQualityStatus === 'pass'
         ? '质检通过'
-        : combinedQualityStatus === 'warning'
+        : displayQualityStatus === 'warning'
             ? qualityHasActiveAiIssues
                 ? '质检提醒 · AI复检'
                 : hasStaleAiQualityReport ? '质检提醒 · AI已过期' : '质检提醒'
-            : combinedQualityStatus === 'blocked'
+            : displayQualityStatus === 'blocked'
                 ? '质检阻断'
                 : '未质检';
-    const qualityStatusClass = combinedQualityStatus === 'pass'
+    const qualityStatusClass = displayQualityStatus === 'pass'
         ? 'text-green-500 bg-green-500/10 border-green-500/20'
-        : combinedQualityStatus === 'warning'
+        : displayQualityStatus === 'warning'
             ? 'text-amber-500 bg-amber-500/10 border-amber-500/20'
-            : combinedQualityStatus === 'blocked'
+            : displayQualityStatus === 'blocked'
                 ? 'text-red-500 bg-red-500/10 border-red-500/20'
                 : 'text-muted-foreground bg-muted/30 border-border/50';
     const qualityRequiredBeatsTotal = qualityReport?.metrics.required_beats_total || 0;
@@ -2189,6 +2239,13 @@ export function Write() {
                                 {qualityStatusText}{isQualityStale ? ' · 已过期' : ''}
                             </span>
                         )}
+                    </div>
+                )}
+
+                {agentReviewReminder && !isGenerating && (
+                    <div role="status" className="mb-2 flex max-h-24 shrink-0 items-start gap-1.5 overflow-y-auto rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-300">
+                        <AlertTriangle aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span className="min-w-0 break-words">{agentReviewReminder}</span>
                     </div>
                 )}
 
@@ -2748,6 +2805,10 @@ export function Write() {
                                                         </div>
                                                     ))}
                                                 </div>
+                                            ) : agentReviewReminder ? (
+                                                <p className="text-xs text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded-lg p-2">
+                                                    {agentReviewReminder}
+                                                </p>
                                             ) : qualityHasActiveAiIssues ? (
                                                 <p className="text-xs text-amber-500 bg-amber-500/10 border border-amber-500/20 rounded-lg p-2">
                                                     本地规则未发现空白、截断、复读或工程提示泄漏，但 AI 复检仍发现语义/连贯性问题，请按 AI 复检修复后再保存进长期记忆。

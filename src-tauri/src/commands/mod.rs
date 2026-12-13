@@ -2,8 +2,6 @@ pub mod agent;
 pub mod agent_context;
 #[cfg(test)]
 mod agent_evaluation;
-#[cfg(test)]
-mod longitudinal_evaluation;
 pub mod agent_runtime;
 pub mod ai_project;
 pub mod chapter;
@@ -15,6 +13,8 @@ pub mod inspiration;
 pub mod knowledge;
 pub mod llm;
 pub mod llm_shared;
+#[cfg(test)]
+mod longitudinal_evaluation;
 pub mod novel_search;
 pub mod outline;
 pub mod project;

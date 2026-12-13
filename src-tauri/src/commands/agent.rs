@@ -1513,6 +1513,7 @@ pub(super) async fn run_writing(
         return Ok(cancelled_generation_result());
     }
 
+    let mut expanded_literals = review.expand_literals(&mut final_content);
     let first_local = review.inspect(&final_content);
     let semantic_enabled = semantic_review.unwrap_or(false);
     let evidence = session.evidence_message();
@@ -1602,6 +1603,8 @@ pub(super) async fn run_writing(
                 if let Some(usage) = &r.usage {
                     let _ = record_llm_token_usage(&project_path, usage);
                 }
+                let mut r = r;
+                let next_expanded = review.expand_literals(&mut r.content);
                 let next_local = review.inspect(&r.content);
                 let mut next_semantic = None;
                 if semantic_enabled {
@@ -1669,6 +1672,7 @@ pub(super) async fn run_writing(
                     prefer_revision(&final_content, &first_local, &r.content, &next_local)
                 };
                 if accept {
+                    expanded_literals = next_expanded;
                     final_content = r.content;
                     selected = next_semantic
                         .as_ref()
@@ -1716,6 +1720,8 @@ pub(super) async fn run_writing(
         "initial_quality":first.status,"quality":selected.status,"missing_beats":selected.metrics.required_beats_missing,
         "state_conflicts":selected.metrics.character_state_conflicts,"thread_regressions":selected.metrics.plot_thread_regressions,
         "semantic_review_enabled":semantic_enabled,
+        "expanded_literal_count":expanded_literals,
+        "missing_literal_count":selected.issues.iter().filter(|issue|issue.code=="missing_original_phrase").count(),
         "semantic_review_error":semantic_error, "revision_review_error":revision_review_error,
         "blocked_rule_codes":selected.issues.iter()
             .filter(|issue| issue.severity == super::write_quality::QualitySeverity::Blocked && !issue.code.starts_with("semantic_"))

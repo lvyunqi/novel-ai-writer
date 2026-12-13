@@ -538,6 +538,8 @@ async fn evaluate_twenty_chapters(
             "semantic_issue_codes",
             "uncovered_beat_numbers",
             "blocked_rule_codes",
+            "missing_literal_count",
+            "expanded_literal_count",
             "research_rounds",
         ] {
             checks[field] = metrics[field].clone();

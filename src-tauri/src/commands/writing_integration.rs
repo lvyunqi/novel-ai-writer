@@ -205,7 +205,9 @@ async fn independent_semantic_review_repairs_negation_and_verified_fact_conflict
             .reply(json!({"content":semantic_judgment(false,true).to_string()}))
             .await;
         assert_independent_semantic_request(&first);
-        let repair = relay.reply(json!({"content":STORY})).await;
+        let repair = relay
+            .reply(json!({"content":STORY.replace("三短一长","[[LIT1]]")}))
+            .await;
         for outgoing in [&writing, &repair] {
             let instruction = outgoing["messages"].as_array().unwrap().last().unwrap()["content"]
                 .as_str()
@@ -223,6 +225,7 @@ async fn independent_semantic_review_repairs_negation_and_verified_fact_conflict
             .reply(json!({"content":semantic_judgment(true,false).to_string()}))
             .await;
         assert_independent_semantic_request(&next);
+        assert!(!next["messages"].to_string().contains("[[LIT"));
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
@@ -236,6 +239,8 @@ async fn independent_semantic_review_repairs_negation_and_verified_fact_conflict
     let captured = events.lock().unwrap();
     let metrics = assert_completed(&captured);
     assert_eq!(metrics["total_tokens"], 78);
+    assert_eq!(metrics["expanded_literal_count"], 1);
+    assert_eq!(metrics["missing_literal_count"], 0);
     assert_eq!(metrics["revision_attempted"], true);
     assert_eq!(metrics["revised"], true);
     assert_eq!(metrics["semantic_review_status"], "pass");

@@ -12,6 +12,10 @@ export interface AgentRunEvent {
             resumed: boolean;
             revision_attempted: boolean;
             revised: boolean;
+            missing_literal_count?: number;
+            blocked_rule_codes?: string[];
+            uncovered_beat_numbers?: number[] | null;
+            semantic_issue_codes?: string[] | null;
             semantic_review_enabled?: boolean;
             semantic_review_status?: 'pass' | 'warning' | 'blocked' | null;
             semantic_review_score?: number | null;
