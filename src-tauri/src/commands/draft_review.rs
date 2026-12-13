@@ -78,6 +78,13 @@ impl DraftReview {
             analyze_write_quality(raw, Some(raw), self.target, true, None, Some(&self.context));
         let text = report.story_text.as_deref().unwrap_or_default();
         for phrase in self.verbatim.iter().filter(|s| !text.contains(s.as_str())) {
+            if report
+                .issues
+                .iter()
+                .any(|i| i.code == "missing_original_phrase" && i.evidence.as_ref() == Some(phrase))
+            {
+                continue;
+            }
             if report.status == QualityStatus::Pass {
                 report.status = QualityStatus::Warning;
             }
@@ -113,7 +120,7 @@ pub(super) fn needs_revision(raw: &str, report: &QualityReport) -> bool {
                     i.code.as_str(),
                     "missing_original_phrase"
                         | "below_target_words"
-                        | "opening_replay"
+                        | "opening_bridge_recap"
                         | "timeline_order_anomaly"
                         | "character_state_conflict"
                         | "plot_thread_regression"
@@ -185,6 +192,19 @@ mod tests {
     use super::*;
 
     const PASSAGE: &str = "檐下悬着一只纸灯笼，半边已经给雨洇透了。顾宁伸手去扶，指腹忽然摸到一粒冰凉的铜钉。她把灯笼翻过来，底下贴着张字条，只写了一个时辰。\n\n街口卖馄饨的老人正要收摊。炉膛里最后一点火星灭了，他用毛巾擦干双手，朝桥那头偏了偏脑袋。顾宁顺着他的目光望过去，一条乌篷船慢慢钻出了桥洞。\n\n船头的人撑开伞，伞骨弹开的轻响传了很远。她这才看见那人袖口缝着半朵白梅，和字条背面的印记恰好能拼成一朵。她没有招手，只把灯笼提到窗前，轻轻拨亮了烛芯。";
+
+    #[test]
+    fn explicit_literals_work_without_tool_support_and_cannot_be_lost_on_retry() {
+        let review =
+            DraftReview::new(&json!({"chapter_contract":{"required_beats":["原词：远帆"]}}));
+        let missing = format!("<story>{PASSAGE}</story>");
+        let kept = format!("<story>{PASSAGE}江面上仅剩一叶远帆。</story>");
+        let a = review.inspect(&missing);
+        let b = review.inspect(&kept);
+        assert!(needs_revision(&missing, &a));
+        assert!(prefer_revision(&missing, &a, &kept, &b));
+        assert!(!prefer_revision(&kept, &b, &missing, &a));
+    }
 
     #[test]
     fn only_verified_phrases_affect_revision() {

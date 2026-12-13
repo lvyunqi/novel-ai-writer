@@ -2512,6 +2512,7 @@ export function Write() {
                                                         rows={3}
                                                         placeholder="模型必须兑现的剧情点"
                                                     />
+                                                    <p className="mt-1 text-[11px] text-muted-foreground">需要逐字保留的词语可单独写一行，例如「原词：交班人」。</p>
                                                 </div>
                                                 <div>
                                                     <label className="text-[11px] text-muted-foreground">禁止事项（每行一条）</label>
