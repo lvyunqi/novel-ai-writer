@@ -73,7 +73,7 @@ Novel AI Writer 是一款使用 Tauri、React 和 TypeScript 构建的跨平台�
 
 ## 写作 Agent 自测
 
-运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib` 可离线检查章节检索、查证与修订。配置好模型环境变量后，运行 `npm run test:agent:live -- signal` 可通过真实接口测试一章，可能产生费用。也可在 GitHub Actions 单独发起测试。详见[评测说明](scripts/AGENT_EVALUATION.md)。
+运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib` 可离线检查千章检索、动态记忆、查证、独立审稿和 20 章模拟写作。配置模型环境变量后，运行 `npm run test:agent:live -- signal` 可通过真实接口测试一章，`npm run test:agent:live -- arc20` 会连续生成、审稿并核验 20 章，均可能产生费用。也可在 GitHub Actions 单独发起测试。详见[评测说明](scripts/AGENT_EVALUATION.md)。
 
 ## 💻 推荐 IDE 配置
 

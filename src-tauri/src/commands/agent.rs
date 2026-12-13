@@ -1717,6 +1717,10 @@ pub(super) async fn run_writing(
         "state_conflicts":selected.metrics.character_state_conflicts,"thread_regressions":selected.metrics.plot_thread_regressions,
         "semantic_review_enabled":semantic_enabled,
         "semantic_review_error":semantic_error, "revision_review_error":revision_review_error,
+        "blocked_rule_codes":selected.issues.iter()
+            .filter(|issue| issue.severity == super::write_quality::QualitySeverity::Blocked && !issue.code.starts_with("semantic_"))
+            .map(|issue|issue.code.as_str()).collect::<Vec<_>>(),
+        "uncovered_beat_numbers":selected_semantic.as_ref().map(|review|review.beats.iter().enumerate().filter_map(|(n,b)|(!b.covered).then_some(n+1)).collect::<Vec<_>>()),
         "semantic_issue_codes":selected_semantic.as_ref().map(SemanticReview::issue_codes),
         "semantic_review_status":selected_semantic.as_ref().map(SemanticReview::status),
         "semantic_review_score":selected_semantic.as_ref().map(SemanticReview::score),

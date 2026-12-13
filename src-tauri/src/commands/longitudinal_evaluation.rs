@@ -415,24 +415,33 @@ fn generation_request(
     model: &str,
 ) -> WritingRequest {
     let previous_instruction = task.prior.map_or_else(
-        || "从受潮旧海图和队伍初次集合写起。".into(),
-        |signal| format!("承接上一夜的声音「{signal}」，写出人物反应与线索变化。"),
+        || "写出林岚、周砚和叶微三人带着受潮的旧海图首次会合，并在本夜实际启程的动作。".into(),
+        |signal| {
+            format!(
+                "开场让人物听见上一夜的「{signal}」，立即做出具体反应，随后实际启程抵达下一站。"
+            )
+        },
     );
+    let investigation = if task.n == CHAPTERS {
+        "让队伍把纹章细节与现场旧航标的独有特征逐一比对，写清排除其他来源的实证。"
+    } else {
+        "让队伍展开海图，在现场将银色纹章与本地一条新线索具体比对，写出仍无法确定来历的原因。"
+    };
     WritingRequest {
         project_path: book.path().into(), endpoint:endpoint.into(), api_key:key.into(), model:model.into(),
         system_prompt:"你是长篇连续小说作者。优先读取上下文包的 dynamic_story_state，遇到疑点可调用 get_story_state 和原文阅读工具。严格依据已核实前章和作者契约写作。标记为原词的短语应自然保留，不能用否定、回忆或计划冒充事件发生，不自行改变人物、物品持有人和时间顺序。".into(),
         user_prompt:format!(
-            "连续长篇《雾灯远航》，撰写{}，约180至240字。{previous_instruction}今夜{}，{}，并由接收人妥善保管。调查结果为「{}」。将这些句子自然写进现场场景。继续同一支队伍、同一只匣子和相邻航程，不要重置人物或道具。章末以「{}」的现场声音留下下一章钩子。不要输出章节标题。",
+            "连续长篇《雾灯远航》，撰写{}，约300字。{previous_instruction}今夜{}，{}，接收人必须当场接过并采取具体的安全保管动作，写明交接理由。{investigation}调查结果为「{}」。将这些句子自然写进现场场景。继续同一支队伍、同一只匣子和相邻航程，不要重置人物或道具。章末以「{}」的现场声音留下下一章钩子。不要输出章节标题。",
             task.night(),task.arrival(),task.transfer(),task.plot_evidence(),task.signal
         ),
-        temperature:Some(0.2), max_tokens:Some(900), max_tool_rounds:Some(4),
+        temperature:Some(0.2), max_tokens:Some(1500), max_tool_rounds:Some(4),
         auto_revise:Some(true), semantic_review:Some(true), resume_research:Some(false), skill_ids:None,
         volume_title:Some("雾灯远航".into()), volume_folder:Some("雾灯远航".into()),
         chapter_title:Some(task.night()), chapter_id:None,
         chapter_filename:Some(format!("{:03}.md",task.n)), chapter_index:Some(task.n),
         involved_characters:Some(vec![task.giver.into(),task.recipient.into()]),
         confirmed_context_pack:Some(json!({"chapter_contract":{
-            "target_words":180,"scene_function":format!("{}，在{}完成保管交接并当场核查纹章。",task.night(),task.place),
+            "target_words":300,"scene_function":format!("{}，在{}完成保管交接并当场核查纹章。",task.night(),task.place),
             "ending_hook":format!("结尾现场响起「{}」，留下待回应的线索。",task.signal),
             "required_beats":task.required_beats(),"forbidden_moves":["不得省略本章规定的当面交接，不得让乌木匣在交接之外再次易主。"]
         }}).to_string()),
@@ -527,6 +536,8 @@ async fn evaluate_twenty_chapters(
             "semantic_review_error",
             "revision_review_error",
             "semantic_issue_codes",
+            "uncovered_beat_numbers",
+            "blocked_rule_codes",
             "research_rounds",
         ] {
             checks[field] = metrics[field].clone();
@@ -535,7 +546,9 @@ async fn evaluate_twenty_chapters(
         checks["semantic_passed"] = json!(semantic_passed(&metrics, &task));
         checks["semantic_beats_total"] = metrics["semantic_beats_total"].clone();
         checks["semantic_beats_covered"] = metrics["semantic_beats_covered"].clone();
-        checks["local_quality_blocked"] = json!(metrics["quality"] == "blocked");
+        checks["local_quality_blocked"] = json!(metrics["blocked_rule_codes"]
+            .as_array()
+            .is_none_or(|codes| !codes.is_empty()));
         checks["revision_attempted"] = json!(metrics["revision_attempted"] == true);
         checks["revised"] = json!(metrics["revised"] == true);
         checks["state_tool_calls"] =
