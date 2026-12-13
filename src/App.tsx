@@ -1,19 +1,9 @@
-import { useEffect } from 'react'
+import { subscribeWritingRuns } from './lib/writingRuns'
+import { lazy, Suspense, useEffect } from 'react'
 import { AppLayout } from './components/layout/AppLayout'
 import { useAppStore } from './store'
-import { motion, AnimatePresence } from 'framer-motion'
-import { Settings } from './pages/Settings'
-import { Terminal } from './pages/Terminal'
-import { KnowledgeBase } from './pages/KnowledgeBase'
-import { Write } from './pages/Write'
-import { OutlineEditor } from './pages/OutlineEditor'
+import { motion, AnimatePresence, MotionConfig } from 'framer-motion'
 import { ProjectManagement } from './pages/ProjectManagement'
-import { PromptTemplateEditor } from './pages/PromptTemplateEditor'
-import { WritingProgress } from './pages/WritingProgress'
-import Summaries from './pages/Summaries'
-import { Inspiration } from './pages/Inspiration'
-import { About } from './pages/About'
-import { Skills } from './pages/Skills'
 import { exit } from '@tauri-apps/plugin-process'
 import { listen } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
@@ -21,6 +11,18 @@ import { checkAppUpdate } from './lib/api'
 import { showToast } from './components/ui/ToastContainer'
 import { appAlert, appUpdateDialog } from './components/ui/AppDialog'
 import type { LlmDebugLog } from './store'
+
+const Settings = lazy(() => import('./pages/Settings').then(m => ({ default: m.Settings })))
+const Terminal = lazy(() => import('./pages/Terminal').then(m => ({ default: m.Terminal })))
+const KnowledgeBase = lazy(() => import('./pages/KnowledgeBase').then(m => ({ default: m.KnowledgeBase })))
+const Write = lazy(() => import('./pages/Write').then(m => ({ default: m.Write })))
+const OutlineEditor = lazy(() => import('./pages/OutlineEditor').then(m => ({ default: m.OutlineEditor })))
+const PromptTemplateEditor = lazy(() => import('./pages/PromptTemplateEditor').then(m => ({ default: m.PromptTemplateEditor })))
+const WritingProgress = lazy(() => import('./pages/WritingProgress').then(m => ({ default: m.WritingProgress })))
+const Summaries = lazy(() => import('./pages/Summaries'))
+const Inspiration = lazy(() => import('./pages/Inspiration').then(m => ({ default: m.Inspiration })))
+const About = lazy(() => import('./pages/About').then(m => ({ default: m.About })))
+const Skills = lazy(() => import('./pages/Skills').then(m => ({ default: m.Skills })))
 
 const EXPIRATION_DATE = new Date('2027-05-31T23:00:00+08:00').getTime()
 
@@ -32,7 +34,13 @@ const uiText = {
 }
 
 function App() {
-  const { activePanel, isDarkMode, themeColor, addLlmDebugLog } = useAppStore()
+  const projectPath = useAppStore(s => s.projectPath)
+  const activePanel = useAppStore(s => s.activePanel)
+  const isDarkMode = useAppStore(s => s.isDarkMode)
+  const themeColor = useAppStore(s => s.themeColor)
+  const addLlmDebugLog = useAppStore(s => s.addLlmDebugLog)
+
+  useEffect(subscribeWritingRuns, [])
 
   useEffect(() => {
     let disposed = false
@@ -115,31 +123,35 @@ function App() {
   }, [isDarkMode, themeColor])
 
   return (
-    <AppLayout>
-      <AnimatePresence mode="wait">
-        <motion.div
-          key={activePanel}
-          initial={{ opacity: 0, y: 10 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: -10 }}
-          transition={{ duration: 0.3, ease: 'easeInOut' }}
-          className="h-full w-full"
-        >
-          {activePanel === 'dashboard' && <ProjectManagement />}
-          {activePanel === 'write' && <Write />}
-          {activePanel === 'outline' && <OutlineEditor />}
-          {activePanel === 'progress' && <WritingProgress />}
-          {activePanel === 'knowledge' && <KnowledgeBase />}
-          {activePanel === 'terminal' && <Terminal />}
-          {activePanel === 'prompts' && <PromptTemplateEditor />}
-          {activePanel === 'summaries' && <Summaries />}
-          {activePanel === 'inspiration' && <Inspiration />}
-          {activePanel === 'settings' && <Settings />}
-          {activePanel === 'skills' && <Skills />}
-          {activePanel === 'about' && <About />}
-        </motion.div>
-      </AnimatePresence>
-    </AppLayout>
+    <MotionConfig reducedMotion="user">
+      <AppLayout>
+        <AnimatePresence mode="wait">
+          <motion.div
+            key={activePanel}
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -10 }}
+            transition={{ duration: 0.3, ease: 'easeInOut' }}
+            className="h-full w-full"
+          >
+            <Suspense fallback={<div role="status" className="grid h-full place-items-center text-sm text-muted-foreground">正在加载…</div>}>
+              {activePanel === 'dashboard' && <ProjectManagement />}
+              {activePanel === 'write' && <Write key={projectPath} />}
+              {activePanel === 'outline' && <OutlineEditor key={projectPath} />}
+              {activePanel === 'progress' && <WritingProgress />}
+              {activePanel === 'knowledge' && <KnowledgeBase />}
+              {activePanel === 'terminal' && <Terminal />}
+              {activePanel === 'prompts' && <PromptTemplateEditor />}
+              {activePanel === 'summaries' && <Summaries />}
+              {activePanel === 'inspiration' && <Inspiration />}
+              {activePanel === 'settings' && <Settings />}
+              {activePanel === 'skills' && <Skills />}
+              {activePanel === 'about' && <About />}
+            </Suspense>
+          </motion.div>
+        </AnimatePresence>
+      </AppLayout>
+    </MotionConfig>
   )
 }
 

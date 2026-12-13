@@ -1,7 +1,58 @@
-/**
- * 轻量平台判断。移动端 Tauri WebView 会带 Android/iOS User-Agent，
- * 这里先用前端可同步读取的信号控制布局分支。
- */
+import { useLayoutEffect, useSyncExternalStore, type RefObject } from 'react';
+
+const compactQuery = '(max-width: 1099px)';
+function observeWidth(callback: () => void) {
+    const match = window.matchMedia(compactQuery);
+    match.addEventListener('change', callback);
+    return () => match.removeEventListener('change', callback);
+}
+
+export function useCompactLayout() {
+    return useSyncExternalStore(observeWidth, () => window.matchMedia(compactQuery).matches, () => false);
+}
+
+// Some WebViews resize the layout viewport, others only the visual viewport.
+// Use the visible rectangle once. Ignore pinch zoom so native panning still works.
+export function useVisibleViewport(shell: RefObject<HTMLElement | null>, enabled: boolean) {
+    useLayoutEffect(() => {
+        const node = shell.current;
+        if (!enabled || !node) return;
+        const view = window.visualViewport;
+        let frame = 0;
+        let width = window.innerWidth;
+        let baseline = window.innerHeight;
+        const measure = () => {
+            frame = 0;
+            if (view && Math.abs(view.scale - 1) > 0.02) return;
+            const height = Math.min(window.innerHeight, view?.height || window.innerHeight);
+            const editing = document.activeElement?.matches('input, textarea, [contenteditable="true"]');
+            if (!editing || width !== window.innerWidth) baseline = window.innerHeight;
+            width = window.innerWidth;
+            node.style.setProperty('--visible-height', height + 'px');
+            node.style.setProperty('--visible-top', (view?.offsetTop || 0) + 'px');
+            node.toggleAttribute('data-keyboard', Boolean(editing && Math.max(baseline, window.innerHeight) - height > 90));
+        };
+        const schedule = () => { if (!frame) frame = requestAnimationFrame(measure); };
+        measure();
+        window.addEventListener('resize', schedule);
+        view?.addEventListener('resize', schedule);
+        view?.addEventListener('scroll', schedule);
+        document.addEventListener('focusin', schedule);
+        document.addEventListener('focusout', schedule);
+        return () => {
+            cancelAnimationFrame(frame);
+            window.removeEventListener('resize', schedule);
+            view?.removeEventListener('resize', schedule);
+            view?.removeEventListener('scroll', schedule);
+            document.removeEventListener('focusin', schedule);
+            document.removeEventListener('focusout', schedule);
+            node.style.removeProperty('--visible-height');
+            node.style.removeProperty('--visible-top');
+            node.removeAttribute('data-keyboard');
+        };
+    }, [shell, enabled]);
+}
+
 export function getRuntimeUserAgent(): string {
     if (typeof navigator === 'undefined') return '';
     return navigator.userAgent || '';

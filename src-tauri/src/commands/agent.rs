@@ -860,6 +860,7 @@ async fn request_semantic_review(
                 debug: debug.clone(),
                 run_emitter: Some(run_emitter.clone()),
                 cancellation: Some(cancellation.clone()),
+                request_id: None,
             },
         ) => result,
     }
@@ -1145,6 +1146,7 @@ pub(super) async fn run_writing(
                         debug: debug.clone(),
                         run_emitter: Some(run_emitter.clone()),
                         cancellation: Some(cancellation.clone()),
+                        request_id: None,
                     },
                 )
                 .await
@@ -1453,6 +1455,7 @@ pub(super) async fn run_writing(
                 debug: debug.clone(),
                 run_emitter: Some(run_emitter.clone()),
                 cancellation: Some(cancellation.clone()),
+                request_id: None,
             },
         )
         .await
@@ -1590,10 +1593,15 @@ pub(super) async fn run_writing(
         *messages.last_mut().unwrap() = review.with_contract(revision);
         final_body["messages"] = json!(messages);
         let result = tokio::select! {
-            _ = cancellation.cancelled()=>return Ok(cancelled_generation_result()),
-            r=send_agent_stream(app,&client,&api_url,&api_key,&final_body,StreamEmitOptions{
-                emit_content:false,emit_reasoning:false,debug:debug.clone(),run_emitter:Some(run_emitter.clone()),cancellation:Some(cancellation.clone())
-            })=>r,
+            _ = cancellation.cancelled() => return Ok(cancelled_generation_result()),
+            r = send_agent_stream(app, &client, &api_url, &api_key, &final_body, StreamEmitOptions {
+                emit_content: false,
+                emit_reasoning: false,
+                debug: debug.clone(),
+                run_emitter: Some(run_emitter.clone()),
+                cancellation: Some(cancellation.clone()),
+                request_id: None,
+            }) => r,
         };
         match result {
             Ok(r) => {
@@ -1735,6 +1743,9 @@ pub(super) async fn run_writing(
         "semantic_beats_covered":selected_semantic.as_ref().map(|semantic|semantic.beats.iter().filter(|beat|beat.covered).count())
     }).as_object().unwrap().clone());
     run_guard.finish(json!({"status":"completed","metrics":metrics}));
+    if cancellation.is_cancelled() {
+        return Ok(cancelled_generation_result());
+    }
     Ok(GenericResult {
         success: true,
         data: Some(final_content),

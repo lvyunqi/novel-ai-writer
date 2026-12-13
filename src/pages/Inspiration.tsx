@@ -237,6 +237,7 @@ export function Inspiration() {
 
         // 监听 Token
         const unlistenToken = await listen<string>('chat-token', (event) => {
+            if (typeof event.payload !== 'string') return;
             streamContentRef.current += event.payload
             const currentContent = streamContentRef.current
             setMessages(prev => {
@@ -254,7 +255,8 @@ export function Inspiration() {
         })
 
         // 监听完成
-        const unlistenDone = await listen<string>('chat-done', () => {
+        const unlistenDone = await listen<string>('chat-done', (event) => {
+            if (typeof event.payload !== 'string') return;
             setIsStreaming(false)
         })
 

@@ -62,6 +62,13 @@ jobs:
       - name: Check writing prompt and chapter confirmation
         run: node scripts/check-writing-prompt.mjs
 
+      - name: Check outline validation, progress and retries
+        run: node scripts/check-outline-protocol.mjs
+
+      - name: Check drafts and writing lifecycle in Chrome
+        if: matrix.platform == 'ubuntu-22.04'
+        run: node scripts/check-draft-lifecycle.mjs
+
       - name: Build & Release (tag)
         if: startsWith(github.ref, 'refs/tags/')
         uses: tauri-apps/tauri-action@v0

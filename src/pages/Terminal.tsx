@@ -112,6 +112,7 @@ export function Terminal() {
 
         // 监听流式 token 事件
         const unlistenToken = await listen<string>('chat-token', (event) => {
+            if (typeof event.payload !== 'string') return;
             streamContentRef.current += event.payload;
             const currentContent = streamContentRef.current;
             const currentId = streamMsgIdRef.current;
@@ -121,7 +122,8 @@ export function Terminal() {
         });
 
         // 监听完成事件
-        const unlistenDone = await listen<string>('chat-done', (_event) => {
+        const unlistenDone = await listen<string>('chat-done', (event) => {
+            if (typeof event.payload !== 'string') return;
             setIsStreaming(false);
             unlistenToken();
             unlistenDone();

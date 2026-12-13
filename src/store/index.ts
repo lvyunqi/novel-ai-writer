@@ -1,3 +1,4 @@
+import type { AgentRunEvent } from '../lib/api'
 import { create } from 'zustand'
 import { persist, createJSONStorage, StateStorage } from 'zustand/middleware'
 import { load } from '@tauri-apps/plugin-store'
@@ -7,6 +8,10 @@ import { DEFAULT_LLM_API_PROTOCOL, DEFAULT_LLM_MAX_TOKENS, normalizeMaxTokens, t
 const tauriStorePromise = load('settings.json')
 
 // 实现 Zustand 的自定义异步存储引擎
+let settingsWrite = Promise.resolve()
+// A burst of activity events should not queue a full settings file write per
+// event. Each queued operation writes the most recent snapshot for its key.
+const pendingSettings = new Map<string, { value: string }>()
 const tauriStorage: StateStorage = {
     getItem: async (name: string): Promise<string | null> => {
         const store = await tauriStorePromise;
@@ -14,14 +19,31 @@ const tauriStorage: StateStorage = {
         return value || null;
     },
     setItem: async (name: string, value: string): Promise<void> => {
-        const store = await tauriStorePromise;
-        await store.set(name, value);
-        await store.save();
+        const queued = pendingSettings.get(name);
+        if (queued) {
+            queued.value = value;
+            return settingsWrite;
+        }
+        const latest = { value };
+        pendingSettings.set(name, latest);
+        const write = settingsWrite.then(async () => {
+            if (pendingSettings.get(name) === latest) pendingSettings.delete(name);
+            const store = await tauriStorePromise;
+            await store.set(name, latest.value);
+            await store.save();
+        });
+        settingsWrite = write.catch(() => console.warn('应用设置保存失败'));
+        return settingsWrite;
     },
     removeItem: async (name: string): Promise<void> => {
-        const store = await tauriStorePromise;
-        await store.delete(name);
-        await store.save();
+        pendingSettings.delete(name);
+        const write = settingsWrite.then(async () => {
+            const store = await tauriStorePromise;
+            await store.delete(name);
+            await store.save();
+        });
+        settingsWrite = write.catch(() => console.warn('应用设置删除失败'));
+        return settingsWrite;
     }
 };
 
@@ -50,6 +72,34 @@ export interface LlmDebugLog {
     duration_ms?: number | null
     request_body?: unknown
     detail?: unknown
+}
+
+export interface AppRunRecord {
+    generationId: string
+    projectPath: string | null
+    chapterId?: string
+    status: 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'unsaved'
+    stage: string
+    sequence: number
+    actions: string[]
+    metrics?: Exclude<AgentRunEvent['payload'], string>['metrics']
+    mode?: 'write' | 'quality-repair'
+    semanticReview?: boolean
+    baseRevision?: string
+    baseDraftId?: string
+    lastActionMs?: number
+    error?: string
+    startedAt: string
+    startOrder?: number
+    updatedAt: string
+}
+
+// Limit completed history only. Active tasks must remain reachable for cancellation.
+function limitAgentRuns(runs: Record<string, AppRunRecord>) {
+    let finished = 0
+    return Object.fromEntries(Object.entries(runs)
+        .sort(([, a], [, b]) => b.updatedAt.localeCompare(a.updatedAt))
+        .filter(([, run]) => run.status === 'running' || ++finished <= 40))
 }
 
 export interface QualityRuleConfig {
@@ -167,6 +217,9 @@ interface AppState {
     /** 写作时激活的技能ID列表 */
     activeSkillIds: string[]
 
+    /** 页面切换时仍保留的 Agent 运行摘要。 */
+    agentRuns: Record<string, AppRunRecord>
+
     // Actions
     setProjectPath: (path: string | null) => void
     setBookTitle: (title: string | null) => void
@@ -194,6 +247,8 @@ interface AppState {
     setProjectStyleSkillAutoUpdate: (enabled: boolean) => void
     addRecentProject: (path: string) => void
     setActiveSkillIds: (ids: string[]) => void
+    updateAgentRun: (generationId: string, patch: Partial<AppRunRecord>) => void
+
 }
 
 /**
@@ -234,6 +289,7 @@ export const useAppStore = create<AppState>()(
             recentProjects: [],
             pendingChapterId: null,
             activeSkillIds: [],
+            agentRuns: {},
 
             setProjectPath: (path) => set({ projectPath: path }),
             setPendingChapterId: (id) => set({ pendingChapterId: id }),
@@ -276,6 +332,22 @@ export const useAppStore = create<AppState>()(
             setProjectStyleSkillEnabled: (enabled) => set({ projectStyleSkillEnabled: enabled }),
             setProjectStyleSkillAutoUpdate: (enabled) => set({ projectStyleSkillAutoUpdate: enabled }),
             setActiveSkillIds: (ids) => set({ activeSkillIds: ids }),
+            updateAgentRun: (generationId, patch) => set((state) => {
+                const previous = state.agentRuns[generationId];
+                const now = new Date().toISOString();
+                const next: AppRunRecord = Object.assign({
+                    generationId,
+                    projectPath: null,
+                    status: 'running' as const,
+                    stage: 'queued',
+                    sequence: 0,
+                    actions: [] as string[],
+                    startedAt: now,
+                    startOrder: previous?.startOrder ?? (1 + Math.max(0, ...Object.values(state.agentRuns).map(run => run.startOrder ?? 0))),
+                    updatedAt: now,
+                }, previous, patch, { generationId, updatedAt: now });
+                return { agentRuns: limitAgentRuns({ ...state.agentRuns, [generationId]: next }) };
+            }),
             addRecentProject: (path) => set((state) => {
                 const filtered = state.recentProjects.filter(p => p !== path)
                 return { recentProjects: [path, ...filtered].slice(0, 5) }
@@ -310,6 +382,9 @@ export const useAppStore = create<AppState>()(
                 projectStyleSkillAutoUpdate: state.projectStyleSkillAutoUpdate,
                 recentProjects: state.recentProjects,
                 activeSkillIds: state.activeSkillIds,
+                agentRuns: Object.fromEntries(Object.entries(state.agentRuns).map(([id, run]) => [
+                    id, { ...run, actions: run.actions.slice(-12), error: undefined },
+                ])),
             }),
             merge: (persistedState, currentState) => {
                 const persisted = (persistedState ?? {}) as Partial<AppState>;
@@ -327,6 +402,7 @@ export const useAppStore = create<AppState>()(
                         ...currentState.qualityRuleConfig,
                         ...(persisted.qualityRuleConfig ?? {}),
                     },
+                    agentRuns: limitAgentRuns({ ...persisted.agentRuns, ...currentState.agentRuns }),
                 };
             },
         }

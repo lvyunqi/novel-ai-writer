@@ -2,75 +2,27 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { motion } from 'framer-motion';
 import { Save, FileEdit, GripVertical, Settings2, Plus, CornerDownRight, FileText, Loader2, Package, Sparkles, X } from 'lucide-react';
 import { cn } from '../lib/utils';
+import { chapterFilename, volumeFolder } from '../lib/chapterPaths';
+import { cancelAgentWrite, type GenericResult, type ChapterEntry } from '../lib/api';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { useAppStore } from '../store';
+import { useShallow } from 'zustand/react/shallow';
 import { showToast } from '../components/ui/ToastContainer';
 import { appConfirm } from '../components/ui/AppDialog';
 import { getFallbackEndpoint, getFallbackModel, normalizeMaxTokens } from '../lib/llmProviders';
-import { isMobilePlatform } from '../lib/platform';
-
-/**
- * 健壮的 JSON 数组解析器：多策略容错
- * 处理模型输出中常见的格式问题（多余文字、中文标点、未闭合括号等）
- */
-function robustParseJsonArray(raw: string): any[] {
-    // 策略 1: 提取 ```json ... ``` 代码块
-    const fenceMatch = raw.match(/```json\s*\n?([\s\S]*?)\n?\s*```/);
-    const candidate = fenceMatch ? fenceMatch[1].trim() : raw;
-
-    // 策略 2: 用正则提取最外层 [...]
-    const arrMatch = candidate.match(/\[[\s\S]*\]/);
-    let jsonStr = arrMatch ? arrMatch[0] : candidate;
-
-    // 清洗常见问题
-    jsonStr = jsonStr
-        .replace(/```json/g, '').replace(/```/g, '')  // 残留 fence
-        .replace(/，/g, ',')     // 中文逗号
-        .replace(/：/g, ':')     // 中文冒号
-        .replace(/"/g, '"').replace(/"/g, '"')  // 中文引号
-        .replace(/[\x00-\x1f]/g, (ch) => ch === '\n' || ch === '\r' || ch === '\t' ? ch : '') // 控制字符
-        .trim();
-
-    // 确保首尾是 []
-    if (!jsonStr.startsWith('[')) jsonStr = '[' + jsonStr;
-    if (!jsonStr.endsWith(']')) {
-        // 尝试截断到最后一个 }] 或 } 并补 ]
-        const lastBrace = jsonStr.lastIndexOf('}');
-        if (lastBrace > 0) {
-            jsonStr = jsonStr.substring(0, lastBrace + 1) + ']';
-        }
-    }
-
-    try {
-        const parsed = JSON.parse(jsonStr);
-        if (Array.isArray(parsed)) return parsed;
-    } catch { /* fall through */ }
-
-    // 策略 3: 尝试去除尾部不完整的对象后再解析
-    // 常见情况：最后一个对象被截断
-    const lastCompleteObj = jsonStr.lastIndexOf('},');
-    if (lastCompleteObj > 0) {
-        const truncated = jsonStr.substring(0, lastCompleteObj + 1) + ']';
-        try {
-            const parsed = JSON.parse(truncated);
-            if (Array.isArray(parsed)) return parsed;
-        } catch { /* fall through */ }
-    }
-
-    // 策略 4: 逐对象提取
-    const objects: any[] = [];
-    const objRegex = /\{[^{}]*\}/g;
-    let m;
-    while ((m = objRegex.exec(jsonStr)) !== null) {
-        try {
-            objects.push(JSON.parse(m[0]));
-        } catch { /* skip malformed */ }
-    }
-    if (objects.length > 0) return objects;
-
-    throw new Error('无法从模型输出中解析 JSON 数组');
-}
+import { useCompactLayout } from '../lib/platform';
+import {
+    correlatedStreamPayload,
+    outlineBatchSize,
+    runOutlineBatches,
+    type ChapterSummaryUpdate,
+    type OutlineBatchKind,
+    type OutlineBatchResult,
+    type OutlineGenerationTarget,
+    parseChapterSummaryUpdates,
+    parseChapterTitleUpdates,
+} from '../lib/outlineProtocol';
 
 // 对应 Rust 的 OutlineNodeData
 interface OutlineNode {
@@ -112,10 +64,48 @@ interface KnowledgeEntry {
     attributes?: Record<string, any>;
 }
 
-type IndexedChapter = {
-    child: OutlineNode;
-    index: number;
-};
+function createStreamRequestId(prefix: string): string {
+    const uuid = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    return `${prefix}-${uuid}`;
+}
+
+interface OutlineTask extends OutlineBatchResult {
+    kind: OutlineBatchKind;
+    volumeId: string;
+    running: boolean;
+}
+
+// Persist only a paused target list. No prompt, text, credentials or model
+// output. Resuming is always explicit and rechecks stable IDs and positions.
+function rememberBatch(project: string, task: OutlineTask | null) {
+    const key = 'outline:paused:' + project;
+    try {
+        if (!task) localStorage.removeItem(key);
+        else {
+            const { kind, volumeId, current, total, failed, pending } = task;
+            localStorage.setItem(key, JSON.stringify({ kind, volumeId, current, total, failed, pending }));
+        }
+    } catch {
+        showToast('无法在本机保存大纲任务进度，请在本页完成重试。', 'warning');
+    }
+}
+
+function pausedBatch(project: string): OutlineTask | null {
+    try {
+        const task = JSON.parse(localStorage.getItem('outline:paused:' + project) || 'null') as OutlineTask | null;
+        if (!task || !['title', 'summary'].includes(task.kind) || typeof task.volumeId !== 'string'
+            || !Number.isSafeInteger(task.current) || task.current < 0 || !Number.isSafeInteger(task.total)
+            || !Array.isArray(task.pending) || !Array.isArray(task.failed)
+            || task.current + task.pending.length + task.failed.length !== task.total
+            || task.current >= task.total || [...task.pending, ...task.failed].some(target =>
+                typeof target?.chapterId !== 'string' || !Number.isSafeInteger(target.chapterIndex))) return null;
+        return { ...task, running: false };
+    } catch {
+        return null;
+    }
+}
 
 function countVolumeChapters(volume?: OutlineNode): number {
     return volume?.children?.filter(child => child.level === 2).length || 0;
@@ -130,29 +120,15 @@ function getVolumeChapterOffset(outline: OutlineNode[], volumeId?: string): numb
     return offset;
 }
 
-function getGlobalChapterIndex(outline: OutlineNode[], chapterId?: string): number {
-    if (!chapterId) return 0;
-    let index = 1;
+function chapterNumbers(outline: OutlineNode[]): Map<string, number> {
+    const numbers = new Map<string, number>();
     for (const volume of outline) {
-        const chapters = volume.children?.filter(child => child.level === 2) || [];
-        for (const chapter of chapters) {
-            if (chapter.id === chapterId) return index;
-            index += 1;
+        for (const node of volume.children || []) {
+            if (node.level === 2) numbers.set(node.id, numbers.size + 1);
         }
     }
-    return 0;
+    return numbers;
 }
-
-const OUTLINE_KNOWLEDGE_CATEGORIES = [
-    'character',
-    'relationship',
-    'faction',
-    'system_rule',
-    'location',
-    'item',
-    'event',
-    'world',
-];
 
 const KNOWLEDGE_CATEGORY_LABELS: Record<string, string> = {
     character: '角色',
@@ -264,7 +240,7 @@ function formatVolumeContinuityContext(volumes: OutlineNode[], selectedVolumeId?
     ].join('\n');
 }
 
-function formatChapterAnchors(chapters: OutlineNode[], startIndex?: number, endIndex?: number, chapterOffset = 0): string {
+function formatChapterAnchors(chapters: OutlineNode[], startIndex?: number, endIndex?: number, chapterOffset = 0, targetIds?: Set<string>): string {
     if (chapters.length === 0) return '（暂无章节锚点）';
     const hasRange = startIndex !== undefined && endIndex !== undefined;
     const startLocalIndex = hasRange ? Math.max(1, (startIndex || 1) - chapterOffset) : 1;
@@ -279,7 +255,7 @@ function formatChapterAnchors(chapters: OutlineNode[], startIndex?: number, endI
             return Boolean(chapter.summary?.trim()) && (localIndex <= 3 || localIndex > chapters.length - 3);
         })
         .map(({ chapter, globalIndex }) => {
-            const marker = hasRange && globalIndex >= (startIndex || 0) && globalIndex <= (endIndex || 0)
+            const marker = targetIds?.has(chapter.id)
                 ? '目标'
                 : chapter.summary?.trim()
                     ? '锚点'
@@ -295,7 +271,7 @@ function formatKnowledgeContext(entries: KnowledgeEntry[]): string {
     return Object.entries(KNOWLEDGE_CATEGORY_LABELS)
         .map(([category, label]) => {
             const rows = entries
-                .filter(entry => (entry.category || category) === category && entry.name)
+                .filter(entry => entry.category === category && entry.name)
                 .slice(0, 8)
                 .map(entry => {
                     const desc = entry.description || compactText(entry.attributes, 120);
@@ -317,7 +293,7 @@ function buildOutlineContextPack(args: {
     draftSummary?: string;
     draftCustomRequirements?: string;
     knowledgeEntries?: KnowledgeEntry[];
-    targetRange?: { start: number; end: number };
+    targetRange?: { start: number; end: number; ids: Set<string> };
 }): string {
     const parentVolume = args.selectedNode.level === 1
         ? args.selectedNode
@@ -363,7 +339,7 @@ function buildOutlineContextPack(args: {
         `下一卷交接锚点：${nextVolume ? `${nextVolume.title} - ${compactText(nextVolume.summary, 360)}` : '无'}`,
         '',
         '【章节连续锚点】',
-        formatChapterAnchors(chapters, args.targetRange?.start, args.targetRange?.end, chapterOffset),
+        formatChapterAnchors(chapters, args.targetRange?.start, args.targetRange?.end, chapterOffset, args.targetRange?.ids),
         args.selectedNode.level === 2 ? [
             '',
             '【当前章节邻接】',
@@ -377,8 +353,8 @@ function buildOutlineContextPack(args: {
     ].filter(Boolean).join('\n');
 }
 
-function buildChapterCustomRequirements(generated: any, existing = ''): string {
-    const lines = existing.trim() ? [existing.trim()] : [];
+function buildChapterCustomRequirements(generated: ChapterSummaryUpdate, existing = ''): string {
+    const lines = existing.trim() ? existing.trim().split('\n') : [];
     const fields = [
         ['章节功能', generated?.scene_function],
         ['章尾钩子', generated?.ending_hook],
@@ -391,25 +367,6 @@ function buildChapterCustomRequirements(generated: any, existing = ''): string {
     const forbiddenMoves = textArray(generated?.forbidden_moves);
     if (forbiddenMoves.length > 0) lines.push(`本章禁写：${forbiddenMoves.join('；')}`);
     return Array.from(new Set(lines)).join('\n');
-}
-
-function sanitizeChapterTitle(raw: any, fallback: string): string {
-    const cleaned = textValue(raw, fallback)
-        .replace(/^第[0-9一二三四五六七八九十百零〇]+章[：:\s]*/, '')
-        .replace(/^[《「『“"']+|[》」』”"']+$/g, '')
-        .replace(/[。！？!?，,、；;：:]/g, '')
-        .trim();
-    if (!cleaned) return fallback;
-    return cleaned.length > 14 ? cleaned.slice(0, 14) : cleaned;
-}
-
-function ensureUniqueChapterTitle(raw: any, usedTitles: Set<string>, chapterIndex: number, fallback: string): string {
-    let candidate = sanitizeChapterTitle(raw, fallback);
-    if (candidate && !usedTitles.has(candidate)) return candidate;
-    const fallbackCandidate = sanitizeChapterTitle(fallback, `第${chapterIndex}章`);
-    if (fallbackCandidate && !usedTitles.has(fallbackCandidate)) return fallbackCandidate;
-    candidate = `第${chapterIndex}章${candidate || '转折'}`;
-    return usedTitles.has(candidate) ? `第${chapterIndex}章` : candidate;
 }
 
 function getVolumeWorkflowState(outline: OutlineNode[], selectedNode?: OutlineNode | null) {
@@ -426,7 +383,7 @@ function getVolumeWorkflowState(outline: OutlineNode[], selectedNode?: OutlineNo
         .map((volume, index) => `第${index + 1}卷《${volume.title}》`);
 
     const nextStep = !hasVolumeSummary
-        ? '下一步：先点“深化大纲”，把本卷职责、开局、中段、高潮、卷尾交接定下来。'
+        ? '下一步：先点“深化卷纲”，把本卷职责、开局、中段、高潮、卷尾交接定下来。'
         : chapters.length > 0 && chaptersWithSummaries < chapters.length
             ? '下一步：点“批量章纲”，按当前卷路线连续生成每章剧情。'
             : chapters.length > 0 && chaptersWithCustomTitles < chapters.length
@@ -445,12 +402,29 @@ function getVolumeWorkflowState(outline: OutlineNode[], selectedNode?: OutlineNo
 }
 
 export function OutlineEditor() {
-    const { projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl, llmDebugEnabled, llmLongContextEnabled, llmApiProtocol, llmMaxTokens, setActivePanel, setPendingChapterId } = useAppStore();
-    const isMobile = isMobilePlatform();
+    const {
+        projectPath, llmProvider, llmEndpoint, llmApiKey, llmModel, llmProxyEnabled, llmProxyUrl,
+        llmDebugEnabled, llmLongContextEnabled, llmApiProtocol, llmMaxTokens, setActivePanel, setPendingChapterId,
+    } = useAppStore(useShallow(state => ({
+        projectPath: state.projectPath,
+        llmProvider: state.llmProvider,
+        llmEndpoint: state.llmEndpoint,
+        llmApiKey: state.llmApiKey,
+        llmModel: state.llmModel,
+        llmProxyEnabled: state.llmProxyEnabled,
+        llmProxyUrl: state.llmProxyUrl,
+        llmDebugEnabled: state.llmDebugEnabled,
+        llmLongContextEnabled: state.llmLongContextEnabled,
+        llmApiProtocol: state.llmApiProtocol,
+        llmMaxTokens: state.llmMaxTokens,
+        setActivePanel: state.setActivePanel,
+        setPendingChapterId: state.setPendingChapterId,
+    })));
+    const isMobile = useCompactLayout();
     const fallbackEndpoint = getFallbackEndpoint(llmProvider, llmEndpoint);
     const fallbackModel = getFallbackModel(llmProvider, llmEndpoint);
     const [outline, setOutline] = useState<OutlineNode[]>([]);
-    const [outlineMeta, setOutlineMeta] = useState({ title: '小说大纲', total_target_chapters: 100 });
+    const [outlineMeta, setOutlineMeta] = useState<Omit<OutlineData, 'volumes'>>({ title: '小说大纲', total_target_chapters: 100 });
     const [projectTheme, setProjectTheme] = useState<ProjectThemeData | null>(null);
     const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
     const [isOutlineTreeOpen, setIsOutlineTreeOpen] = useState(() => !isMobile);
@@ -459,8 +433,26 @@ export function OutlineEditor() {
 
     // AI 辅助状态
     const [isGeneratingAI, setIsGeneratingAI] = useState(false);
-    const unlistenRef = React.useRef<(() => void) | null>(null);
-    const unlistenDoneRef = React.useRef<(() => void) | null>(null);
+    const [task, setTask] = useState<OutlineTask | null>(null);
+    const [skipExistingSummaries, setSkipExistingSummaries] = useState(false);
+    const isBatchGenerating = task !== null && task.running && task.kind === 'summary';
+    const isBatchNaming = task !== null && task.running && task.kind === 'title';
+    const busy = Boolean(isGeneratingAI || task?.running || saving);
+    const activeJob = React.useRef<AbortController | null>(null);
+
+    useEffect(() => {
+        const paused = projectPath ? pausedBatch(projectPath) : null;
+        setTask(paused);
+        setIsGeneratingAI(false);
+        setSelectedNodeId(paused?.volumeId ?? null);
+        setOutline([]);
+        setOutlineMeta({ title: '小说大纲', total_target_chapters: 100 });
+        setProjectTheme(null);
+        return () => {
+            activeJob.current?.abort();
+            activeJob.current = null;
+        };
+    }, [projectPath]);
 
     // 表单状态用于受控输入
     const [editedTitle, setEditedTitle] = useState('');
@@ -472,12 +464,11 @@ export function OutlineEditor() {
         setLoading(true);
         try {
             const res = await invoke<any>('load_outline', { projectPath });
+            if (useAppStore.getState().projectPath !== projectPath) return;
             if (res.success && res.data !== 'null') {
                 const data: OutlineData = JSON.parse(res.data);
-                setOutlineMeta({
-                    title: data.title || '小说大纲',
-                    total_target_chapters: data.total_target_chapters || 100,
-                });
+                const { volumes, ...meta } = data;
+                setOutlineMeta({ ...meta, title: meta.title || '小说大纲', total_target_chapters: meta.total_target_chapters || 100 });
 
                 // 递归添加默认展开状态
                 const addExpandState = (nodes: OutlineNode[]): OutlineNode[] => {
@@ -488,11 +479,10 @@ export function OutlineEditor() {
                     }));
                 };
 
-                setOutline(addExpandState(data.volumes || []));
+                setOutline(addExpandState(volumes || []));
 
-                if (data.volumes && data.volumes.length > 0 && !selectedNodeId) {
-                    setSelectedNodeId(data.volumes[0].id);
-                }
+                setSelectedNodeId(previous => previous && validateAndGetSelectedNode(volumes || [], previous)
+                    ? previous : volumes?.[0]?.id ?? null);
             } else {
                 setOutline([]);
             }
@@ -507,6 +497,7 @@ export function OutlineEditor() {
         if (!projectPath) return;
         try {
             const res = await invoke<any>('load_project_theme', { projectPath });
+            if (useAppStore.getState().projectPath !== projectPath) return;
             if (res.success && res.data && res.data !== 'null') {
                 setProjectTheme(JSON.parse(res.data));
             } else {
@@ -523,16 +514,17 @@ export function OutlineEditor() {
         loadProjectTheme();
     }, [loadOutline, loadProjectTheme]);
 
-    const selectedNode = validateAndGetSelectedNode(outline, selectedNodeId);
-    const volumeWorkflowState = getVolumeWorkflowState(outline, selectedNode);
-    const selectedChapterNumber = selectedNode?.level === 2 ? getGlobalChapterIndex(outline, selectedNode.id) : 0;
+    const selectedNode = React.useMemo(() => validateAndGetSelectedNode(outline, selectedNodeId), [outline, selectedNodeId]);
+    const volumeWorkflowState = React.useMemo(() => getVolumeWorkflowState(outline, selectedNode), [outline, selectedNode]);
+    const numbers = React.useMemo(() => chapterNumbers(outline), [outline]);
+    const selectedChapterNumber = selectedNode ? numbers.get(selectedNode.id) || 0 : 0;
     const selectedDisplayTitle = selectedNode
         ? selectedNode.level === 2 && selectedChapterNumber > 0
             ? `第${selectedChapterNumber}章 ${selectedNode.title}`
             : selectedNode.title
         : '';
     const selectedNodeTypeLabel = selectedNode
-        ? selectedNode.level === 1 ? 'Volume 卷' : selectedNode.level === 2 ? 'Chapter 章' : 'Section 节'
+        ? selectedNode.level === 1 ? '卷纲' : selectedNode.level === 2 ? '章纲' : '小节'
         : '未选择';
 
     const handleSelectNode = (nodeId: string) => {
@@ -577,25 +569,87 @@ export function OutlineEditor() {
 
     const loadOutlineKnowledgeContext = async (): Promise<KnowledgeEntry[]> => {
         if (!projectPath) return [];
-        const groups = await Promise.all(
-            OUTLINE_KNOWLEDGE_CATEGORIES.map(category =>
-                invoke<KnowledgeEntry[]>('list_knowledge_entries', { projectPath, category }).catch(() => [])
-            )
-        );
-        return groups.flat();
+        // The backend reads the complete knowledge file even when filtering.
+        // Fetch once and select relevant categories when formatting the prompt.
+        return invoke<KnowledgeEntry[]>('list_knowledge_entries', { projectPath, category: null });
     };
 
-    const handleAIGenerateSummary = async () => {
+    const isActive = (signal: AbortSignal) => !signal.aborted
+        && useAppStore.getState().projectPath === projectPath
+        && useAppStore.getState().activePanel === 'outline';
+
+    // Only previews consume events. A command's own result is authoritative
+    // even when Tauri delivers a final event late or the stream fails.
+    const requestOutline = async (
+        signal: AbortSignal, prompt: string, kind: OutlineBatchKind | 'draft',
+    ): Promise<string> => {
+        const requestId = createStreamRequestId(`outline-${kind}`);
+        let preview = '';
+        let frame: number | undefined;
+        let closed = false;
+        const unlisten = kind === 'draft' ? await listen<unknown>('chat-token', event => {
+            const token = correlatedStreamPayload(event.payload, requestId);
+            if (!closed && isActive(signal) && token) {
+                preview += token;
+                if (frame === undefined) {
+                    frame = requestAnimationFrame(() => {
+                        frame = undefined;
+                        if (!closed && isActive(signal)) setEditedSummary(preview.split('```')[0]);
+                    });
+                }
+            }
+        }) : null;
+        if (unlisten) {
+            if (signal.aborted) unlisten();
+            else signal.addEventListener('abort', unlisten, { once: true });
+        }
+        const cancelRequest = () => { void cancelAgentWrite(requestId); };
+        signal.addEventListener('abort', cancelRequest, { once: true });
+        try {
+            if (!isActive(signal)) throw new Error('大纲任务已停止');
+            const response = await invoke<GenericResult>('chat_stream', {
+                requestId,
+                emitContent: kind === 'draft',
+                projectPath,
+                endpoint: fallbackEndpoint,
+                apiKey: llmApiKey,
+                model: llmModel || fallbackModel,
+                proxyEnabled: llmProxyEnabled,
+                proxyUrl: llmProxyUrl,
+                llmDebugEnabled,
+                llmLongContextEnabled,
+                llmApiProtocol,
+                messages: [
+                    ...(kind === 'draft' ? [] : [{ role: 'system', content: '严格按任务返回单个完整 JSON 数组。保留原始章节 ID 和数字章号。' }]),
+                    { role: 'user', content: prompt },
+                ],
+                temperature: kind === 'title' ? 0.8 : 0.7,
+                maxTokens: normalizeMaxTokens(llmMaxTokens),
+            });
+            if (!isActive(signal)) throw new Error('大纲任务已停止');
+            if (!response.success || !response.data?.trim()) throw new Error(response.error || '模型没有返回有效内容');
+            return response.data;
+        } finally {
+            signal.removeEventListener('abort', cancelRequest);
+            closed = true;
+            if (frame !== undefined) cancelAnimationFrame(frame);
+            if (unlisten && !signal.aborted) {
+                signal.removeEventListener('abort', unlisten);
+                unlisten();
+            }
+        }
+    };
+
+    const handleDraft = async (deepen: boolean) => {
         if (!llmApiKey) {
             showToast('请先配置大模型 API Key', 'warning');
             return;
         }
-        if (!selectedNode) return;
-
+        if (!selectedNode || !projectPath || busy || activeJob.current) return;
+        const job = new AbortController();
+        activeJob.current = job;
         setIsGeneratingAI(true);
         try {
-            const draftSummary = editedSummary;
-            const draftCustomRequirements = editedCustomReqs;
             const knowledgeEntries = await loadOutlineKnowledgeContext();
             const contextPack = buildOutlineContextPack({
                 theme: projectTheme,
@@ -603,12 +657,10 @@ export function OutlineEditor() {
                 outlineTargetChapters: outlineMeta.total_target_chapters,
                 outline,
                 selectedNode,
-                draftSummary,
-                draftCustomRequirements,
+                draftSummary: editedSummary,
+                draftCustomRequirements: editedCustomReqs,
                 knowledgeEntries,
             });
-            // 不再追加，直接清空原本内容，实现“替换”效果
-            setEditedSummary('');
 
             let prompt = `你是一个专业的小说大纲策划。请基于下方“大纲上下文包”扩写选中节点，必须保持全书主线、分卷交接、前后章节因果连续。`;
             if (selectedNode.level === 1) {
@@ -621,74 +673,8 @@ export function OutlineEditor() {
 
             prompt += `\n\n${contextPack}\n\n请直接输出可放入大纲编辑框的正文，不要寒暄。\n请在最后附带一段知识库提取 JSON，用 \`\`\`json 块包裹，键名为 new_characters, new_relationships, new_factions, new_system_rules, new_locations, new_items, new_historical_events, new_worldview_elements，值为包含 name 和 description 的对象数组。JSON 必须合法。`;
 
-            let fullRes = '';
-            unlistenRef.current = await listen<string>('chat-token', (event) => {
-                setEditedSummary(prev => prev + event.payload);
-                fullRes += event.payload;
-            });
-
-            unlistenDoneRef.current = await listen<string>('chat-done', () => {
-                setIsGeneratingAI(false);
-                if (unlistenRef.current) unlistenRef.current();
-                if (unlistenDoneRef.current) unlistenDoneRef.current();
-                extractAndSaveKnowledge(fullRes);
-                showToast('AI 细节扩写完成', 'success');
-            });
-
-            const res = await invoke<any>('chat_stream', {
-                projectPath,
-                endpoint: fallbackEndpoint,
-                apiKey: llmApiKey,
-                model: llmModel || fallbackModel,
-                proxyEnabled: llmProxyEnabled,
-                proxyUrl: llmProxyUrl,
-                llmDebugEnabled,
-                llmLongContextEnabled,
-                llmApiProtocol,
-                messages: [{ role: 'user', content: prompt }],
-                temperature: 0.7,
-                maxTokens: normalizeMaxTokens(llmMaxTokens),
-            });
-
-            if (!res.success) {
-                showToast(`生成失败：${res.error || '模型请求未成功'}`, 'error');
-                setIsGeneratingAI(false);
-            }
-        } catch (err) {
-            console.error(err);
-            setIsGeneratingAI(false);
-            showToast(`请求异常：${String(err)}`, 'error');
-        }
-    };
-
-    // Tier 1: 卷大纲深化，并在此阶段执行实体提取 (Entity Extraction)
-    const handleVolumeDeepen = async () => {
-        if (!llmApiKey) {
-            showToast('请先配置模型 Key', 'warning');
-            return;
-        }
-        if (!selectedNode || selectedNode.level !== 1) return;
-
-        setIsGeneratingAI(true);
-        const draftSummary = editedSummary;
-        const draftCustomRequirements = editedCustomReqs;
-
-        let fullRes = '';
-        try {
-            const knowledgeEntries = await loadOutlineKnowledgeContext();
-            const contextPack = buildOutlineContextPack({
-                theme: projectTheme,
-                outlineTitle: outlineMeta.title,
-                outlineTargetChapters: outlineMeta.total_target_chapters,
-                outline,
-                selectedNode,
-                draftSummary,
-                draftCustomRequirements,
-                knowledgeEntries,
-            });
-            setEditedSummary(''); // 替换模式：清空旧大纲
-
-            const prompt = `你是一个顶级小说架构师。当前正在深化第 ${outline.findIndex(v => v.id === selectedNode.id) + 1} 卷《${selectedNode.title}》。
+            if (deepen) {
+                prompt = `你是一个顶级小说架构师。当前正在深化第 ${outline.findIndex(v => v.id === selectedNode.id) + 1} 卷《${selectedNode.title}》。
 
 ${contextPack}
 
@@ -721,48 +707,30 @@ ${contextPack}
   "new_worldview_elements": [{"name": "世界观", "description": "规则"}]
 }
 前面可以自由描写大纲，最后用 \`\`\`json 块包裹你的知识提取。`;
-            unlistenRef.current = await listen<string>('chat-token', (event) => {
-                setEditedSummary(prev => prev + event.payload);
-                fullRes += event.payload;
-            });
-
-            unlistenDoneRef.current = await listen<string>('chat-done', () => {
-                setIsGeneratingAI(false);
-                if (unlistenRef.current) unlistenRef.current();
-                if (unlistenDoneRef.current) unlistenDoneRef.current();
-                // 尝试提取 JSON 入库
-                extractAndSaveKnowledge(fullRes);
-                showToast('卷纲深化完成', 'success');
-            });
-
-            const res = await invoke<any>('chat_stream', {
-                projectPath,
-                endpoint: fallbackEndpoint,
-                apiKey: llmApiKey,
-                model: llmModel || fallbackModel,
-                proxyEnabled: llmProxyEnabled,
-                proxyUrl: llmProxyUrl,
-                llmDebugEnabled,
-                llmLongContextEnabled,
-                llmApiProtocol,
-                messages: [{ role: 'user', content: prompt }],
-                temperature: 0.7,
-                maxTokens: normalizeMaxTokens(llmMaxTokens),
-            });
-            if (!res.success) {
-                setIsGeneratingAI(false);
-                showToast(`卷纲深化失败：${res.error || '模型请求未成功'}`, 'error');
             }
+            const response = await requestOutline(job.signal, prompt, 'draft');
+            if (!isActive(job.signal)) return;
+            const draft = response.split(/```json/i)[0].trim();
+            if (!draft) throw new Error('未找到大纲正文');
+            setEditedSummary(draft);
+            await extractAndSaveKnowledge(response, job.signal);
+            if (isActive(job.signal)) showToast(deepen ? '卷纲深化完成，请检查后保存' : '细节扩写完成，请检查后保存', 'success');
         } catch (err) {
-            console.error(err);
-            setIsGeneratingAI(false);
-            showToast(`卷纲深化异常：${String(err)}`, 'error');
+            if (isActive(job.signal)) {
+                setEditedSummary(editedSummary);
+                showToast(`生成失败，原稿已保留：${String(err)}`, 'error');
+            }
+        } finally {
+            if (activeJob.current === job) {
+                setIsGeneratingAI(false);
+                activeJob.current = null;
+            }
         }
     };
 
-    const extractAndSaveKnowledge = async (text: string) => {
+    const extractAndSaveKnowledge = async (text: string, signal: AbortSignal) => {
         if (!projectPath) return;
-        const match = text.match(/```json\n([\s\S]*?)\n```/) || text.match(/{[\s\S]*"new_characters"[\s\S]*}/);
+        const match = text.match(/```json\s*([\s\S]*?)\s*```/i) || text.match(/{[\s\S]*"new_characters"[\s\S]*}/);
         if (!match) return;
         try {
             const data = JSON.parse(match[1] || match[0]);
@@ -771,6 +739,7 @@ ${contextPack}
             const saveEntities = async (arr: any[], category: string) => {
                 if (!Array.isArray(arr)) return;
                 for (const item of arr) {
+                    if (!isActive(signal)) return;
                     if (item.name) {
                         await invoke('add_knowledge_entry', {
                             projectPath,
@@ -791,85 +760,118 @@ ${contextPack}
             await saveEntities(data.new_items, 'item');
             await saveEntities(data.new_historical_events, 'event');
             await saveEntities(data.new_worldview_elements, 'world');
-            console.log('知识库自动提取入库成功!');
-
-        } catch (e) {
-            console.error("解析实体 JSON 失败", e);
+        } catch {
+            if (isActive(signal)) showToast('知识库条目未能全部提取或写入，请核对。', 'warning');
         }
     };
 
-    const [isBatchGenerating, setIsBatchGenerating] = useState(false);
-    const [batchProgress, setBatchProgress] = useState({ current: 0, total: 0 });
-    const [skipExistingSummaries, setSkipExistingSummaries] = useState(false);
-
-    // Tier 2: 批量生成章纲 (按批次分段生成，避免 Token 超长导致 JSON 截断)
-    const handleBatchGenerateChapters = async () => {
+    const handleBatch = async (kind: OutlineBatchKind, retry?: OutlineTask) => {
+        if (!projectPath || !selectedNode || selectedNode.level !== 1 || busy || activeJob.current) return;
         if (!llmApiKey) {
             showToast('请先配置模型 Key', 'warning');
             return;
         }
-        if (!projectPath) return;
-        if (!selectedNode || selectedNode.level !== 1) return;
-        if (!selectedNode.children || selectedNode.children.length === 0) {
-            showToast('该卷下没有章节节点，请先添加子节点', 'warning');
+        const chapters = (selectedNode.children || []).filter(node => node.level === 2).map(node => ({ ...node }));
+        if (!chapters.length) {
+            showToast('该卷下没有章节，请先添加章节', 'warning');
             return;
         }
-
-        setIsBatchGenerating(true);
-        const allChildren = selectedNode.children;
         const chapterOffset = getVolumeChapterOffset(outline, selectedNode.id);
-        const targetChapters: IndexedChapter[] = allChildren
-            .map((child, index) => ({ child, index: chapterOffset + index + 1 }))
-            .filter(({ child }) => !skipExistingSummaries || !child.summary?.trim());
-        if (targetChapters.length === 0) {
-            showToast('所有章节已有摘要，无需生成', 'info');
-            setIsBatchGenerating(false);
+        const retryTargets = retry ? [...retry.failed, ...retry.pending] : [];
+        const retryIds = retry ? new Set(retryTargets.map(target => target.chapterId)) : null;
+        let targets: OutlineGenerationTarget[] = chapters.flatMap((child, i) => {
+            if (retryIds ? !retryIds.has(child.id) : kind === 'summary' && skipExistingSummaries && child.summary?.trim()) return [];
+            return [{ chapterId: child.id, chapterIndex: chapterOffset + i + 1 }];
+        });
+        if (retry && (retry.volumeId !== selectedNode.id || retryTargets.length !== targets.length
+            || targets.some((target, i) => retryTargets[i].chapterId !== target.chapterId || retryTargets[i].chapterIndex !== target.chapterIndex))) {
+            showToast('大纲结构已更改，请核对目标章节后重新生成', 'warning');
             return;
         }
-        const totalChapters = targetChapters.length;
-        setBatchProgress({ current: 0, total: totalChapters });
+        if (!targets.length) {
+            showToast('所有章节已有摘要，无需生成', 'info');
+            return;
+        }
+        if (kind === 'title' && !chapters.some(chapter => chapter.summary?.trim())) {
+            showToast('请先生成章纲摘要，再命名章节', 'warning');
+            return;
+        }
+        const job = new AbortController();
+        activeJob.current = job;
+        const currentJob = () => activeJob.current === job && useAppStore.getState().projectPath === projectPath
+            && useAppStore.getState().activePanel === 'outline';
+        const active = () => currentJob() && !job.signal.aborted;
+        const updateProgress = (progress: OutlineBatchResult, running = true) => {
+            const previous = retry?.current ?? 0;
+            if (!currentJob()) return;
+            const next = {
+                ...progress,
+                current: previous + progress.current,
+                total: previous + progress.total,
+                kind,
+                volumeId: selectedNode.id,
+                running,
+            };
+            setTask(next);
+            if (!running) rememberBatch(projectPath, next.current < next.total ? next : null);
+        };
+        updateProgress({ current: 0, total: targets.length, failed: [], pending: targets });
 
         try {
-            const knowledgeEntries = await loadOutlineKnowledgeContext();
-            const runningChapters = allChildren.map((child, index) => ({
-                index: chapterOffset + index + 1,
-                title: child.title,
-                summary: child.summary || '',
-                custom_requirements: child.custom_requirements || '',
-            }));
-            const BATCH_SIZE = 10;
+            if (kind === 'title') {
+                const files = await invoke<ChapterEntry[]>('list_chapters', { projectPath });
+                if (!currentJob()) return;
+                const folder = volumeFolder(selectedNode.title).toLowerCase();
+                const existing = new Set(files.filter(file => file.volume.toLowerCase() === folder)
+                    .map(file => file.filename.toLowerCase()));
+                const count = targets.length;
+                targets = targets.filter(target => !existing.has(chapterFilename(chapters[target.chapterIndex - chapterOffset - 1].title).toLowerCase()));
+                if (!targets.length) {
+                    setTask(null);
+                    rememberBatch(projectPath, null);
+                    showToast('目标章节均已有正文，已跳过命名', 'info');
+                    return;
+                }
+                if (count !== targets.length) showToast('已跳过 ' + (count - targets.length) + ' 个已有正文的章节', 'info');
+                updateProgress({ current: 0, total: targets.length, failed: [], pending: targets });
+            }
+            const knowledgeEntries = kind === 'summary' ? await loadOutlineKnowledgeContext() : [];
+            const size = outlineBatchSize(kind, normalizeMaxTokens(llmMaxTokens), Boolean(retry));
+            const byId = new Map(chapters.map(chapter => [chapter.id, chapter]));
+            const expected = (id: string) => {
+                const current = byId.get(id)!;
+                return { expected_title: current.title, expected_summary: current.summary || '' };
+            };
+            const prepare = async (batch: OutlineGenerationTarget[]) => {
+                const startIndex = batch[0].chapterIndex;
+                const endIndex = batch[batch.length - 1].chapterIndex;
+                const batchTargets = batch.map(target => ({
+                    child: byId.get(target.chapterId)!,
+                    index: target.chapterIndex,
+                }));
 
-            for (let i = 0; i < totalChapters; i += BATCH_SIZE) {
-                const batchTargets = targetChapters.slice(i, i + BATCH_SIZE);
-                const currentBatchSize = batchTargets.length;
-                const startIndex = batchTargets[0].index;
-                const endIndex = batchTargets[batchTargets.length - 1].index;
-                const contextPack = buildOutlineContextPack({
-                    theme: projectTheme,
-                    outlineTitle: outlineMeta.title,
-                    outlineTargetChapters: outlineMeta.total_target_chapters,
-                    outline,
-                    selectedNode,
-                    draftSummary: editedSummary,
-                    draftCustomRequirements: editedCustomReqs,
-                    knowledgeEntries,
-                    targetRange: { start: startIndex, end: endIndex },
-                });
-                const previousSummariesContext = runningChapters
-                    .filter(chapter => chapter.index < startIndex && chapter.summary.trim())
-                    .slice(-5)
-                    .map(chapter => `第${chapter.index}章 ${chapter.title}: ${compactText(chapter.summary, 180)}`)
-                    .join('\n');
-                const nextAnchorsContext = runningChapters
-                    .filter(chapter => chapter.index > endIndex && chapter.summary.trim())
-                    .slice(0, 3)
-                    .map(chapter => `第${chapter.index}章 ${chapter.title}: ${compactText(chapter.summary, 180)}`)
-                    .join('\n');
-                const targetList = batchTargets.map(({ child, index }) =>
-                    `第${index}章 ${child.title}\n已有约束：${compactText(child.custom_requirements || '无', 220)}\n当前摘要：${compactText(child.summary || '待生成', 160)}`
-                ).join('\n\n');
-
-                const prompt = `作为小说策划，请根据“大纲上下文包”为目标章节生成连续章纲。
+                if (kind === 'summary') {
+                    const contextPack = buildOutlineContextPack({
+                        theme: projectTheme,
+                        outlineTitle: outlineMeta.title,
+                        outlineTargetChapters: outlineMeta.total_target_chapters,
+                        outline,
+                        selectedNode: { ...selectedNode, children: chapters },
+                        draftSummary: editedSummary,
+                        draftCustomRequirements: editedCustomReqs,
+                        knowledgeEntries,
+                        targetRange: { start: startIndex, end: endIndex, ids: new Set(batch.map(target => target.chapterId)) },
+                    });
+                    const formatAnchor = (chapter: OutlineNode) =>
+                        `第${numbers.get(chapter.id)}章 ${chapter.title}: ${compactText(chapter.summary, 180)}`;
+                    const previousSummariesContext = chapters.slice(0, startIndex - chapterOffset - 1)
+                        .filter(chapter => chapter.summary?.trim()).slice(-5).map(formatAnchor).join('\n');
+                    const nextAnchorsContext = chapters.slice(endIndex - chapterOffset)
+                        .filter(chapter => chapter.summary?.trim()).slice(0, 3).map(formatAnchor).join('\n');
+                    const targetList = batchTargets.map(({ child, index }) =>
+                        `chapter_id=${JSON.stringify(child.id)}\n第${index}章 ${child.title}\n已有约束：${compactText(child.custom_requirements || '无', 220)}\n当前摘要：${compactText(child.summary || '待生成', 160)}`
+                    ).join('\n\n');
+                    const prompt = `作为小说策划，请根据“大纲上下文包”为目标章节生成连续章纲。
 
 ${contextPack}
 
@@ -889,7 +891,8 @@ ${nextAnchorsContext || '（后续暂无已确认锚点，请以本卷卷尾交�
 ${targetList}
 
 你必须且只能返回一个纯 JSON 数组，禁止输出任何解释、标题、代码围栏或额外文字。
-数组必须恰好包含 ${currentBatchSize} 个对象，每个对象的字段如下：
+数组必须恰好包含 ${batch.length} 个对象，每个对象的字段如下：
+- chapter_id: 必须原样返回上面目标章节的 chapter_id
 - chapter_index: 章节序号（必须对应上面目标章节的真实序号）
 - summary: 本章剧情摘要（string）
 - key_events: 关键事件列表（string[]）
@@ -899,227 +902,86 @@ ${targetList}
 - continuity_note: 与前后章的因果衔接说明（string）
 - forbidden_moves: 本章禁止写偏的事项（string[]）
 
-所有字符串中的双引号必须用 \\" 转义，禁止使用中文引号。
-示例（仅展示格式，请生成完整 ${currentBatchSize} 个）：
-[{"chapter_index":${startIndex},"summary":"剧情...","key_events":["事件"],"characters_involved":["人物"],"scene_function":"承接上一章并引出新线索","ending_hook":"新的危机逼近","continuity_note":"紧接上一章结果推进","forbidden_moves":["不能跳过上一章代价"]}]`;
-
-                // 包装在一个 Promise 里方便 await 这个流的过程
-                await new Promise<void>(async (resolve, reject) => {
-                    let fullText = "";
-                    const unlistenText = await listen<string>('chat-token', (event) => {
-                        fullText += event.payload;
-                    });
-
-                    const unlistenEnd = await listen<string>('chat-done', async () => {
-                        unlistenText(); unlistenEnd();
-                        try {
-                            const updates = robustParseJsonArray(fullText);
-
-                            const nodeUpdates = batchTargets.map(({ child, index }, localIdx) => {
-                                const generated = updates.find((u: any) => Number(u.chapter_index) === index) || updates[localIdx];
-                                return {
-                                    chapter_id: child.id,
-                                    summary: textValue(generated?.summary, child.summary || ''),
-                                    key_events: generated ? textArray(generated.key_events) : child.key_events || [],
-                                    characters_involved: generated ? textArray(generated.characters_involved) : child.characters_involved || [],
-                                    custom_requirements: buildChapterCustomRequirements(generated, child.custom_requirements || ''),
-                                };
-                            });
-
-                            await invoke('batch_update_chapter_summaries', {
-                                projectPath,
-                                updates: nodeUpdates
-                            });
-
-                            nodeUpdates.forEach((update, localIdx) => {
-                                const chapter = runningChapters[batchTargets[localIdx].index - chapterOffset - 1];
-                                if (chapter) {
-                                    chapter.summary = update.summary;
-                                    chapter.custom_requirements = update.custom_requirements;
-                                }
-                            });
-
-                            setBatchProgress(prev => ({ ...prev, current: prev.current + currentBatchSize }));
-                            resolve();
-                        } catch (e) {
-                            console.error("解析批次章纲失败, 原文:", fullText.substring(0, 500));
-                            // 跳过失败批次而非中断整个流程
-                            showToast(`第 ${startIndex}-${endIndex} 章解析失败，已跳过`, 'warning');
-                            setBatchProgress(prev => ({ ...prev, current: prev.current + currentBatchSize }));
-                            resolve(); // 继续下一批次
+JSON 字段名与值使用英文双引号，中文标点保持原样。
+示例（仅展示格式，请生成完整 ${batch.length} 个）：
+[{"chapter_id":${JSON.stringify(batch[0].chapterId)},"chapter_index":${startIndex},"summary":"剧情...","key_events":["事件"],"characters_involved":["人物"],"scene_function":"承接上一章并引出新线索","ending_hook":"新的危机逼近","continuity_note":"紧接上一章结果推进","forbidden_moves":["不能跳过上一章代价"]}]`;
+                    const raw = await requestOutline(job.signal, prompt, kind);
+                    const updates = parseChapterSummaryUpdates(raw, batch).map(generated => ({
+                        ...expected(generated.chapter_id),
+                        chapter_id: generated.chapter_id,
+                        chapter_index: generated.chapter_index,
+                        summary: generated.summary,
+                        key_events: generated.key_events,
+                        characters_involved: generated.characters_involved,
+                        custom_requirements: buildChapterCustomRequirements(generated, byId.get(generated.chapter_id)?.custom_requirements),
+                    }));
+                    return async () => {
+                        if (!active()) throw new Error('大纲任务已停止');
+                        const result = await invoke<GenericResult>('batch_update_chapter_summaries', { projectPath, updates });
+                        if (!result.success) throw new Error(result.error || '章纲保存失败');
+                        for (const update of updates) {
+                            const chapter = byId.get(update.chapter_id)!;
+                            chapter.summary = update.summary;
+                            chapter.custom_requirements = update.custom_requirements;
                         }
-                    });
-
-                    invoke<any>('chat_stream', {
-                        projectPath,
-                        endpoint: fallbackEndpoint,
-                        apiKey: llmApiKey,
-                        model: llmModel || fallbackModel,
-                        proxyEnabled: llmProxyEnabled,
-                        proxyUrl: llmProxyUrl,
-                        llmDebugEnabled,
-                        llmLongContextEnabled,
-                        llmApiProtocol,
-                        messages: [
-                            { role: 'system', content: '你是一个小说策划助手。你必须直接输出合法的原始 JSON 数组，禁止使用 Markdown 格式、代码围栏或任何非 JSON 文字。' },
-                            { role: 'user', content: prompt }
-                        ],
-                        temperature: 0.7,
-                        maxTokens: normalizeMaxTokens(llmMaxTokens),
-                    }).catch(reject);
-                });
-            } // end for
-
-            // 所有批次完成
-            await loadOutline();
-            showToast('全卷章纲已按项目圣经与分卷路线连续生成', 'success');
-            setIsBatchGenerating(false);
-
-        } catch (err) {
-            console.error(err);
-            showToast(`批量生成请求失败或中途中断：${String(err)}`, 'error');
-            setIsBatchGenerating(false);
-        }
-    };
-
-    // Tier 2.5: 批量生成章名 (根据已有的章节摘要生成富有悬念感的标题)
-    const [isBatchNaming, setIsBatchNaming] = useState(false);
-    const [namingProgress, setNamingProgress] = useState({ current: 0, total: 0 });
-
-    const handleBatchGenerateChapterTitles = async () => {
-        if (!llmApiKey) {
-            showToast('请先配置模型 Key', 'warning');
-            return;
-        }
-        if (!projectPath) return;
-        if (!selectedNode || selectedNode.level !== 1) return;
-        if (!selectedNode.children || selectedNode.children.length === 0) {
-            showToast('该卷下没有章节节点', 'warning');
-            return;
-        }
-
-        const children = selectedNode.children;
-        const totalChapters = children.length;
-        const chapterOffset = getVolumeChapterOffset(outline, selectedNode.id);
-
-        // 检查是否有摘要
-        const hasSummaries = children.some(c => c.summary && c.summary.trim());
-        if (!hasSummaries) {
-            showToast('请先生成章纲摘要（Tier 2），然后再来命名章节', 'warning');
-            return;
-        }
-
-        setIsBatchNaming(true);
-        setNamingProgress({ current: 0, total: totalChapters });
-
-        try {
-            const knowledgeEntries = await loadOutlineKnowledgeContext();
-            const usedTitles = new Set(children.map(child => child.title?.trim()).filter(Boolean));
-            const BATCH_SIZE = 20;
-
-            for (let i = 0; i < totalChapters; i += BATCH_SIZE) {
-                const batchChildren = children.slice(i, i + BATCH_SIZE);
-                const startIndex = chapterOffset + i + 1;
-                const endIndex = chapterOffset + i + batchChildren.length;
-                const contextPack = buildOutlineContextPack({
-                    theme: projectTheme,
-                    outlineTitle: outlineMeta.title,
-                    outlineTargetChapters: outlineMeta.total_target_chapters,
-                    outline,
-                    selectedNode,
-                    draftSummary: editedSummary,
-                    draftCustomRequirements: editedCustomReqs,
-                    knowledgeEntries,
-                    targetRange: { start: startIndex, end: endIndex },
-                });
-
-                const chapterList = batchChildren.map((child, idx) =>
-                    `第${startIndex + idx}章 ${child.title}: ${child.summary || '（暂无摘要）'}`
-                ).join('\n');
-
-                const prompt = `请根据大纲上下文和章节剧情，为每一章生成一个不重复、不剧透、贴合本卷风格的章节标题（4~10个字）。
-
-${contextPack}
-
-【已有标题，禁止重复】
-${Array.from(usedTitles).join('、') || '无'}
-
+                    };
+                } else {
+                    // Naming needs local summaries and stylistic context, not the entire project bible.
+                    const targetIds = new Set(batch.map(target => target.chapterId));
+                    const usedTitles = new Set(chapters.filter(c => !targetIds.has(c.id)).map(c => c.title?.trim()).filter(Boolean));
+                    const chapterList = batchTargets.map(({ child, index }) =>
+                        `chapter_id=${JSON.stringify(child.id)} 第${index}章 ${child.title}：${compactText(child.summary || child.custom_requirements || '暂无摘要', 420)}`
+                    ).join('\n');
+                    const prompt = `请为小说《${outlineMeta.title}》的《${selectedNode.title}》卷生成 4~10 字、不剧透且不重复的章节标题。
+类型：${projectTheme?.genre || '未设定'}。卷概要：${compactText(editedSummary, 350)}
+邻章标题：${chapters[startIndex - chapterOffset - 2]?.title || '卷首'}、${chapters[endIndex - chapterOffset]?.title || '卷尾'}
+本卷已有标题，禁止重复：${[...usedTitles].join('、') || '无'}
 【目标章节】
 ${chapterList}
-
-你必须且只能返回一个纯 JSON 数组，禁止输出任何解释、标题、代码围栏或额外文字。
-数组必须恰好包含 ${batchChildren.length} 个对象，每个对象仅有两个字段：
-- chapter_index: 章节序号（从 ${startIndex} 递增）
-- title: 章节标题（string，4~10个中文字）
-
-示例：[{"chapter_index":${startIndex},"title":"龙墟之下"}]`;
-
-                await new Promise<void>(async (resolve, reject) => {
-                    let fullText = "";
-                    const unlistenText = await listen<string>('chat-token', (event) => {
-                        fullText += event.payload;
-                    });
-
-                    const unlistenEnd = await listen<string>('chat-done', async () => {
-                        unlistenText(); unlistenEnd();
-                        try {
-                            const updates = robustParseJsonArray(fullText);
-
-                            const titleUpdates = batchChildren.map((child, localIdx) => {
-                                const absoluteIdx = chapterOffset + i + localIdx + 1;
-                                const generated = updates.find((u: any) => u.chapter_index === absoluteIdx) || updates[localIdx];
-                                usedTitles.delete(child.title?.trim());
-                                const title = ensureUniqueChapterTitle(generated?.title, usedTitles, absoluteIdx, child.title);
-                                usedTitles.add(title);
-                                return {
-                                    chapter_id: child.id,
-                                    title,
-                                };
-                            });
-
-                            await invoke('batch_update_chapter_titles', {
-                                projectPath,
-                                    updates: titleUpdates
-                                });
-
-                                setNamingProgress(prev => ({ ...prev, current: prev.current + batchChildren.length }));
-                                resolve();
-                        } catch (e) {
-                            console.error("解析批次章名失败, 原文:", fullText.substring(0, 500));
-                            showToast(`第 ${startIndex} 章起的章名解析失败，已跳过`, 'warning');
-                            setNamingProgress(prev => ({ ...prev, current: prev.current + batchChildren.length }));
-                            resolve();
-                        }
-                    });
-
-                    invoke<any>('chat_stream', {
-                        projectPath,
-                        endpoint: fallbackEndpoint,
-                        apiKey: llmApiKey,
-                        model: llmModel || fallbackModel,
-                        proxyEnabled: llmProxyEnabled,
-                        proxyUrl: llmProxyUrl,
-                        llmDebugEnabled,
-                        llmLongContextEnabled,
-                        llmApiProtocol,
-                        messages: [
-                            { role: 'system', content: '你是一个小说命名助手。你必须直接输出合法的原始 JSON 数组，禁止使用 Markdown 格式、代码围栏或任何非 JSON 文字。' },
-                            { role: 'user', content: prompt }
-                        ],
-                        temperature: 0.8,
-                        maxTokens: normalizeMaxTokens(llmMaxTokens),
-                    }).catch(reject);
-                });
-            }
-
+只返回纯 JSON 数组，恰好 ${batch.length} 项。原样返回每章的 chapter_id 及真实数字章号 chapter_index，禁止按位置重编号。
+示例：[{"chapter_id":${JSON.stringify(batch[0].chapterId)},"chapter_index":${startIndex},"title":"龙墟之下"}]`;
+                    const raw = await requestOutline(job.signal, prompt, kind);
+                    const proposals = parseChapterTitleUpdates(raw, batch);
+                    return async () => {
+                        // Recheck after earlier batches commit, even when responses arrive out of order.
+                        const taken = new Set(chapters.filter(c => !targetIds.has(c.id))
+                            .map(c => chapterFilename(c.title.trim()).toLowerCase()));
+                        const updates = proposals.map(update => {
+                            const title = update.title;
+                            if (!title || taken.has(chapterFilename(title).toLowerCase())) throw new Error(`第 ${update.chapter_index} 章标题为空或重复`);
+                            taken.add(chapterFilename(title).toLowerCase());
+                            return { ...expected(update.chapter_id), ...update, title };
+                        });
+                        if (!active()) throw new Error('大纲任务已停止');
+                        const result = await invoke<GenericResult>('batch_update_chapter_titles', { projectPath, updates });
+                        if (!result.success) throw new Error(result.error || '章名保存失败');
+                        for (const update of updates) byId.get(update.chapter_id)!.title = update.title;
+                    };
+                }
+            };
+            if (!currentJob()) return;
+            rememberBatch(projectPath, null);
+            const result = await runOutlineBatches(targets, size, prepare, updateProgress, active, kind);
+            if (!currentJob()) return;
             await loadOutline();
-            showToast('全卷章名生成成功', 'success');
-            setIsBatchNaming(false);
-
+            if (!currentJob()) return;
+            updateProgress(result, false);
+            if (result.pending.length && !result.failed.length) {
+                showToast('已暂停，未保存的章节可稍后继续。', 'info');
+            } else if (result.failed.length) {
+                showToast(`本次已保存 ${result.current}/${result.total} 章，任务暂停，可重试未保存章节`, 'warning');
+            } else {
+                showToast(`已保存 ${result.current} 个${kind === 'summary' ? '章纲' : '章名'}`, 'success');
+            }
         } catch (err) {
-            console.error(err);
-            showToast(`批量章名生成失败：${String(err)}`, 'error');
-            setIsBatchNaming(false);
+            if (currentJob()) {
+                updateProgress({ current: 0, total: targets.length, failed: [], pending: targets, error: String(err) }, false);
+                showToast('批量生成失败，请核对后重试。', 'error');
+            }
+        } finally {
+            // Stop any prefetched request after a failed earlier batch.
+            job.abort();
+            if (activeJob.current === job) activeJob.current = null;
         }
     };
 
@@ -1146,11 +1008,10 @@ ${chapterList}
             const res = await invoke<any>('update_outline_node', {
                 projectPath,
                 nodeId: selectedNode.id,
+                expectedTitle: selectedNode.title,
+                expectedSummary: selectedNode.summary || '',
                 title: editedTitle,
                 summary: editedSummary,
-                status: selectedNode.status,
-                keyEvents: selectedNode.key_events,
-                charactersInvolved: selectedNode.characters_involved,
                 customRequirements: editedCustomReqs
             });
 
@@ -1181,10 +1042,11 @@ ${chapterList}
     };
 
     const saveFullOutline = async (newOutline: OutlineNode[]) => {
-        if (!projectPath) return;
+        if (!projectPath) return false;
         setSaving(true);
         try {
             const data: OutlineData = {
+                ...outlineMeta,
                 title: outlineMeta.title || projectTheme?.title || '小说大纲',
                 total_target_chapters: outlineMeta.total_target_chapters || 100,
                 volumes: newOutline.map(v => {
@@ -1195,24 +1057,32 @@ ${chapterList}
                     return cleanNode(v);
                 })
             };
-            await invoke('save_outline', {
+            const result = await invoke<GenericResult>('save_outline', {
                 projectPath,
                 outlineJson: JSON.stringify(data)
             });
+            if (!result.success) throw new Error(result.error || '结构未保存');
+            if (useAppStore.getState().projectPath !== projectPath) return false;
+            setOutline(newOutline);
             showToast('大纲结构已保存', 'success');
+            return true;
         } catch (err) {
             console.error('保存大纲树失败:', err);
             showToast(`保存大纲结构失败：${String(err)}`, 'error');
+            return false;
         } finally {
             setSaving(false);
         }
     };
 
-    const handleAddVolume = () => {
+    const handleAddVolume = async () => {
+        const volumes = new Set(outline.map(node => node.title));
+        let number = outline.length + 1;
+        while (volumes.has('第 ' + number + ' 卷')) number++;
         const newVol: OutlineNode = {
             id: crypto.randomUUID(),
             level: 1,
-            title: `第 ${outline.length + 1} 卷`,
+            title: `第 ${number} 卷`,
             summary: '',
             status: 'not_started',
             key_events: [],
@@ -1221,17 +1091,19 @@ ${chapterList}
             isExpanded: true
         };
         const newOutline = [...outline, newVol];
-        setOutline(newOutline);
-        saveFullOutline(newOutline);
+        if (!await saveFullOutline(newOutline)) return;
         setSelectedNodeId(newVol.id);
         if (isMobile) setIsOutlineTreeOpen(false);
     };
 
-    const handleAddChildNode = () => {
+    const handleAddChildNode = async () => {
         if (!selectedNode || selectedNode.level >= 3) return;
 
         const newLevel = selectedNode.level + 1;
-        const newTitle = newLevel === 2 ? `新章节` : `新小节`;
+        const base = newLevel === 2 ? '新章节' : '新小节';
+        const siblings = new Set(selectedNode.children?.map(node => node.title));
+        let newTitle = base;
+        for (let suffix = 2; siblings.has(newTitle); suffix++) newTitle = base + ' ' + suffix;
 
         const newNode: OutlineNode = {
             id: crypto.randomUUID(),
@@ -1261,8 +1133,7 @@ ${chapterList}
         };
 
         const newOutline = addChildRecursive(outline);
-        setOutline(newOutline);
-        saveFullOutline(newOutline);
+        if (!await saveFullOutline(newOutline)) return;
         setSelectedNodeId(newNode.id);
         if (isMobile) setIsOutlineTreeOpen(false);
     };
@@ -1288,8 +1159,7 @@ ${chapterList}
         };
 
         const newOutline = deleteRecursive(outline);
-        setOutline(newOutline);
-        saveFullOutline(newOutline);
+        if (!await saveFullOutline(newOutline)) return;
         setSelectedNodeId(null);
         if (isMobile) setIsOutlineTreeOpen(true);
     };
@@ -1297,14 +1167,16 @@ ${chapterList}
     // 递归渲染的大纲树组件
     const renderTree = (nodes: OutlineNode[]) => {
         return nodes.map((node) => {
-            const chapNumber = node.level === 2 ? getGlobalChapterIndex(outline, node.id) : 0;
+            const chapNumber = numbers.get(node.id) || 0;
             const displayTitle = node.level === 2 && chapNumber > 0 ? `第${chapNumber}章 ${node.title}` : node.title;
             return (
                 <div key={node.id} className="w-full">
                     <button
+                        disabled={busy}
                         onClick={() => handleSelectNode(node.id)}
                         className={cn(
                             "w-full text-left flex items-center px-2 py-2.5 rounded-lg transition-colors group cursor-pointer",
+                            isMobile && "min-h-11",
                             selectedNodeId === node.id
                                 ? "bg-primary/10 text-primary font-medium border border-primary/20 shadow-sm"
                                 : "hover:bg-muted text-foreground/80 hover:text-foreground border border-transparent"
@@ -1363,6 +1235,11 @@ ${chapterList}
         });
     };
 
+    // Streaming a draft should not rebuild thousands of directory rows.
+    const tree = React.useMemo(() => (
+        !isMobile || isOutlineTreeOpen ? renderTree(outline) : null
+    ), [isMobile, isOutlineTreeOpen, outline, selectedNodeId, busy, numbers]);
+
     if (!projectPath) {
         return (
             <div className="flex flex-col items-center justify-center h-full text-muted-foreground">
@@ -1375,27 +1252,37 @@ ${chapterList}
 
     return (
         <div className={cn("h-full flex flex-col gap-4 min-h-0", isMobile && "overflow-y-auto pb-3")}>
-            {/* 顶部全局进度条 */}
-            {(isBatchGenerating || isBatchNaming) && (
-                <div className="glass-panel rounded-2xl p-4 flex items-center gap-4 shrink-0 border border-primary/20">
-                    <Loader2 className="w-5 h-5 text-primary animate-spin shrink-0" />
-                    <div className="flex-1">
-                        <div className="flex justify-between text-sm font-medium mb-1">
-                            <span>{isBatchGenerating ? '批量生成章纲' : '批量生成章名'}</span>
-                            <span className="text-primary">{isBatchGenerating ? `${batchProgress.current}/${batchProgress.total}` : `${namingProgress.current}/${namingProgress.total}`}</span>
+            {task && (task.running || (task.current < task.total && task.volumeId === selectedNodeId)) && (
+                <div role="status" className="glass-panel rounded-2xl p-3 flex flex-wrap items-center gap-3 shrink-0 border border-primary/20">
+                    {task.running && <Loader2 className="w-5 h-5 text-primary animate-spin shrink-0" />}
+                    <div className="min-w-0 flex-1 basis-48">
+                        <div className="flex flex-wrap justify-between text-sm font-medium mb-1">
+                            <span>{task.kind === 'summary' ? '批量章纲' : '批量命名'} · {task.running ? '生成中' : '已暂停'}</span>
+                            <span className="text-primary">已保存 {task.current}/{task.total} 章</span>
                         </div>
-                        <div className="w-full h-2 bg-muted rounded-full overflow-hidden">
-                            <div
-                                className="h-full bg-primary rounded-full transition-all duration-500"
-                                style={{
-                                    width: `${isBatchGenerating
-                                        ? (batchProgress.total > 0 ? (batchProgress.current / batchProgress.total) * 100 : 0)
-                                        : (namingProgress.total > 0 ? (namingProgress.current / namingProgress.total) * 100 : 0)
-                                    }%`
-                                }}
-                            />
-                        </div>
+                        <progress className="w-full h-2 accent-primary" max={task.total} value={task.current} aria-label="已保存章节" />
+                        {!task.running && (
+                            <div className="mt-1 text-xs leading-relaxed text-amber-600 dark:text-amber-400 break-words">
+                                <p>{task.failed.length > 0 && <>失败 {task.failed.length} 章（第 {task.failed.map(target => target.chapterIndex).join('、')} 章），</>}待处理 {task.pending.length} 章</p>
+                                <p className="max-h-20 overflow-auto">{task.error}</p>
+                            </div>
+                        )}
                     </div>
+                    {task.running ? (
+                        <button onClick={() => activeJob.current?.abort()}
+                            className="min-h-11 px-3 text-sm text-primary">暂停</button>
+                    ) : (
+                        <div className="flex items-center gap-1">
+                            <button disabled={busy} onClick={() => handleBatch(task.kind, task)}
+                                className="min-h-11 px-3 py-2 rounded-xl text-sm font-medium bg-primary text-primary-foreground disabled:opacity-50">
+                                {task.failed.length ? '重试并继续' : '继续生成'}
+                            </button>
+                            <button disabled={busy} aria-label="清除暂停记录" className="min-h-11 min-w-11 grid place-items-center"
+                                onClick={() => { rememberBatch(projectPath, null); setTask(null); }}>
+                                <X className="h-4 w-4" />
+                            </button>
+                        </div>
+                    )}
                 </div>
             )}
 
@@ -1403,7 +1290,8 @@ ${chapterList}
                 <div className="glass-panel rounded-2xl border border-border/50 p-3 flex items-center gap-3 shrink-0">
                     <button
                         onClick={() => setIsOutlineTreeOpen(open => !open)}
-                        className="h-10 px-3 rounded-xl bg-primary/10 text-primary border border-primary/20 text-xs font-bold flex items-center gap-2 shrink-0"
+                        aria-expanded={isOutlineTreeOpen}
+                        className="min-h-11 px-3 rounded-xl bg-primary/10 text-primary border border-primary/20 text-xs font-bold flex items-center gap-2 shrink-0"
                     >
                         <FileText className="w-4 h-4" />
                         {isOutlineTreeOpen ? '收起目录' : '大纲目录'}
@@ -1434,8 +1322,8 @@ ${chapterList}
                     <div className="flex space-x-1">
                         <button
                             onClick={handleAddVolume}
-                            disabled={saving}
-                            className="p-1.5 rounded-md hover:bg-muted text-muted-foreground transition-colors disabled:opacity-50"
+                            disabled={busy}
+                            className="grid place-items-center min-w-11 min-h-11 rounded-md hover:bg-muted text-muted-foreground transition-colors disabled:opacity-50"
                             title="添加新卷"
                         >
                             {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
@@ -1443,7 +1331,7 @@ ${chapterList}
                         {isMobile && (
                             <button
                                 onClick={() => setIsOutlineTreeOpen(false)}
-                                className="p-1.5 rounded-md hover:bg-muted text-muted-foreground transition-colors"
+                                className="grid place-items-center min-w-11 min-h-11 rounded-md hover:bg-muted text-muted-foreground transition-colors"
                                 title="收起目录"
                             >
                                 <X className="w-4 h-4" />
@@ -1458,13 +1346,13 @@ ${chapterList}
                             <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
                         </div>
                     ) : outline.length > 0 ? (
-                        renderTree(outline)
+                        tree
                     ) : (
                         <div className="pt-20 text-center text-muted-foreground text-sm">
                             <p>暂无大纲数据</p>
                             <button
                                 onClick={handleAddVolume}
-                                disabled={saving}
+                                disabled={busy}
                                 className="mt-4 text-primary hover:underline flex items-center justify-center mx-auto disabled:opacity-50"
                             >
                                 {saving ? <Loader2 className="w-4 h-4 mr-1 animate-spin" /> : <Plus className="w-4 h-4 mr-1" />}
@@ -1479,7 +1367,7 @@ ${chapterList}
             {/* 右侧节点编辑容器 */}
             <div className={cn(
                 "glass-panel rounded-2xl overflow-hidden border border-border/50 shadow-lg flex flex-col items-center",
-                isMobile ? "w-full min-h-[70vh] flex-none" : "flex-1 h-full"
+                isMobile ? "w-full min-h-[70vh] flex-none" : "flex-1 min-w-0 h-full"
             )}>
                 {selectedNode ? (
                     <div className={cn(
@@ -1504,14 +1392,14 @@ ${chapterList}
                                 {selectedNode.level === 1 && (
                                     <div className={cn(
                                         "flex items-center gap-2",
-                                        isMobile ? "w-full flex-wrap pb-2 border-b border-border/40" : "mr-2 pr-2 border-r border-border/50"
+                                        isMobile ? "w-full grid grid-cols-3 pb-2 border-b border-border/40" : "mr-2 min-w-0 flex-wrap pr-2 border-r border-border/50"
                                     )}>
                                         <button
-                                            onClick={handleVolumeDeepen}
-                                            disabled={isGeneratingAI || isBatchGenerating}
+                                            onClick={() => handleDraft(true)}
+                                            disabled={busy}
                                             className={cn(
                                                 "h-9 flex items-center justify-center px-4 bg-purple-500/10 text-purple-500 border border-purple-500/20 rounded-xl hover:bg-purple-500/20 transition-all text-xs font-bold disabled:opacity-50 group shrink-0",
-                                                isMobile && "flex-1 min-w-[8rem]"
+                                                isMobile && "min-w-0 px-1 min-h-11 text-xs"
                                             )}
                                             title="AI 深化卷剧情，并自动提取名词入知识库"
                                         >
@@ -1520,41 +1408,41 @@ ${chapterList}
                                             ) : (
                                                 <Sparkles className="w-3.5 h-3.5 mr-2 group-hover:scale-110 transition-transform" />
                                             )}
-                                            {isGeneratingAI ? '深化中...' : <><span className="hidden xl:inline">深化</span>大纲<span className="hidden lg:inline ml-1 opacity-60 font-normal">(Tier 1)</span></>}
+                                            {isGeneratingAI ? '生成中' : '深化卷纲'}
                                         </button>
                                         <button
-                                            onClick={handleBatchGenerateChapters}
-                                            disabled={isGeneratingAI || isBatchGenerating}
+                                            onClick={() => handleBatch('summary')}
+                                            disabled={busy}
                                             className={cn(
                                                 "relative overflow-hidden h-9 flex items-center justify-center px-4 bg-indigo-500/10 text-indigo-500 border border-indigo-500/20 rounded-xl hover:bg-indigo-500/20 transition-all text-xs font-bold disabled:opacity-50 group shrink-0",
-                                                isMobile && "flex-1 min-w-[8rem]"
+                                                isMobile && "min-w-0 px-1 min-h-11 text-xs"
                                             )}
                                             title="分批生成本卷下所有章节的简要大纲"
                                         >
-                                            {isBatchGenerating && batchProgress.total > 0 && (
+                                            {isBatchGenerating && task.total > 0 && (
                                                 <div
                                                     className="absolute left-0 top-0 bottom-0 bg-indigo-500/20 transition-all duration-300"
-                                                    style={{ width: `${(batchProgress.current / batchProgress.total) * 100}%` }}
+                                                    style={{ width: `${(task.current / task.total) * 100}%` }}
                                                 />
                                             )}
                                             <div className="relative z-10 flex items-center">
-                                                <Loader2 className={cn("w-3.5 h-3.5 mr-2", isBatchGenerating && "animate-spin")} />
-                                                {isBatchGenerating ? `${batchProgress.current}/${batchProgress.total}` : <><span className="hidden xl:inline">批量</span>章纲<span className="hidden lg:inline ml-1 opacity-60 font-normal">(Tier 2)</span></>}
+                                                {isBatchGenerating ? <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" /> : <FileText className="w-3.5 h-3.5 mr-1" />}
+                                                {isBatchGenerating ? `${task.current}/${task.total}` : '批量章纲'}
                                             </div>
                                         </button>
                                         <button
-                                            onClick={handleBatchGenerateChapterTitles}
-                                            disabled={isGeneratingAI || isBatchGenerating || isBatchNaming}
+                                            onClick={() => handleBatch('title')}
+                                            disabled={busy}
                                             className={cn(
                                                 "relative overflow-hidden h-9 flex items-center justify-center px-4 bg-teal-500/10 text-teal-500 border border-teal-500/20 rounded-xl hover:bg-teal-500/20 transition-all text-xs font-bold disabled:opacity-50 group shrink-0",
-                                                isMobile && "flex-1 min-w-[8rem]"
+                                                isMobile && "min-w-0 px-1 min-h-11 text-xs"
                                             )}
                                             title="根据章纲摘要批量生成富有悬念感的章节名"
                                         >
-                                            {isBatchNaming && namingProgress.total > 0 && (
+                                            {isBatchNaming && task.total > 0 && (
                                                 <div
                                                     className="absolute left-0 top-0 bottom-0 bg-teal-500/20 transition-all duration-300"
-                                                    style={{ width: `${(namingProgress.current / namingProgress.total) * 100}%` }}
+                                                    style={{ width: `${(task.current / task.total) * 100}%` }}
                                                 />
                                             )}
                                             <div className="relative z-10 flex items-center">
@@ -1563,19 +1451,20 @@ ${chapterList}
                                                 ) : (
                                                     <FileText className="w-3.5 h-3.5 mr-2" />
                                                 )}
-                                                {isBatchNaming ? `${namingProgress.current}/${namingProgress.total}` : <><span className="hidden xl:inline">批量</span>命名<span className="hidden lg:inline ml-1 opacity-60 font-normal">(2.5)</span></>}
+                                                {isBatchNaming ? `${task.current}/${task.total}` : '批量命名'}
                                             </div>
                                         </button>
                                     </div>
                                 )}
 
                                 {selectedNode.level === 1 && (
-                                    <label className="flex items-center gap-1.5 text-[10px] text-muted-foreground cursor-pointer mr-2 shrink-0">
+                                    <label className="flex min-h-11 items-center gap-2 text-xs text-muted-foreground cursor-pointer mr-2 shrink-0">
                                         <input
                                             type="checkbox"
+                                            disabled={busy}
                                             checked={skipExistingSummaries}
                                             onChange={e => setSkipExistingSummaries(e.target.checked)}
-                                            className="rounded border-border text-primary focus:ring-primary/50 w-3 h-3"
+                                            className="rounded border-border text-primary focus:ring-primary/50 w-4 h-4"
                                         />
                                         跳过已有章纲
                                     </label>
@@ -1583,10 +1472,11 @@ ${chapterList}
                                 {/* Normal Action Group */}
                                 {selectedNode.level === 2 && (
                                     <button
+                                        disabled={busy}
                                         onClick={() => { setPendingChapterId(selectedNode.id); setActivePanel('write'); }}
                                         className={cn(
                                             "h-9 flex items-center justify-center px-4 bg-muted hover:bg-muted/80 text-foreground/80 border border-border/50 rounded-xl transition-all text-xs font-bold shrink-0",
-                                            isMobile && "flex-1 min-w-[7rem]"
+                                            isMobile && "flex-1 min-w-[7rem] min-h-11"
                                         )}
                                     >
                                         <FileEdit className="w-3.5 h-3.5 mr-2" />
@@ -1597,10 +1487,10 @@ ${chapterList}
                                 {selectedNode.level < 3 && (
                                     <button
                                         onClick={handleAddChildNode}
-                                        disabled={saving}
+                                        disabled={busy}
                                         className={cn(
                                             "h-9 flex items-center justify-center px-4 bg-muted hover:bg-muted/80 text-foreground/80 border border-border/50 rounded-xl transition-all text-xs font-bold shrink-0 disabled:opacity-50",
-                                            isMobile && "flex-1 min-w-[7rem]"
+                                            isMobile && "flex-1 min-w-[7rem] min-h-11"
                                         )}
                                     >
                                         {saving ? <Loader2 className="w-3.5 h-3.5 mr-2 animate-spin" /> : <Plus className="w-3.5 h-3.5 mr-2" />}
@@ -1610,10 +1500,10 @@ ${chapterList}
 
                                 <button
                                     onClick={handleDeleteNode}
-                                    disabled={saving}
+                                    disabled={busy}
                                     className={cn(
                                         "h-9 flex items-center justify-center px-4 text-red-500/70 hover:text-red-500 hover:bg-red-500/5 rounded-xl transition-all text-xs font-bold disabled:opacity-50",
-                                        isMobile && "flex-1 min-w-[5rem]"
+                                        isMobile && "flex-1 min-w-[5rem] min-h-11"
                                     )}
                                 >
                                     {saving ? '处理中...' : '删除'}
@@ -1621,10 +1511,10 @@ ${chapterList}
 
                                 <button
                                     onClick={handleSaveNode}
-                                    disabled={saving}
+                                    disabled={busy}
                                     className={cn(
                                         "h-9 flex items-center justify-center px-6 bg-primary text-primary-foreground rounded-xl hover:shadow-lg hover:shadow-primary/20 transition-all text-sm font-bold disabled:opacity-50 active:scale-95",
-                                        isMobile && "flex-1 min-w-[6rem]"
+                                        isMobile && "flex-1 min-w-[6rem] min-h-11"
                                     )}
                                 >
                                     {saving ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Save className="w-4 h-4 mr-2" />}
@@ -1668,6 +1558,7 @@ ${chapterList}
                                 </label>
                                 <input
                                     type="text"
+                                    readOnly={busy}
                                     value={editedTitle}
                                     onChange={e => setEditedTitle(e.target.value)}
                                     className="w-full bg-background border border-border/60 rounded-xl px-4 py-3 focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all font-medium text-lg"
@@ -1681,19 +1572,20 @@ ${chapterList}
                                 </label>
                                 <div className={cn("relative group flex-1", isMobile ? "min-h-[260px]" : "min-h-[300px]")}>
                                     <textarea
+                                        readOnly={busy}
                                         value={editedSummary}
                                         onChange={e => setEditedSummary(e.target.value)}
                                         className={cn(
                                             "w-full h-full bg-background border border-border/60 rounded-xl p-4 focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all resize-none leading-relaxed",
-                                            isMobile ? "min-h-[260px] text-base" : "min-h-[300px]"
+                                            isMobile ? "min-h-[260px] pb-16 text-base" : "min-h-[300px] pb-16"
                                         )}
                                     />
                                     <button
-                                        onClick={handleAIGenerateSummary}
-                                        disabled={isGeneratingAI}
+                                        onClick={() => handleDraft(false)}
+                                        disabled={busy}
                                         className={cn(
                                             "absolute bottom-4 right-4 bg-primary/10 backdrop-blur-sm text-primary p-2 rounded-lg transition-opacity hover:bg-primary/20 flex items-center disabled:opacity-100 disabled:cursor-not-allowed",
-                                            isMobile ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                                            isMobile ? "opacity-100 min-h-11" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
                                         )}
                                     >
                                         {isGeneratingAI ? <Loader2 className="w-4 h-4 mr-1 animate-spin" /> : <Sparkles className="w-4 h-4 mr-1" />}
@@ -1709,6 +1601,7 @@ ${chapterList}
                                         自定义写作要求
                                     </label>
                                     <textarea
+                                        readOnly={busy}
                                         value={editedCustomReqs}
                                         onChange={e => setEditedCustomReqs(e.target.value)}
                                         className="w-full min-h-[120px] bg-background border border-border/60 rounded-xl p-4 focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all resize-none leading-relaxed"

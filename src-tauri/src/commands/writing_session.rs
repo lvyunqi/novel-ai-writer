@@ -456,8 +456,22 @@ impl<'a> WritingSession<'a> {
     }
 
     pub fn metrics(&self) -> Value {
+        // Only expose coordinates from verified evidence. Never send excerpts,
+        // model-provided citations or unconfirmed summaries to the activity log.
+        let sources: Vec<_> = self
+            .evidence
+            .iter()
+            .map(|item| {
+                let source = &item.source;
+                json!({
+                    "source": source.reference(),
+                    "line_start": source.line_start,
+                    "line_end": source.line_end,
+                })
+            })
+            .collect();
         json!({"research_rounds":self.rounds, "resumed":self.resumed, "compacted":self.compacted,
-            "evidence_count":self.evidence.len(), "duplicates":self.duplicates,
+            "sources": sources, "evidence_count":self.evidence.len(), "duplicates":self.duplicates,
             "finish_accepted": self.summary.is_some(), "empty_attempts": self.empty_attempts})
     }
 
@@ -640,6 +654,14 @@ mod tests {
         session.record("finish_research", &duplicate);
         assert!(!session.begin_round());
         assert_eq!(session.metrics()["finish_accepted"], true);
+        let metrics = session.metrics();
+        assert_eq!(
+            metrics["sources"][0],
+            json!({
+                "source": "第一卷/001.md", "line_start": 3, "line_end": 3,
+            })
+        );
+        assert!(!metrics.to_string().contains("钥匙在渡口"));
         assert!(session
             .evidence_message()
             .unwrap()

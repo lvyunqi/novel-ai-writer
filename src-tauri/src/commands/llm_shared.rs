@@ -805,6 +805,10 @@ pub struct StreamEmitOptions {
     pub debug: LlmDebugConfig,
     pub run_emitter: Option<AgentRunEmitter>,
     pub cancellation: Option<AgentCancellation>,
+    /// Optional correlation ID for legacy chat-stream consumers. When set,
+    /// content events carry `{ request_id, payload }` so concurrent outline
+    /// jobs cannot consume each other's tokens.
+    pub request_id: Option<String>,
 }
 
 impl Default for StreamEmitOptions {
@@ -815,6 +819,7 @@ impl Default for StreamEmitOptions {
             debug: LlmDebugConfig::disabled(),
             run_emitter: None,
             cancellation: None,
+            request_id: None,
         }
     }
 }
@@ -829,7 +834,14 @@ fn emit_stream_event(
     if let Some(emitter) = &emit_options.run_emitter {
         let _ = emitter.emit(event_type, serde_json::json!(payload));
     } else if let Some(app) = app {
-        let _ = app.emit(legacy_event_name, payload);
+        if let Some(request_id) = &emit_options.request_id {
+            let _ = app.emit(
+                legacy_event_name,
+                serde_json::json!({ "request_id": request_id, "payload": payload }),
+            );
+        } else {
+            let _ = app.emit(legacy_event_name, payload);
+        }
     }
 }
 
