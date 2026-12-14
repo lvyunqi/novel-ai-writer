@@ -24,11 +24,12 @@ const result = await build({
     rollupOptions: { input: {
       outline: 'scripts/outline-layout.browser.mjs',
       draft: 'scripts/draft-lifecycle.browser.mjs',
+      studio: 'scripts/studio.browser.mjs',
     } },
   },
 });
 const entries = new Map(result.output.filter(chunk => chunk.isEntry).map(chunk => ['/' + chunk.name, chunk.fileName]));
-const pending = new Set(['/result', '/outline-result']);
+const pending = new Set(['/result', '/outline-result', '/studio-result']);
 const scripts = new Map(result.output.filter(chunk => chunk.type === 'chunk').map(chunk => ['/' + chunk.fileName, chunk.code]));
 const styles = result.output.filter(file => file.fileName.endsWith('.css')).map(file => file.source).join('\n');
 const profile = await mkdtemp(join(tmpdir(), 'zhimeng-test-'));
@@ -71,7 +72,7 @@ try {
       browser.on('exit', code => reject(new Error('浏览器提前退出 ' + code)));
     });
   });
-  console.log('Draft, writing lifecycle and outline checks passed in Chromium.');
+  console.log('Draft, writing lifecycle, studio and outline checks passed in Chromium.');
 } finally {
   clearTimeout(timeout);
   server?.close();

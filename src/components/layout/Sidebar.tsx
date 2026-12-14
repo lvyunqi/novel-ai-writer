@@ -3,12 +3,13 @@ import { useAppStore, ActivePanel } from '../../store'
 import { motion } from 'framer-motion'
 import {
     BookOpen,
-    Search,
+    MessagesSquare,
+    ListTree,
     Settings,
     LibraryBig,
     ChevronLeft,
     ChevronRight,
-    PenTool,
+    Moon, Sun, BookMarked,
     FolderOpen,
     BarChart3,
     ScrollText,
@@ -16,6 +17,7 @@ import {
     Info,
     Brain
 } from 'lucide-react'
+import { BookMark } from '../ui/Ink'
 import { cn } from '../../lib/utils'
 
 interface MenuGroup {
@@ -28,7 +30,8 @@ const menuGroups: MenuGroup[] = [
         label: '创作工具',
         items: [
             { id: 'dashboard', label: '项目管理', icon: FolderOpen },
-            { id: 'outline', label: '结构大纲', icon: Search },
+            { id: 'studio', label: '对话创作', icon: MessagesSquare },
+            { id: 'outline', label: '结构大纲', icon: ListTree },
             { id: 'write', label: '沉浸写作', icon: BookOpen },
             { id: 'progress', label: '写作进度', icon: BarChart3 },
             { id: 'summaries', label: '剧情简报', icon: ScrollText },
@@ -58,7 +61,7 @@ const shortcutPanels: ActivePanel[] = [
 ]
 
 export function Sidebar() {
-    const { activePanel, setActivePanel, isSidebarCollapsed, toggleSidebar, bookTitle, projectPath } = useAppStore()
+    const { activePanel, setActivePanel, isSidebarCollapsed, toggleSidebar, bookTitle, projectPath, isDarkMode, setDarkMode } = useAppStore()
 
     // 键盘快捷键 Ctrl+1~9
     useEffect(() => {
@@ -77,33 +80,22 @@ export function Sidebar() {
 
     return (
         <motion.aside
-            className="flex flex-col glass-panel border-r border-t-0 border-b-0 border-l-0 relative z-10 transition-colors duration-300"
-            animate={{ width: isSidebarCollapsed ? 80 : 256 }}
+            className="desk-nav flex flex-col shrink-0 relative z-10"
+            initial={false}
+            animate={{ width: isSidebarCollapsed ? 72 : 224 }}
             transition={{ type: "spring", stiffness: 300, damping: 30 }}
         >
             {/* 展开/收起切换按钮 */}
             <button
+                aria-label={isSidebarCollapsed ? '展开导航' : '收起导航'}
                 onClick={toggleSidebar}
-                className="absolute -right-3 top-24 w-6 h-6 bg-background glass-panel border border-border/50 rounded-full flex items-center justify-center text-muted-foreground hover:text-foreground hover:border-primary/50 transition-colors z-20 shadow-md"
+                className="nav-fold absolute -right-3 top-24 w-6 h-6 rounded-full flex items-center justify-center z-20"
             >
-                {isSidebarCollapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+                {isSidebarCollapsed ? <ChevronRight size={14} /> : <ChevronLeft size={14} />}
             </button>
-
-            {/* 顶部 Logo 区域 */}
-            <div className={cn("h-20 flex items-center transition-all", isSidebarCollapsed ? "px-0 justify-center" : "px-6")}>
-                <div className="w-8 h-8 flex-shrink-0 rounded-lg bg-primary flex items-center justify-center shadow-md shadow-primary/20">
-                    <PenTool className="w-5 h-5 text-primary-foreground" />
-                </div>
-                {!isSidebarCollapsed && (
-                    <motion.h1
-                        initial={{ opacity: 0, x: -10 }}
-                        animate={{ opacity: 1, x: 0 }}
-                        exit={{ opacity: 0, x: -10 }}
-                        className="font-bold text-lg tracking-tight ml-3"
-                    >
-                        ACME 织梦
-                    </motion.h1>
-                )}
+            <div className={cn("nav-brand", isSidebarCollapsed && "justify-center")}>
+                <BookMark size={34} />
+                {!isSidebarCollapsed && <h1>ACME 织梦</h1>}
             </div>
 
             {/* 当前项目书名 */}
@@ -111,20 +103,20 @@ export function Sidebar() {
                 <motion.div
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
-                    className="px-6 pb-3 -mt-2"
+                    className="px-4 pb-2"
                 >
-                    <div className="px-3 py-1.5 bg-primary/5 border border-primary/10 rounded-lg text-xs text-primary font-medium truncate" title={bookTitle}>
-                        {bookTitle}
-                    </div>
+                    <button className="nav-book" onClick={() => setActivePanel('dashboard')} title={bookTitle}>
+                        <BookMarked size={15} /><span className="truncate">{bookTitle}</span>
+                    </button>
                 </motion.div>
             )}
 
             {/* 导航菜单 - 分组 */}
-            <nav className="flex-1 px-4 py-4 overflow-y-auto no-scrollbar">
+            <nav className="flex-1 px-3 py-3 overflow-y-auto no-scrollbar">
                 {menuGroups.map((group, groupIdx) => (
                     <div key={group.label} className={cn(groupIdx > 0 && "mt-4")}>
                         {!isSidebarCollapsed && (
-                            <div className="px-4 mb-2 text-[10px] font-bold text-muted-foreground/50 uppercase tracking-widest">
+                            <div className="px-3 mb-2 text-xs font-medium text-muted-foreground">
                                 {group.label}
                             </div>
                         )}
@@ -140,36 +132,37 @@ export function Sidebar() {
                                 return (
                                     <button
                                         key={item.id}
+                                        aria-current={isActive ? "page" : undefined}
                                         onClick={() => setActivePanel(item.id)}
-                                        title={isSidebarCollapsed ? item.label : (shortcutIdx >= 0 ? `${item.label} (Ctrl+${shortcutIdx + 1})` : item.label)}
+                                        title={isSidebarCollapsed ? item.label : (shortcutIdx >= 0 && shortcutIdx < 9 ? `${item.label} (Ctrl+${shortcutIdx + 1})` : item.label)}
                                         className={cn(
-                                            "w-full flex items-center py-2.5 rounded-xl transition-all duration-300 relative group",
-                                            isSidebarCollapsed ? "justify-center px-0" : "px-4",
+                                            "nav-item w-full flex items-center py-2 rounded-lg relative group",
+                                            isSidebarCollapsed ? "justify-center px-0" : "px-3",
                                             isActive
-                                                ? "text-primary dark:text-primary-foreground font-medium"
+                                                ? "text-primary font-semibold"
                                                 : "text-muted-foreground hover:text-foreground hover:bg-muted/50"
                                         )}
                                     >
                                         {isActive && (
                                             <motion.div
                                                 layoutId="sidebar-active-pill"
-                                                className="absolute inset-0 bg-primary/10 dark:bg-primary/20 rounded-xl"
+                                                className="nav-track absolute inset-0 rounded-lg"
                                                 initial={false}
                                                 transition={{ type: "spring", stiffness: 300, damping: 30 }}
                                             />
                                         )}
 
                                         <Icon className={cn(
-                                            "w-5 h-5 relative z-10 transition-transform duration-300 flex-shrink-0",
+                                            "w-[18px] h-[18px] relative z-10 transition-transform duration-300 flex-shrink-0",
                                             !isSidebarCollapsed && "mr-3",
                                             isActive ? "scale-110" : "group-hover:scale-110"
                                         )} />
                                         {!isSidebarCollapsed && (
                                             <>
                                                 <span className="relative z-10 whitespace-nowrap overflow-hidden text-ellipsis flex-1 text-left">{item.label}</span>
-                                                {shortcutIdx >= 0 && (
-                                                    <span className="relative z-10 text-[10px] text-muted-foreground/40 font-mono ml-auto">
-                                                        ^{shortcutIdx + 1}
+                                                {shortcutIdx >= 0 && shortcutIdx < 9 && (
+                                                    <span className="relative z-10 text-[11px] text-muted-foreground tabular-nums ml-auto">
+                                                        Ctrl {shortcutIdx + 1}
                                                     </span>
                                                 )}
                                             </>
@@ -182,10 +175,11 @@ export function Sidebar() {
                 ))}
             </nav>
 
-            {/* 底部信息区 */}
-            <div className={cn("p-6 text-xs text-muted-foreground/60 transition-all", isSidebarCollapsed ? "text-center px-2" : "text-center")}>
-                {isSidebarCollapsed ? "v0.1" : "v0.1.0"}
-            </div>
+            <button className="nav-theme" aria-label="深色模式" aria-pressed={isDarkMode}
+                onClick={() => setDarkMode(!isDarkMode)}>
+                {isDarkMode ? <Moon size={17} /> : <Sun size={17} />}
+                {!isSidebarCollapsed && <><span>深色模式</span><span className="theme-rail" /></>}
+            </button>
         </motion.aside>
     )
 }

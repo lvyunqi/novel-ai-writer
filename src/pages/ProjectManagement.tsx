@@ -1,12 +1,15 @@
 import { useState, useEffect } from 'react';
 import { useAppStore } from '../store';
 import { motion } from 'framer-motion';
-import { FolderOpen, FileText, Plus, Database, Settings, Search, Download, Clock, BookOpen, Layers, Hash, Upload, Pencil, Check, X, Loader2 } from 'lucide-react';
+import { FolderOpen, FileText, Plus, ArrowUpRight, Settings, Search, Download, Clock, Upload, Pencil, Check, X, Loader2 } from 'lucide-react';
 import { loadProject, updateProjectBookTitle, buildProjectTxt, exportProjectToTxt, listMobileProjects, exportMobileProjectBackup, importMobileProjectBackup, type MobileProjectEntry } from '../lib/api';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { writeTextFile } from '@tauri-apps/plugin-fs';
 import { invoke } from '@tauri-apps/api/core';
 import { ProjectWizard } from './ProjectWizard';
+import { InkBook } from '../components/ui/Ink';
+import './ProjectManagement.css';
+import { MessagesSquare } from 'lucide-react';
 import { isMobilePlatform } from '../lib/platform';
 import { appAlert, appConfirm } from '../components/ui/AppDialog';
 
@@ -248,71 +251,35 @@ export function ProjectManagement() {
     }
 
     return (
-        <div className="h-full w-full flex items-center justify-center p-2 sm:p-6 relative">
-            {/* 毛玻璃特效背景装饰 */}
-            <div className="absolute inset-0 overflow-hidden pointer-events-none">
-                <div className="absolute -top-[10%] -left-[10%] w-[40%] h-[40%] bg-primary/20 blur-[100px] rounded-full" />
-                <div className="absolute -bottom-[20%] -right-[10%] w-[50%] h-[50%] bg-accent/20 blur-[100px] rounded-full" />
-            </div>
-
-            <motion.div
-                initial={{ opacity: 0, scale: 0.95, y: 20 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                transition={{ duration: 0.5, type: 'spring', damping: 25 }}
-                className="glass-panel w-full max-w-3xl rounded-2xl sm:rounded-3xl p-5 sm:p-10 md:p-14 shadow-2xl relative z-10 border border-white/10 dark:border-white/5 max-h-full overflow-y-auto"
-            >
-                <div className="text-center mb-8 sm:mb-10">
-                    <div className="w-14 h-14 sm:w-16 sm:h-16 bg-primary/10 rounded-2xl mx-auto flex items-center justify-center mb-5 sm:mb-6 shadow-inner ring-1 ring-primary/20">
-                        <Database className="w-8 h-8 text-primary" />
+        <div className="library">
+            <div className="library-body">
+                <header className="library-cover">
+                    <div className="library-intro">
+                        <h2 title={bookTitle || undefined}>{projectPath ? bookTitle || '当前作品' : '今天，想写点什么？'}</h2>
+                        <p>{projectPath
+                            ? projectMeta ? `共 ${projectMeta.volumeCount} 卷 · ${projectMeta.chapterCount} 章` : '当前作品'
+                            : '从一句灵感开始，和织梦一起构思、写作、改稿。'}</p>
+                        <div className="library-actions">
+                            <button className="bg-primary text-primary-foreground" onClick={() => setActivePanel('studio')}>
+                                <MessagesSquare size={18} />{projectPath ? '继续对话创作' : '一句话开始创作'}
+                            </button>
+                            {!projectPath && <button onClick={() => setIsWizardOpen(true)}>
+                                <Plus size={18} />新建向导
+                            </button>}
+                        </div>
                     </div>
-                    <h2 className="text-2xl sm:text-3xl font-bold tracking-tight mb-3">AI 小说工作区</h2>
-                    <p className="text-muted-foreground text-sm tracking-widest font-semibold">项目管理中心</p>
-                </div>
-
+                    <InkBook />
+                </header>
                 {projectPath ? (
-                    <div className="space-y-6">
-                        <div className="bg-primary/5 border border-primary/20 rounded-2xl p-6 text-center space-y-4">
-                            <div className="flex items-center justify-center space-x-2 text-primary">
-                                <FolderOpen className="w-5 h-5" />
-                                <span className="font-medium">当前处于活动项目：</span>
-                            </div>
-                            {!isMobile && (
-                                <p className="text-foreground/80 font-mono text-sm break-all bg-background/50 p-3 rounded-lg border border-border/50">
-                                    {projectPath}
-                                </p>
-                            )}
-                            {isMobile && (
-                                <p className="text-sm text-muted-foreground">
-                                    项目已保存在应用内部空间
-                                </p>
-                            )}
-
-                            {/* 项目元信息卡片 */}
-                            {projectMeta && (
-                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-4">
-                                    <div className="bg-background/60 rounded-xl p-3 border border-border/30">
-                                        <Layers className="w-4 h-4 text-primary mx-auto mb-1" />
-                                        <div className="text-lg font-bold text-foreground">{projectMeta.volumeCount}</div>
-                                        <div className="text-[10px] text-muted-foreground">卷数</div>
-                                    </div>
-                                    <div className="bg-background/60 rounded-xl p-3 border border-border/30">
-                                        <Hash className="w-4 h-4 text-primary mx-auto mb-1" />
-                                        <div className="text-lg font-bold text-foreground">{projectMeta.chapterCount}</div>
-                                        <div className="text-[10px] text-muted-foreground">总章数</div>
-                                    </div>
-                                    <div className="bg-background/60 rounded-xl p-3 border border-border/30">
-                                        <BookOpen className="w-4 h-4 text-primary mx-auto mb-1" />
-                                        <div className="text-sm sm:text-lg font-bold text-foreground truncate" title={bookTitle || '-'}>
-                                            {bookTitle || '-'}
-                                        </div>
-                                        <div className="text-[10px] text-muted-foreground">书名</div>
-                                    </div>
-                                </div>
-                            )}
-
-                            <div className="rounded-2xl border border-border/40 bg-background/50 p-4 text-left">
-                                <div className="mb-2 flex items-center justify-between gap-3">
-                                    <div>
+                    <div className="library-current">
+                        <div>
+                            <h3>项目管理</h3>
+                            <p className="library-path">
+                                {isMobile ? '项目已保存在应用内部空间' : projectPath}
+                            </p>
+                            <div className="library-title">
+                                <div className="flex items-center justify-between gap-3">
+                                    <div className="min-w-0">
                                         <div className="text-xs font-semibold text-muted-foreground">书名</div>
                                         <div className="text-sm font-bold text-foreground truncate" title={bookTitle || '-'}>
                                             {bookTitle || '-'}
@@ -364,7 +331,7 @@ export function ProjectManagement() {
                                 )}
                             </div>
 
-                            <div className="flex flex-col justify-center gap-3 sm:flex-row sm:space-x-0 mt-6">
+                            <div className="library-actions mt-6">
                                 <button
                                     onClick={() => setActivePanel('write')}
                                     className="px-6 py-2.5 bg-primary text-primary-foreground rounded-xl text-sm font-medium hover:bg-primary/90 transition-all shadow-md shadow-primary/20 flex items-center"
@@ -401,25 +368,23 @@ export function ProjectManagement() {
                         </div>
                     </div>
                 ) : (
-                    <div className="space-y-6">
+                    <div className="library-open">
                         {!isMobile && (
                             <div className="space-y-3">
-                                <label className="text-sm font-semibold text-foreground/90 ml-1">本地项目存放路径 (绝对路径)</label>
-                                <div className="relative flex items-center gap-2">
-                                    <div className="relative flex-1 flex items-center">
-                                        <div className="absolute left-4 text-muted-foreground z-10">
-                                            <FolderOpen className="w-5 h-5" />
-                                        </div>
+                                <h3><label htmlFor="project-directory">打开本地项目</label></h3>
+                                <div className="library-location">
+                                    <div className="relative flex-1 flex items-center min-w-0">
+                                        <FolderOpen className="absolute left-4 text-muted-foreground" size={18} />
                                         <input
-                                            type="text"
+                                            type="text" id="project-directory"
                                             value={pathInput}
                                             onChange={(e) => setPathInput(e.target.value)}
                                             onKeyDown={(e) => { if (e.key === 'Enter') handleLoadProject(); }}
-                                            placeholder="例如: C:\Projects\MyNovel"
-                                            className="w-full bg-background/50 backdrop-blur-sm border-2 border-border/60 rounded-xl pl-12 pr-4 py-4 focus:outline-none focus:border-primary focus:ring-4 focus:ring-primary/10 transition-all text-foreground placeholder:text-muted-foreground/50"
+                                            placeholder="输入项目的绝对路径，或浏览文件夹"
+                                            className="w-full pl-11 pr-3"
                                         />
                                     </div>
-                                    <button
+                                    <button className="browse-library" title="浏览文件夹" aria-label="浏览文件夹"
                                         onClick={async () => {
                                             try {
                                                 const selected = await open({
@@ -433,29 +398,29 @@ export function ProjectManagement() {
                                                 console.error("Failed to open dialog", err);
                                             }
                                         }}
-                                        className="px-4 py-4 bg-secondary/80 text-secondary-foreground rounded-xl font-medium hover:bg-secondary transition-colors border border-border/50 flex items-center justify-center shrink-0"
-                                        title="浏览文件夹"
                                     >
-                                        <Search className="w-5 h-5 text-muted-foreground" />
+                                        <Search size={17} /><span>浏览</span>
+                                    </button>
+                                    <button className="load-library" onClick={() => handleLoadProject()} disabled={loading}>
+                                        {loading && <Loader2 size={16} className="animate-spin" />}打开项目
                                     </button>
                                 </div>
                             </div>
                         )}
-
                         {isMobile && (
                             <div className="space-y-3">
                                 <div className="flex items-center justify-between">
                                     <div className="text-sm font-semibold text-foreground/90">应用内部项目</div>
                                     <button
                                         onClick={refreshMobileProjects}
-                                        className="rounded-lg bg-secondary px-3 py-2 text-xs font-medium text-secondary-foreground"
+                                        className="min-h-11 rounded-lg bg-secondary px-3 py-2 text-sm font-medium text-secondary-foreground"
                                     >
                                         刷新
                                     </button>
                                 </div>
                                 {mobileProjects.length === 0 ? (
                                     <div className="rounded-2xl border border-dashed border-border/70 bg-muted/20 p-5 text-center text-sm text-muted-foreground">
-                                        暂无内部项目，先初始化一个新世界。
+                                        还没有作品，试试对话创作或导入备份。
                                     </div>
                                 ) : (
                                     <div className="space-y-2">
@@ -492,60 +457,35 @@ export function ProjectManagement() {
                             </motion.div>
                         )}
 
-                        <div className={`grid gap-4 mt-8 ${isMobile ? 'grid-cols-1' : 'grid-cols-2'}`}>
-                            {!isMobile && (
-                                <button
-                                    onClick={() => handleLoadProject()}
-                                    disabled={loading}
-                                    className="w-full py-4 bg-primary text-primary-foreground rounded-xl font-medium hover:bg-primary/95 hover:-translate-y-0.5 transition-all shadow-lg shadow-primary/25 disabled:opacity-70 disabled:hover:translate-y-0 flex items-center justify-center disabled:cursor-not-allowed group"
-                                >
-                                    {loading ? (
-                                        <span className="w-5 h-5 border-2 border-primary-foreground/30 border-t-primary-foreground rounded-full animate-spin mr-2" />
-                                    ) : (
-                                        <FolderOpen className="w-5 h-5 mr-2 group-hover:scale-110 transition-transform" />
-                                    )}
-                                    读取本地项目
-                                </button>
-                            )}
-
-                            <button
-                                onClick={() => setIsWizardOpen(true)}
-                                className="w-full py-4 bg-secondary/80 text-secondary-foreground rounded-xl font-medium hover:bg-secondary hover:-translate-y-0.5 transition-all shadow-md flex items-center justify-center group"
-                            >
-                                <Plus className="w-5 h-5 mr-2 group-hover:rotate-90 transition-transform" />
-                                初始化新世界
-                            </button>
-                            {isMobile && (
+                        {isMobile && (
                                 <button
                                     onClick={handleImportMobileBackup}
                                     disabled={mobileBackupBusy}
-                                    className="w-full py-4 bg-accent/20 text-accent-foreground border border-accent/30 rounded-xl font-medium hover:bg-accent/30 hover:-translate-y-0.5 transition-all shadow-md flex items-center justify-center group disabled:opacity-60"
+                                    className="library-import w-full bg-card text-foreground border border-border rounded-xl font-medium hover:bg-secondary flex items-center justify-center group disabled:opacity-60"
                                 >
                                     <Upload className="w-5 h-5 mr-2 group-hover:-translate-y-0.5 transition-transform" />
                                     {mobileBackupBusy ? '处理中...' : '导入备份'}
                                 </button>
-                            )}
-                        </div>
+                        )}
 
                         {/* 最近打开的项目 */}
                         {!isMobile && recentProjects.length > 0 && (
-                            <div className="mt-8 pt-6 border-t border-border/30">
-                                <div className="flex items-center gap-2 mb-4 text-muted-foreground">
-                                    <Clock className="w-4 h-4" />
-                                    <span className="text-sm font-semibold">最近打开的项目</span>
-                                </div>
-                                <div className="space-y-2">
+                            <div className="library-recent">
+                                <h3><Clock size={17} />最近打开</h3>
+                                <div>
                                     {recentProjects.map((path) => (
                                         <button
                                             key={path}
                                             onClick={() => handleLoadProject(path)}
                                             disabled={loading}
-                                            className="w-full text-left px-4 py-3 bg-muted/30 hover:bg-muted/60 border border-border/30 hover:border-primary/30 rounded-xl transition-all group flex items-center"
+                                            className="library-row"
                                         >
-                                            <FolderOpen className="w-4 h-4 text-muted-foreground group-hover:text-primary mr-3 shrink-0 transition-colors" />
-                                            <span className="text-sm text-foreground/80 group-hover:text-foreground font-mono truncate transition-colors">
-                                                {path}
+                                            <span className="book-spine" aria-hidden="true" />
+                                            <span className="min-w-0">
+                                                <strong className="block truncate">{path.split(/[\\/]/).filter(Boolean).pop() || path}</strong>
+                                                <span className="block truncate text-xs text-muted-foreground">{path}</span>
                                             </span>
+                                            <ArrowUpRight size={17} />
                                         </button>
                                     ))}
                                 </div>
@@ -553,7 +493,7 @@ export function ProjectManagement() {
                         )}
                     </div>
                 )}
-            </motion.div>
+            </div>
         </div>
     );
 }

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use super::agent_context::sanitize_fs_name;
 use super::common::GenericResult;
 use super::llm_shared::LlmTokenUsage;
 use super::outline::OutlineData;
@@ -295,11 +296,10 @@ pub async fn get_writing_stats(project_path: String) -> Result<WritingStats, Str
                 vol_total = children.len() as u32;
                 for ch in children {
                     // 读取实际文件统计字数
-                    let chapter_filename =
-                        format!("{}.md", ch.title.replace("/", "_").replace("\\", "_"));
+                    let chapter_filename = format!("{}.md", sanitize_fs_name(&ch.title));
                     let path = Path::new(&project_path)
                         .join("chapters")
-                        .join(&vol.title)
+                        .join(sanitize_fs_name(&vol.title))
                         .join(&chapter_filename);
 
                     if let Ok(content) = fs::read_to_string(path) {
@@ -307,9 +307,12 @@ pub async fn get_writing_stats(project_path: String) -> Result<WritingStats, Str
                         vol_words += count;
                         total_words += count;
 
-                        // 只要文件存在且能读取，就判定为已完成（符合用户“保存即完成”的逻辑）
-                        vol_completed += 1;
-                        total_chapters_completed += 1;
+                        if !content.trim().is_empty()
+                            && matches!(ch.status.as_str(), "completed" | "revised")
+                        {
+                            vol_completed += 1;
+                            total_chapters_completed += 1;
+                        }
                     }
                 }
             }

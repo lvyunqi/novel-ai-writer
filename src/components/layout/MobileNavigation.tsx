@@ -9,6 +9,7 @@ import {
     LibraryBig,
     Lightbulb,
     MoreHorizontal,
+    MessagesSquare,
     ScrollText,
     Search,
     Settings,
@@ -24,13 +25,14 @@ interface MobileNavItem {
 
 const primaryItems: MobileNavItem[] = [
     { id: 'dashboard', label: '项目', icon: FolderOpen },
+    { id: 'studio', label: '创作', icon: MessagesSquare },
     { id: 'write', label: '写作', icon: BookOpen },
     { id: 'outline', label: '大纲', icon: Search },
-    { id: 'knowledge', label: '知识', icon: LibraryBig },
     { id: 'more', label: '更多', icon: MoreHorizontal },
 ]
 
 const moreItems: MobileNavItem[] = [
+    { id: 'knowledge', label: '知识', icon: LibraryBig },
     { id: 'progress', label: '进度', icon: BarChart3 },
     { id: 'summaries', label: '摘要', icon: ScrollText },
     { id: 'inspiration', label: '灵感', icon: Lightbulb },
@@ -103,7 +105,7 @@ export function MobileNavigation() {
                 </div>
             )}
 
-            <nav aria-label="主导航" className="relative border-t border-border/70 bg-background/95 px-2 pb-[var(--mobile-nav-bottom-padding)] pt-1.5 shadow-[0_-8px_24px_rgba(0,0,0,0.16)] backdrop-blur-xl">
+            <nav aria-label="主导航" className="bottom-tabs relative border-t px-2 pb-[var(--mobile-nav-bottom-padding)] pt-1.5">
                 <div className="grid grid-cols-5 gap-1">
                     {primaryItems.map((item) => {
                         const Icon = item.icon
@@ -121,9 +123,9 @@ export function MobileNavigation() {
                                     selectPanel(item.id as ActivePanel)
                                 }}
                                 className={cn(
-                                    'flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-medium transition-colors',
+                                    'flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition-colors',
                                     isActive
-                                        ? 'bg-primary text-primary-foreground'
+                                        ? 'bg-primary/10 text-primary'
                                         : 'text-muted-foreground hover:bg-muted hover:text-foreground'
                                 )}
                             >

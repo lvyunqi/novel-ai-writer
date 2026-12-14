@@ -1210,10 +1210,10 @@ ${chapterList}
 
                         {/* 状态标签 */}
                         {node.status === 'completed' && (
-                            <span className="px-1.5 py-0.5 bg-green-500/15 text-green-500 text-[10px] font-bold rounded-md mr-1 shrink-0">已完成</span>
+                            <span className="px-1.5 py-0.5 bg-primary/10 text-primary text-[10px] font-semibold rounded-md mr-1 shrink-0">已完成</span>
                         )}
                         {node.status === 'in_progress' && (
-                            <span className="px-1.5 py-0.5 bg-blue-500/15 text-blue-500 text-[10px] font-bold rounded-md mr-1 shrink-0">进行中</span>
+                            <span className="px-1.5 py-0.5 bg-primary/10 text-primary text-[10px] font-semibold rounded-md mr-1 shrink-0">进行中</span>
                         )}
                         {node.status === 'not_started' && node.level === 2 && (
                             <span className="px-1.5 py-0.5 bg-muted text-muted-foreground text-[10px] font-bold rounded-md mr-1 shrink-0">未开始</span>
@@ -1392,13 +1392,13 @@ ${chapterList}
                                 {selectedNode.level === 1 && (
                                     <div className={cn(
                                         "flex items-center gap-2",
-                                        isMobile ? "w-full grid grid-cols-3 pb-2 border-b border-border/40" : "mr-2 min-w-0 flex-wrap pr-2 border-r border-border/50"
+                                        isMobile ? "w-full grid grid-cols-3 gap-2 pb-2 border-b border-border/40" : "mr-2 min-w-0 flex-wrap pr-2 border-r border-border/50"
                                     )}>
                                         <button
                                             onClick={() => handleDraft(true)}
                                             disabled={busy}
                                             className={cn(
-                                                "h-9 flex items-center justify-center px-4 bg-purple-500/10 text-purple-500 border border-purple-500/20 rounded-xl hover:bg-purple-500/20 transition-all text-xs font-bold disabled:opacity-50 group shrink-0",
+                                                "h-9 flex items-center justify-center px-4 bg-primary/10 text-primary border border-primary/20 rounded-xl hover:bg-primary/15 transition-all text-xs font-semibold disabled:opacity-50 group shrink-0",
                                                 isMobile && "min-w-0 px-1 h-auto min-h-11 text-xs"
                                             )}
                                             title="AI 深化卷剧情，并自动提取名词入知识库"
@@ -1414,14 +1414,14 @@ ${chapterList}
                                             onClick={() => handleBatch('summary')}
                                             disabled={busy}
                                             className={cn(
-                                                "relative overflow-hidden h-9 flex items-center justify-center px-4 bg-indigo-500/10 text-indigo-500 border border-indigo-500/20 rounded-xl hover:bg-indigo-500/20 transition-all text-xs font-bold disabled:opacity-50 group shrink-0",
+                                                "relative overflow-hidden h-9 flex items-center justify-center px-4 bg-primary/10 text-primary border border-primary/20 rounded-xl hover:bg-primary/15 transition-all text-xs font-semibold disabled:opacity-50 group shrink-0",
                                                 isMobile && "min-w-0 px-1 h-auto min-h-11 text-xs"
                                             )}
                                             title="分批生成本卷下所有章节的简要大纲"
                                         >
                                             {isBatchGenerating && task.total > 0 && (
                                                 <div
-                                                    className="absolute left-0 top-0 bottom-0 bg-indigo-500/20 transition-all duration-300"
+                                                    className="absolute left-0 top-0 bottom-0 bg-primary/15 transition-all duration-300"
                                                     style={{ width: `${(task.current / task.total) * 100}%` }}
                                                 />
                                             )}
@@ -1434,14 +1434,14 @@ ${chapterList}
                                             onClick={() => handleBatch('title')}
                                             disabled={busy}
                                             className={cn(
-                                                "relative overflow-hidden h-9 flex items-center justify-center px-4 bg-teal-500/10 text-teal-500 border border-teal-500/20 rounded-xl hover:bg-teal-500/20 transition-all text-xs font-bold disabled:opacity-50 group shrink-0",
+                                                "relative overflow-hidden h-9 flex items-center justify-center px-4 bg-primary/10 text-primary border border-primary/20 rounded-xl hover:bg-primary/15 transition-all text-xs font-semibold disabled:opacity-50 group shrink-0",
                                                 isMobile && "min-w-0 px-1 h-auto min-h-11 text-xs"
                                             )}
                                             title="根据章纲摘要批量生成富有悬念感的章节名"
                                         >
                                             {isBatchNaming && task.total > 0 && (
                                                 <div
-                                                    className="absolute left-0 top-0 bottom-0 bg-teal-500/20 transition-all duration-300"
+                                                    className="absolute left-0 top-0 bottom-0 bg-primary/15 transition-all duration-300"
                                                     style={{ width: `${(task.current / task.total) * 100}%` }}
                                                 />
                                             )}
@@ -1530,9 +1530,9 @@ ${chapterList}
                             )}>
                                 <div className="mb-2 flex flex-wrap items-center gap-2 text-foreground">
                                     <span className="font-bold">推荐流程</span>
-                                    <span className="rounded-full bg-purple-500/10 px-2 py-0.5 text-purple-500">1 深化卷纲</span>
-                                    <span className="rounded-full bg-indigo-500/10 px-2 py-0.5 text-indigo-500">2 生成章纲</span>
-                                    <span className="rounded-full bg-teal-500/10 px-2 py-0.5 text-teal-500">3 生成章名</span>
+                                    <span className="rounded-full bg-primary/10 px-2 py-0.5 text-primary">1 深化卷纲</span>
+                                    <span className="rounded-full bg-primary/10 px-2 py-0.5 text-primary">2 生成章纲</span>
+                                    <span className="rounded-full bg-primary/10 px-2 py-0.5 text-primary">3 生成章名</span>
                                 </div>
                                 <div className="space-y-1">
                                     <p>{volumeWorkflowState.nextStep}</p>

@@ -34,6 +34,26 @@ const timers = new Map<string, ReturnType<typeof setTimeout>>();
 const queues = new Map<string, Promise<void>>();
 const persisted = new Map<string, string | undefined>();
 
+// Only enumerate keys on open, even for books with hundreds of pending drafts.
+export async function projectDraftKeys(project: string) {
+    const db = await openDrafts();
+    const prefix = JSON.stringify([project]).slice(0, -1) + ',';
+    const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+        const request = db.transaction('drafts').objectStore('drafts')
+            .getAllKeys(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+    });
+    const result = new Set(keys.map(String));
+    for (const [key, entry] of Object.entries(useDrafts.getState())) {
+        if (key.startsWith(prefix)) {
+            if (entry.draft) result.add(key);
+            else result.delete(key);
+        }
+    }
+    return result;
+}
+
 export async function readDraft(key: string): Promise<Draft | undefined> {
     const cached = useDrafts.getState()[key];
     if (cached) return cached.draft;
