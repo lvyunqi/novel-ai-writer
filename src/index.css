@@ -4,138 +4,104 @@
 
 @layer base {
   :root {
-    --background: 0 0% 100%;
-    --foreground: 222.2 84% 4.9%;
-
+    color-scheme: light;
+    --background: 224 29% 97%;
+    --foreground: 225 28% 14%;
     --card: 0 0% 100%;
-    --card-foreground: 222.2 84% 4.9%;
-
-    --popover: 0 0% 100%;
-    --popover-foreground: 222.2 84% 4.9%;
-
-    --primary: 222.2 47.4% 11.2%;
-    --primary-foreground: 210 40% 98%;
-
-    --secondary: 210 40% 96.1%;
-    --secondary-foreground: 222.2 47.4% 11.2%;
-
-    --muted: 210 40% 96.1%;
-    --muted-foreground: 215.4 16.3% 46.9%;
-
-    --accent: 210 40% 96.1%;
-    --accent-foreground: 222.2 47.4% 11.2%;
-
-    --destructive: 0 84.2% 60.2%;
-    --destructive-foreground: 210 40% 98%;
-
-    --border: 214.3 31.8% 91.4%;
-    --input: 214.3 31.8% 91.4%;
-    --ring: 222.2 84% 4.9%;
-
-    --radius: 0.5rem;
+    --card-foreground: var(--foreground);
+    --popover: var(--card);
+    --popover-foreground: var(--foreground);
+    --primary: 228 75% 53%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 224 30% 94%;
+    --secondary-foreground: 225 23% 22%;
+    --muted: 225 24% 94%;
+    --muted-foreground: 221 13% 40%;
+    --accent: 227 91% 95%;
+    --accent-foreground: 226 63% 40%;
+    --destructive: 356 70% 46%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 223 22% 88%;
+    --input: 223 20% 81%;
+    --ring: var(--primary);
+    --radius: 0.65rem;
   }
 
   .dark {
-    --background: 222.2 84% 4.9%;
-    --foreground: 210 40% 98%;
-
-    --card: 222.2 84% 4.9%;
-    --card-foreground: 210 40% 98%;
-
-    --popover: 222.2 84% 4.9%;
-    --popover-foreground: 210 40% 98%;
-
-    --primary: 210 40% 98%;
-    --primary-foreground: 222.2 47.4% 11.2%;
-
-    --secondary: 217.2 32.6% 17.5%;
-    --secondary-foreground: 210 40% 98%;
-
-    --muted: 217.2 32.6% 17.5%;
-    --muted-foreground: 215 20.2% 65.1%;
-
-    --accent: 217.2 32.6% 17.5%;
-    --accent-foreground: 210 40% 98%;
-
-    --destructive: 0 62.8% 30.6%;
-    --destructive-foreground: 210 40% 98%;
-
-    --border: 217.2 32.6% 17.5%;
-    --input: 217.2 32.6% 17.5%;
-    --ring: 212.7 26.8% 83.9%;
+    color-scheme: dark;
+    --background: 224 19% 9%;
+    --foreground: 222 18% 94%;
+    --card: 224 15% 13%;
+    --popover: 224 14% 16%;
+    --primary: 226 100% 75%;
+    --primary-foreground: 227 55% 13%;
+    --secondary: 224 15% 19%;
+    --secondary-foreground: 220 20% 93%;
+    --muted: 222 12% 21%;
+    --muted-foreground: 223 13% 70%;
+    --accent: 229 38% 26%;
+    --accent-foreground: 225 100% 84%;
+    --destructive: 354 88% 71%;
+    --destructive-foreground: 350 50% 12%;
+    --border: 222 12% 23%;
+    --input: 222 10% 32%;
   }
 
   /* 各种彩色主题定义 (覆盖 primary/secondary/accent 等) */
   :root.theme-purple {
-    --primary: 262.1 83.3% 57.8%;
-    --primary-foreground: 210 40% 98%;
-    --secondary: 275 80% 96%;
-    --secondary-foreground: 275 90% 10%;
-    --accent: 275 80% 96%;
-    --accent-foreground: 262.1 83.3% 57.8%;
-    --ring: 262.1 83.3% 57.8%;
+    --primary: 265 66% 49%;
+    --secondary: 265 50% 95%;
+    --accent: var(--secondary);
+    --accent-foreground: var(--primary);
   }
 
   .dark.theme-purple {
-    --primary: 263.4 70% 50.4%;
-    --secondary: 263.4 30% 20%;
-    --secondary-foreground: 210 40% 98%;
-    --accent: 263.4 30% 20%;
-    --accent-foreground: 210 40% 98%;
+    --primary: 265 88% 76%;
+    --secondary: 265 24% 20%;
+    --accent: var(--secondary);
+    --accent-foreground: var(--primary);
   }
 
   :root.theme-green {
-    --primary: 142.1 76.2% 36.3%;
-    --primary-foreground: 355.7 100% 97.3%;
-    --secondary: 146 70% 95%;
-    --secondary-foreground: 146 80% 15%;
-    --accent: 146 70% 95%;
-    --accent-foreground: 142.1 76.2% 36.3%;
-    --ring: 142.1 76.2% 36.3%;
+    --primary: 158 75% 27%;
+    --secondary: 158 50% 95%;
+    --accent: var(--secondary);
+    --accent-foreground: var(--primary);
   }
 
   .dark.theme-green {
-    --primary: 142.1 70.6% 45.3%;
-    --secondary: 142 30% 15%;
-    --secondary-foreground: 210 40% 98%;
-    --accent: 142 30% 15%;
-    --accent-foreground: 210 40% 98%;
+    --primary: 158 88% 76%;
+    --secondary: 158 24% 20%;
+    --accent: var(--secondary);
+    --accent-foreground: var(--primary);
   }
 
   :root.theme-rose {
-    --primary: 346.8 77.2% 49.8%;
-    --primary-foreground: 355.7 100% 97.3%;
-    --secondary: 346.8 70% 95%;
-    --secondary-foreground: 346.8 80% 15%;
-    --accent: 346.8 70% 95%;
-    --accent-foreground: 346.8 77.2% 49.8%;
-    --ring: 346.8 77.2% 49.8%;
+    --primary: 345 73% 43%;
+    --secondary: 345 50% 95%;
+    --accent: var(--secondary);
+    --accent-foreground: var(--primary);
   }
 
   .dark.theme-rose {
-    --primary: 346.8 77.2% 49.8%;
-    --secondary: 346.8 30% 15%;
-    --secondary-foreground: 210 40% 98%;
-    --accent: 346.8 30% 15%;
-    --accent-foreground: 210 40% 98%;
+    --primary: 345 88% 76%;
+    --secondary: 345 24% 20%;
+    --accent: var(--secondary);
+    --accent-foreground: var(--primary);
   }
 
   :root.theme-amber {
-    --primary: 37.7 92.1% 50.2%;
-    --primary-foreground: 210 40% 98%;
-    --secondary: 37.7 70% 95%;
-    --secondary-foreground: 37.7 80% 15%;
-    --accent: 37.7 70% 95%;
-    --accent-foreground: 37.7 92.1% 50.2%;
-    --ring: 37.7 92.1% 50.2%;
+    --primary: 30 93% 33%;
+    --secondary: 30 50% 95%;
+    --accent: var(--secondary);
+    --accent-foreground: var(--primary);
   }
 
   .dark.theme-amber {
-    --primary: 37.7 92.1% 50.2%;
-    --secondary: 37.7 30% 15%;
-    --secondary-foreground: 210 40% 98%;
-    --accent: 37.7 30% 15%;
-    --accent-foreground: 210 40% 98%;
+    --primary: 30 88% 76%;
+    --secondary: 30 24% 20%;
+    --accent: var(--secondary);
+    --accent-foreground: var(--primary);
   }
 }
 
@@ -158,7 +124,8 @@
 
 /* 玻璃拟物化通用类 - Glassmorphism utility */
 .glass-panel {
-  @apply bg-white/40 dark:bg-black/40 backdrop-blur-md border border-white/20 dark:border-white/10 shadow-lg;
+  background-color: hsl(var(--card));
+  border: 1px solid hsl(var(--border));
 }
 
 /* 隐藏滚动条但保留功能 */
@@ -241,7 +208,7 @@
   .mobile-page .writing-meta { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; animation-delay: 0ms !important; transition-duration: 0.01ms !important; }
 }
 
 .mobile-app-shell,

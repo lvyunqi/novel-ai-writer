@@ -140,6 +140,7 @@ pub async fn chat_stream(
     llm_api_protocol: Option<String>,
     request_id: Option<String>,
     emit_content: Option<bool>,
+    include_usage: Option<bool>,
 ) -> Result<GenericResult, String> {
     let use_responses_api = llm_api_protocol
         .as_deref()
@@ -226,7 +227,15 @@ pub async fn chat_stream(
             }
             Ok(GenericResult {
                 success: true,
-                data: Some(result.content),
+                data: Some(if include_usage.unwrap_or(false) {
+                    serde_json::json!({
+                        "content": result.content,
+                        "total_tokens": result.usage.as_ref().map(|usage| usage.total_tokens)
+                    })
+                    .to_string()
+                } else {
+                    result.content
+                }),
                 error: None,
             })
         }

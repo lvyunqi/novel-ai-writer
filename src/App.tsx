@@ -1,5 +1,6 @@
 import { subscribeWritingRuns } from './lib/writingRuns'
 import { lazy, Suspense, useEffect } from 'react'
+import { TaskPulse } from './components/ui/Ink'
 import { AppLayout } from './components/layout/AppLayout'
 import { useAppStore } from './store'
 import { motion, AnimatePresence, MotionConfig } from 'framer-motion'
@@ -16,6 +17,7 @@ const Settings = lazy(() => import('./pages/Settings').then(m => ({ default: m.S
 const Terminal = lazy(() => import('./pages/Terminal').then(m => ({ default: m.Terminal })))
 const KnowledgeBase = lazy(() => import('./pages/KnowledgeBase').then(m => ({ default: m.KnowledgeBase })))
 const Write = lazy(() => import('./pages/Write').then(m => ({ default: m.Write })))
+const Studio = lazy(() => import('./pages/Studio'))
 const OutlineEditor = lazy(() => import('./pages/OutlineEditor').then(m => ({ default: m.OutlineEditor })))
 const PromptTemplateEditor = lazy(() => import('./pages/PromptTemplateEditor').then(m => ({ default: m.PromptTemplateEditor })))
 const WritingProgress = lazy(() => import('./pages/WritingProgress').then(m => ({ default: m.WritingProgress })))
@@ -128,14 +130,16 @@ function App() {
         <AnimatePresence mode="wait">
           <motion.div
             key={activePanel}
-            initial={{ opacity: 0, y: 10 }}
+            data-panel={activePanel}
+            initial={{ opacity: 0.4, y: 7 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -10 }}
-            transition={{ duration: 0.3, ease: 'easeInOut' }}
+            exit={{ opacity: 0, y: -3, transition: { duration: 0.09 } }}
+            transition={{ duration: 0.27, ease: [0.2, 0.82, 0.2, 1] }}
             className="h-full w-full"
           >
-            <Suspense fallback={<div role="status" className="grid h-full place-items-center text-sm text-muted-foreground">正在加载…</div>}>
+            <Suspense fallback={<div role="status" className="flex gap-3 h-full items-center justify-center text-sm text-muted-foreground"><TaskPulse />正在加载…</div>}>
               {activePanel === 'dashboard' && <ProjectManagement />}
+              {activePanel === 'studio' && <Studio key={projectPath} />}
               {activePanel === 'write' && <Write key={projectPath} />}
               {activePanel === 'outline' && <OutlineEditor key={projectPath} />}
               {activePanel === 'progress' && <WritingProgress />}

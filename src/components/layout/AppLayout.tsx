@@ -1,5 +1,5 @@
 import React from 'react'
-import { motion } from 'framer-motion'
+import '../../surface.css'
 import { Sidebar } from './Sidebar'
 import { MobileNavigation } from './MobileNavigation'
 import { ToastContainer } from '../ui/ToastContainer'
@@ -23,12 +23,12 @@ export function AppLayout({ children }: AppLayoutProps) {
     const nativeMobile = isMobilePlatform();
     const appWindow = nativeMobile ? null : getCurrentWindow();
     const shell = React.useRef<HTMLDivElement>(null);
-    const writing = useAppStore(state => state.activePanel === 'write');
+    const writing = useAppStore(state => state.activePanel === 'write' || state.activePanel === 'studio');
     useVisibleViewport(shell, isMobile || nativeMobile);
 
     return (
         <div ref={shell} className={cn(
-            "flex w-full overflow-hidden bg-background text-foreground transition-colors duration-300",
+            "dream-shell flex w-full overflow-hidden bg-background text-foreground",
             isMobile ? "mobile-app-shell flex-col" : "h-screen flex-col",
             nativeMobile && "native-mobile"
         )}>
@@ -36,7 +36,7 @@ export function AppLayout({ children }: AppLayoutProps) {
             <AppDialogHost />
             {/* 自定义拖拽顶栏 (Tauri Frameless) */}
             {appWindow && (
-                <div data-tauri-drag-region className="h-8 flex-shrink-0 flex justify-end items-center z-50 bg-black/5 dark:bg-white/5 backdrop-blur-md border-b border-border/50">
+                <div data-tauri-drag-region className="window-bar h-8 flex-shrink-0 flex justify-end items-center z-50 border-b">
                     <div data-tauri-drag-region className="absolute left-4 text-xs font-semibold tracking-wider text-muted-foreground flex items-center h-full pointer-events-none select-none">
                         织梦
                     </div>
@@ -54,32 +54,23 @@ export function AppLayout({ children }: AppLayoutProps) {
                 </div>
             )}
 
-            {/* 渐变波光背景 - 给极简界面增加层次和科技感 */}
             <div className="flex flex-1 min-h-0 overflow-hidden relative">
-                <div className="absolute inset-0 pointer-events-none opacity-20 dark:opacity-40">
-                    <div className="absolute top-[-20%] left-[-10%] w-[50%] h-[50%] rounded-full bg-primary/30 blur-[120px]" />
-                    <div className="absolute bottom-[-20%] right-[-10%] w-[60%] h-[60%] rounded-full bg-secondary/20 blur-[120px]" />
-                </div>
-
                 {/* 侧边导航栏 */}
                 {!isMobile && <Sidebar />}
 
                 {/* 主内容区域 - 带有淡入淡出动效 */}
-                <motion.main
+                <main
                     className={cn(
                         "flex-1 min-w-0 relative",
                         isMobile
                             ? "mobile-scroll-root"
                             : "overflow-y-auto overflow-x-hidden"
                     )}
-                    initial={isMobile ? false : { opacity: 0, scale: 0.98 }}
-                    animate={isMobile ? { opacity: 1 } : { opacity: 1, scale: 1 }}
-                    transition={{ duration: 0.4, ease: "easeOut" }}
                 >
                     <div className={cn("w-full", isMobile ? "mobile-page p-3" : "h-full p-6", writing && "h-full writing-page")}>
                         {children}
                     </div>
-                </motion.main>
+                </main>
             </div>
             {isMobile && <MobileNavigation />}
         </div>

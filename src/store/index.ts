@@ -49,6 +49,7 @@ const tauriStorage: StateStorage = {
 
 export type ActivePanel =
     | 'dashboard'
+    | 'studio'
     | 'write'
     | 'outline'
     | 'knowledge'

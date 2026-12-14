@@ -67,8 +67,10 @@ fn allocate_project_dir(root: &Path, folder_name: &str) -> Result<PathBuf, Strin
             format!("{}-{}", safe_name, index + 1)
         };
         let candidate = root.join(candidate_name);
-        if !candidate.exists() {
-            return Ok(candidate);
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建项目目录失败: {e}")),
         }
     }
 
@@ -373,7 +375,6 @@ pub async fn import_mobile_project_backup(
         .file_stem()
         .map(|name| name.to_string_lossy().replace("-backup", ""))
         .unwrap_or_else(|| "imported-novel".to_string());
-    let project_dir = allocate_project_dir(&root, &source_name)?;
 
     let file = File::open(&backup_path).map_err(|e| format!("打开备份文件失败: {}", e))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("读取 zip 备份失败: {}", e))?;
@@ -390,7 +391,7 @@ pub async fn import_mobile_project_backup(
         }
     };
 
-    std::fs::create_dir_all(&project_dir).map_err(|e| format!("创建导入项目目录失败: {}", e))?;
+    let project_dir = allocate_project_dir(&root, &source_name)?;
 
     let extraction_result = (|| -> Result<(), String> {
         for index in 0..archive.len() {
@@ -1159,11 +1160,83 @@ pub async fn create_ai_project(
         }
     }
 
-    let _ = write_knowledge_entries(&project_path, &kb_entries);
+    write_knowledge_entries(&project_path, &kb_entries)?;
 
     Ok(GenericResult {
         success: true,
         data: Some("项目生成成功".to_string()),
         error: None,
     })
+}
+
+#[cfg(test)]
+mod studio_tests {
+    use super::*;
+    use crate::commands::agent_context::{ChapterContextRequest, WritingContext};
+    use crate::commands::outline::studio_snapshot;
+    use crate::commands::stats::get_writing_stats;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn studio_creation_preserves_targets_context_knowledge_and_progress() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = allocate_project_dir(root.path(), "旧灯塔").unwrap();
+        assert_ne!(allocate_project_dir(root.path(), "旧灯塔").unwrap(), dir);
+        let path = dir.to_str().unwrap().to_owned();
+        let data = json!({"title":"旧灯塔","target_chapters":3,"main_characters":[{"name":"沈禾","description":"守塔人"}],
+            "volumes":[{"title":"第一卷","chapter_count":3,"chapters":[{"title":"第1章 来信","summary":"来信"}]}]});
+        assert!(
+            create_ai_project(path.clone(), data.to_string())
+                .await
+                .unwrap()
+                .success
+        );
+        assert_eq!(read_all_knowledge_entries(&path)[0].name, "沈禾");
+        let snapshot = studio_snapshot(path.clone()).await.unwrap();
+        let chapters = snapshot["outline"]["volumes"][0]["children"]
+            .as_array()
+            .unwrap();
+        assert_eq!(chapters.len(), 3);
+        let id = chapters[0]["id"].as_str().unwrap();
+        let request = ChapterContextRequest {
+            volume_title: Some("第一卷".into()),
+            volume_folder: Some("第一卷".into()),
+            chapter_id: Some(id.into()),
+            chapter_index: Some(1),
+            chapter_title: Some("第1章 来信".into()),
+            chapter_filename: Some("第1章 来信.md".into()),
+            ..Default::default()
+        };
+        let pack = WritingContext::load(&path, &request)
+            .pack(&path, &request, None, None, true)
+            .await;
+        assert_eq!(pack["current_chapter"]["chapter_id"], id);
+        assert!(pack["budget"]["hash"].is_string());
+        let folder = dir.join("chapters/第一卷");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("第1章 来信.md"), "半章").unwrap();
+        assert_eq!(
+            get_writing_stats(path.clone())
+                .await
+                .unwrap()
+                .total_chapters_completed,
+            0
+        );
+        let mut updated = snapshot["outline"].clone();
+        updated["volumes"][0]["children"][0]["status"] = json!("completed");
+        crate::commands::outline::studio_save_outline(
+            path.clone(),
+            snapshot["revision"].as_str().unwrap().into(),
+            updated,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            get_writing_stats(path)
+                .await
+                .unwrap()
+                .total_chapters_completed,
+            1
+        );
+    }
 }

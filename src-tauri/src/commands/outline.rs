@@ -3,7 +3,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use super::agent_context::sanitize_fs_name;
-use super::common::{atomic_write, write_lock, GenericResult};
+use super::common::{atomic_write, content_revision, write_lock, GenericResult};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -79,6 +79,155 @@ pub async fn load_outline(project_path: String) -> Result<GenericResult, String>
             error: Some(format!("读取大纲文件失败: {}", e)),
         }),
     }
+}
+
+fn outline_version(project: &str) -> Result<(Value, String), String> {
+    match std::fs::read_to_string(Path::new(project).join("outline.yaml")) {
+        Ok(text) => Ok((
+            serde_yaml::from_str(&text).map_err(|e| format!("大纲格式错误: {e}"))?,
+            content_revision(&text),
+        )),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok((Value::Null, "missing".into())),
+        Err(e) => Err(format!("无法读取大纲: {e}")),
+    }
+}
+
+/// Existence is distinct from completion. The editor overlays its IndexedDB drafts.
+#[tauri::command]
+pub async fn studio_snapshot(project_path: String) -> Result<Value, String> {
+    let lock = write_lock(&project_path);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (outline, revision) = outline_version(&project_path)?;
+    let mut files = HashMap::new();
+    let mut seen = HashSet::new();
+    let root = Path::new(&project_path).join("chapters");
+    if !outline.is_null() {
+        for (id, path) in manuscript_paths(&outline)? {
+            if path.components().count() != 2 {
+                continue;
+            }
+            if !seen.insert(path.to_string_lossy().to_lowercase()) {
+                return Err("同卷章名冲突，请先在大纲中核对。".into());
+            }
+            if let Some(folder) = path.parent() {
+                if matches!(folder.to_str(), Some(".") | Some("..")) {
+                    return Err("卷名不可用".into());
+                }
+            }
+            let target = root.join(&path);
+            match target.symlink_metadata() {
+                Ok(meta) if meta.is_file() => {
+                    files.insert(id, meta.len());
+                }
+                Ok(_) => return Err("章节路径不是普通文件".into()),
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                Err(e) => return Err(format!("读取章节信息失败: {e}")),
+            }
+        }
+    }
+    let unlinked = if seen.is_empty() {
+        super::chapter::chapter_entries(&project_path).len()
+    } else {
+        0
+    };
+    Ok(json!({"outline":outline,"revision":revision,"files":files,"unlinked":unlinked}))
+}
+
+/// Rebuild only a missing table of contents from existing, unambiguous paths.
+/// A heading in the manuscript may differ from its filename. It must not rename it.
+#[tauri::command]
+pub async fn studio_link_manuscripts(
+    project_path: String,
+    title: String,
+    expected_revision: String,
+) -> Result<usize, String> {
+    let lock = write_lock(&project_path);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut outline, revision) = outline_version(&project_path)?;
+    if revision != expected_revision
+        || (!outline.is_null() && !manuscript_paths(&outline)?.is_empty())
+    {
+        return Err("大纲已存在或已变更，请核对后再继续。".into());
+    }
+    let mut chapters = super::chapter::chapter_entries(&project_path);
+    chapters.sort_by_key(super::story_scope::legacy_order);
+    let count = chapters.len();
+    if count == 0 {
+        return Err("没有可关联的原稿".into());
+    }
+    let mut volumes: Vec<Value> = vec![];
+    let mut seen = HashSet::new();
+    for entry in chapters {
+        let name = entry
+            .filename
+            .strip_suffix(".md")
+            .ok_or("章节文件类型无效")?;
+        if name.trim().is_empty()
+            || sanitize_fs_name(name) != name
+            || sanitize_fs_name(&entry.volume) != entry.volume
+            || !seen.insert((entry.volume.to_lowercase(), name.to_lowercase()))
+        {
+            return Err("原稿路径含不兼容或重复名称，请先核对。".into());
+        }
+        if volumes.last().is_none_or(|v| v["title"] != entry.volume) {
+            volumes.push(json!({"id":uuid::Uuid::new_v4().to_string(),"level":1,"title":entry.volume,"children":[]}));
+        }
+        volumes.last_mut().unwrap()["children"].as_array_mut().unwrap().push(
+            json!({"id":uuid::Uuid::new_v4().to_string(),"level":2,"title":name,"status":"in_progress","summary":"","children":[]})
+        );
+    }
+    if outline.is_null() {
+        outline = json!({"title":title});
+    }
+    outline["volumes"] = json!(volumes);
+    outline["total_target_chapters"] =
+        json!(count.max(outline["total_target_chapters"].as_u64().unwrap_or(0) as usize));
+    let yaml = serde_yaml::to_string(&outline).map_err(|e| e.to_string())?;
+    atomic_write(
+        &Path::new(&project_path).join("outline.yaml"),
+        yaml.as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
+/// A planner may only change the outline it inspected. Never silently detach
+/// existing chapters, including chapters with local-only drafts.
+#[tauri::command]
+pub async fn studio_save_outline(
+    project_path: String,
+    expected_revision: String,
+    outline: Value,
+) -> Result<String, String> {
+    let lock = write_lock(&project_path);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (old, revision) = outline_version(&project_path)?;
+    if revision != expected_revision {
+        return Err("大纲已被修改，未覆盖。请重新规划。".into());
+    }
+    let before = if old.is_null() {
+        HashMap::new()
+    } else {
+        manuscript_paths(&old)?
+    };
+    let after = manuscript_paths(&outline)?;
+    if before.iter().any(|(id, path)| after.get(id) != Some(path)) {
+        return Err("对话不能删除或迁移原有章节".into());
+    }
+    guard_title_changes(&project_path, &before, &outline)?;
+    let yaml = serde_yaml::to_string(&outline).map_err(|e| e.to_string())?;
+    atomic_write(
+        &Path::new(&project_path).join("outline.yaml"),
+        yaml.as_bytes(),
+    )
+    .map_err(|e| format!("写入大纲失败: {e}"))?;
+    Ok(content_revision(&yaml))
 }
 
 /// 保存项目大纲 (接收 JSON 字符串, 转为 YAML 写入磁盘)
@@ -513,6 +662,70 @@ mod tests {
             expected_summary: None,
             changes: json!({"title":title}),
         }
+    }
+
+    #[tokio::test]
+    async fn studio_recovers_missing_outline_without_renaming_or_finalizing() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_str().unwrap().to_owned();
+        let folder = root.path().join("chapters/第一卷");
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["第10章.md", "第2章.md"] {
+            std::fs::write(folder.join(name), "# 不是文件名\n原文").unwrap();
+        }
+        assert_eq!(studio_snapshot(path.clone()).await.unwrap()["unlinked"], 2);
+        assert_eq!(
+            studio_link_manuscripts(path.clone(), "旧书".into(), "missing".into())
+                .await
+                .unwrap(),
+            2
+        );
+        let book = studio_snapshot(path.clone()).await.unwrap();
+        let chapter = &book["outline"]["volumes"][0]["children"][0];
+        assert_eq!(chapter["title"], "第2章");
+        assert_eq!(chapter["status"], "in_progress");
+        assert!(
+            studio_link_manuscripts(path, "新书".into(), "missing".into())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(folder.join("第2章.md")).unwrap(),
+            "# 不是文件名\n原文"
+        );
+    }
+
+    #[tokio::test]
+    async fn studio_rejects_stale_plan_and_missing_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap().to_owned();
+        let data: Value = serde_json::from_str(DISTINCT).unwrap();
+        let version = studio_save_outline(root.clone(), "missing".into(), data.clone())
+            .await
+            .unwrap();
+        let folder = dir.path().join("chapters/卷_一");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("雨_.md"), "未定稿").unwrap();
+        let snapshot = studio_snapshot(root.clone()).await.unwrap();
+        assert_eq!(snapshot["revision"], version);
+        assert_eq!(snapshot["files"]["a"], 9);
+        assert!(
+            studio_save_outline(root.clone(), version.clone(), json!({"volumes":[]}))
+                .await
+                .is_err()
+        );
+        std::fs::write(
+            dir.path().join("outline.yaml"),
+            DISTINCT.replace("Moon", "Sun"),
+        )
+        .unwrap();
+        assert!(studio_save_outline(root.clone(), version, data)
+            .await
+            .is_err());
+        assert_eq!(
+            studio_snapshot(root).await.unwrap()["outline"]["volumes"][0]["children"][1]["title"],
+            "Sun"
+        );
     }
 
     #[tokio::test]

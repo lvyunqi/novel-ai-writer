@@ -1280,9 +1280,11 @@ export function Write() {
             return;
         }
         void commitContent().then(saved => {
+            if (saved && (selectedChapter.node.status === 'completed' || selectedChapter.node.status === 'revised'))
+                void updateChapterStatus(selectedChapter.node, 'in_progress');
             setAutoSaveStatus(saved ? 'saved' : '');
         });
-    }, [autoSaveStatus, selectedChapter, content, isDirty, isGenerating, isSaving, commitContent]);
+    }, [autoSaveStatus, selectedChapter, content, isDirty, isGenerating, isSaving, commitContent, updateChapterStatus]);
 
     // 清理计时器
     useEffect(() => {
@@ -2221,7 +2223,7 @@ export function Write() {
 
                 {/* 沉浸式文本输入区 */}
                 <div className={cn(
-                    "glass-panel rounded-2xl overflow-hidden shadow-xl shadow-black/5 dark:shadow-black/20 relative min-h-0",
+                    "manuscript glass-panel rounded-2xl overflow-hidden relative min-h-0",
                     "flex-1 w-full"
                 )}>
                     {!selectedChapter ? (

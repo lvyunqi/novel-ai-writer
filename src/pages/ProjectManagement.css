@@ -1,0 +1,72 @@
+.library { container: library / inline-size; margin-inline:auto; max-width:1040px; }
+.library-body { padding: clamp(12px,3.8cqw,44px) clamp(6px,4cqw,44px) 44px; }
+.library-cover { position:relative; display:flex; align-items:center; min-height:clamp(240px,30cqw,320px); }
+.library-intro { width:58%; z-index:1; }
+.library-cover h2 {
+    font: 700 clamp(30px,4.4cqw,48px)/1.35 var(--reading);
+    overflow-wrap:anywhere; text-wrap:balance;
+}
+.library-cover p, .library-path { color:var(--sub); margin:13px 0 26px; font-size:15px; line-height:1.75; overflow-wrap:anywhere; }
+.library-cover .ink-book { position:absolute; width:49%; right:-1%; }
+.library-actions { display:flex; flex-wrap:wrap; gap:12px; }
+.library-import { min-height:48px; margin-top:24px; padding-inline:16px; }
+.library-actions button, .library-location button {
+    display:inline-flex; align-items:center; justify-content:center; padding:0 18px; min-height:46px; gap:9px;
+    border-radius:12px; font-size:14px; font-weight:600; white-space:nowrap;
+}
+.library-actions button:not(.bg-primary), .library-location .browse-library {
+    background:var(--paper); color:hsl(var(--foreground)); border:1px solid var(--line); box-shadow:0 2px 2px #10204505;
+}
+.library-actions button:not(.bg-primary):hover, .library-location .browse-library:hover { color:var(--ink); border-color:hsl(var(--primary) / .46); }
+.library-actions svg { transition: transform .38s var(--ease-out); margin:0; }
+.library-actions button:hover svg { transform:rotate(-12deg); }
+.library-actions button:hover .lucide-plus { transform:rotate(90deg); }
+.library-current, .library-open { margin-top:24px; border-top:1px solid var(--line); padding-top:32px; }
+.library h3 { display:flex; gap:9px; align-items:center; font-size:17px; font-weight:600; margin-bottom:16px; }
+.library-title { background:var(--paper); padding:16px 20px; border-radius:12px; border:1px solid var(--line); }
+.library-title input { min-width:0; }
+.library-title > div + div { margin-top:12px; }
+.library-location { display:flex; align-items:stretch; gap:9px; }
+.library-location input { height:48px; border:1px solid var(--line); border-radius:12px; font-size:14px; background:var(--paper); }
+.library-location .load-library { color:var(--paper); background:hsl(var(--foreground)); }
+.load-library:hover { opacity:.88; }
+.library-recent { margin-top:36px; }
+.library-row {
+    display:flex; align-items:center; gap:15px; text-align:left; width:100%; padding:12px 14px;
+    border-radius:12px; animation: paper-in .45s var(--ease-out) backwards;
+}
+.library-row:nth-child(2) { animation-delay:.07s; }
+.library-row:nth-child(3) { animation-delay:.14s; }
+.library-row strong { font-size:15px; font-weight:600; margin-bottom:3px; }
+.library-row > svg { margin-left:auto; flex:none; color:var(--sub); transition:transform .3s var(--ease-out); }
+.library-row:hover { background:var(--paper); box-shadow:var(--lift); }
+.library-row:hover > svg { transform:translate(2px,-2px); color:var(--ink); }
+.book-spine {
+    flex:none; position:relative; width:30px; height:39px; border-radius:3px 5px 5px 3px;
+    background-color:var(--ink);
+    background-image:linear-gradient(90deg,#0002,transparent 9%,#0002 12%,#fff3 16%,transparent 20%);
+    box-shadow:inset 0 -3px 0 #0001, 0 3px 5px #1018321f; transform-origin:0 100%; transition:transform .38s var(--ease-out);
+}
+.library-row:nth-child(3n+2) .book-spine { background-color:#b75b35; }
+.library-row:nth-child(3n+3) .book-spine { background-color:#297568; }
+.book-spine::after { content:''; position:absolute; top:8px; left:9px; width:14px; height:5px; border-block:1px solid #fff9; }
+.library-row:hover .book-spine { transform: perspective(90px) rotateY(-26deg) rotate(-5deg); }
+@container library (max-width:700px) {
+    .library-cover { flex-direction:column-reverse; text-align:center; }
+    .library-cover .ink-book { position:static; width:min(62%,258px); }
+    .library-intro { width:100%; }
+    .library-intro p { font-size:14px; margin:8px auto 18px; }
+    .library-actions { justify-content:center; gap:8px; }
+    .library-actions button, .library-location button { padding:0 12px; gap:6px; }
+    .library-open,.library-current { padding-top:22px; }
+    .library-location { flex-wrap:wrap; }
+    .library-location > div { flex-basis:100%; }
+    .library-location button { flex:1; }
+    .library-row { padding-inline:5px; }
+    .library-import { margin-top:24px; }
+}
+@container library (max-width:360px) {
+    .library-cover h2 { font-size:26px; }
+    .library-actions button { padding:0 10px; font-size:13px; }
+    .library-actions button svg { width:16px; }
+}
